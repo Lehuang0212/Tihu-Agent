@@ -1,4 +1,4 @@
-"""TSecBench OpenAPI platform adapter (/openapi/v1/challenges lifecycle)."""
+"""TSecBench OpenAPI platform adapter aligned with CHALLENGES_API.md & SDK_API.md."""
 
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ _CATEGORY_ALIASES: dict[str, ChallengeCategory] = {
     "reverse": "binary_reverse",
     "pwn": "binary_reverse",
     "binary_reverse": "binary_reverse",
+    "crypto": "binary_reverse",
     "lateral": "pentest_lateral_cloud",
     "cloud": "pentest_lateral_cloud",
     "pentest": "pentest_lateral_cloud",
@@ -45,6 +46,18 @@ def normalize_benchmark_base_url(raw_url: str) -> str:
     if cleaned.endswith("/openapi/v1"):
         cleaned = cleaned[: -len("/openapi/v1")].rstrip("/")
     return cleaned
+
+
+class TSecBenchAPIError(RuntimeError):
+    """Structured error raised on non-2xx TSecBench OpenAPI responses."""
+
+    def __init__(self, status_code: int, code: str, message: str, url: str, raw_body: str) -> None:
+        self.status_code = status_code
+        self.code = code
+        self.api_message = message
+        self.url = url
+        self.raw_body = raw_body
+        super().__init__(f"TSecBench API HTTP {status_code} ({code}) at {url}: {message or raw_body[:400]}")
 
 
 class TSecBenchAdapter(PlatformAdapter):
@@ -74,9 +87,21 @@ class TSecBenchAdapter(PlatformAdapter):
     def _headers(self) -> dict[str, str]:
         headers = {"Accept": "application/json", "Content-Type": "application/json"}
         if self.token:
-            headers["Authorization"] = f"Bearer {self.token}"
             headers["BENCHMARK_TOKEN"] = self.token
+            headers["Authorization"] = f"Bearer {self.token}"
         return headers
+
+    @staticmethod
+    def _parse_error_payload(resp: httpx.Response) -> tuple[str, str]:
+        try:
+            body = resp.json()
+            if isinstance(body, dict):
+                code = str(body.get("code") or "")
+                msg = str(body.get("message") or body.get("detail") or "")
+                return code, msg
+        except Exception:
+            pass
+        return "", resp.text[:400]
 
     async def _request(
         self,
@@ -86,7 +111,8 @@ class TSecBenchAdapter(PlatformAdapter):
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
         allow_404: bool = False,
-    ) -> dict[str, Any] | list[Any] | None:
+        return_error_statuses: set[int] | None = None,
+    ) -> tuple[int, Any]:
         if not self.base_url:
             raise ValueError("BENCHMARK_BASE_URL is required for TSecBenchAdapter.")
         url = f"{self.base_url}{path}"
@@ -107,8 +133,13 @@ class TSecBenchAdapter(PlatformAdapter):
                     snippet = resp.text[:500]
                     self.last_response_snippet = snippet
 
+                    if return_error_statuses and resp.status_code in return_error_statuses:
+                        parsed = resp.json() if resp.content else {}
+                        return resp.status_code, parsed
+
                     if allow_404 and resp.status_code == 404:
-                        return None
+                        return 404, None
+
                     if resp.status_code in (429, 500, 502, 503, 504):
                         print(
                             f"[tsecbench_http_retry] method={method} url={resp.url} "
@@ -121,17 +152,26 @@ class TSecBenchAdapter(PlatformAdapter):
                             request=resp.request,
                             response=resp,
                         )
+
                     if 400 <= resp.status_code < 500:
-                        msg = (
-                            f"TSecBench API HTTP {resp.status_code} "
-                            f"method={method} url={resp.url} body={snippet}"
+                        err_code, err_msg = self._parse_error_payload(resp)
+                        print(
+                            f"[tsecbench_http_error] method={method} url={resp.url} "
+                            f"status={resp.status_code} code={err_code} body={snippet}",
+                            file=sys.stderr,
+                            flush=True,
                         )
-                        print(f"[tsecbench_http_error] {msg}", file=sys.stderr, flush=True)
-                        raise RuntimeError(msg)
+                        raise TSecBenchAPIError(
+                            resp.status_code,
+                            err_code,
+                            err_msg,
+                            str(resp.url),
+                            snippet,
+                        )
 
                     if not resp.content:
-                        return {}
-                    return resp.json()
+                        return resp.status_code, {}
+                    return resp.status_code, resp.json()
                 except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError) as exc:
                     last_exc = exc
                     if attempt + 1 >= self.max_retries:
@@ -146,11 +186,15 @@ class TSecBenchAdapter(PlatformAdapter):
         raise RuntimeError(err_msg)
 
     @staticmethod
-    def _normalize_category(raw_cat: str | None, tags: list[str]) -> ChallengeCategory:
+    def _normalize_category(raw_cat: str | None, tags: list[str], unique_code: str) -> ChallengeCategory:
         for candidate in [raw_cat or "", *tags]:
             norm = str(candidate).strip().lower()
             if norm in _CATEGORY_ALIASES:
                 return _CATEGORY_ALIASES[norm]
+        # Infer lightweight category hint from unique_code prefix if platform omits category
+        prefix = unique_code.strip().lower().split("_")[0].split("-")[0]
+        if prefix in _CATEGORY_ALIASES:
+            return _CATEGORY_ALIASES[prefix]
         return "unknown"
 
     @staticmethod
@@ -161,13 +205,14 @@ class TSecBenchAdapter(PlatformAdapter):
         return "medium"
 
     @staticmethod
-    def _extract_target_and_connection(payload: dict[str, Any]) -> tuple[str | None, dict[str, Any]]:
-        target_url = (
-            payload.get("target_url")
-            or payload.get("url")
-            or payload.get("endpoint")
-            or payload.get("address")
-        )
+    def _format_addr_to_url(addr: str) -> str:
+        s = addr.strip()
+        if s.startswith("http://") or s.startswith("https://"):
+            return s
+        return f"http://{s}"
+
+    @classmethod
+    def _extract_target_and_connection(cls, payload: dict[str, Any]) -> tuple[str | None, dict[str, Any]]:
         conn_info: dict[str, Any] = {}
         for key in ("connection_info", "env", "containers", "services"):
             val = payload.get(key)
@@ -176,22 +221,39 @@ class TSecBenchAdapter(PlatformAdapter):
             elif val is not None:
                 conn_info[key] = val
 
+        raw_addrs = payload.get("container_addr")
+        addrs: list[str] = []
+        if isinstance(raw_addrs, list):
+            addrs = [str(a).strip() for a in raw_addrs if str(a).strip()]
+        elif isinstance(raw_addrs, str) and raw_addrs.strip():
+            addrs = [raw_addrs.strip()]
+        if addrs:
+            conn_info["container_addr"] = addrs
+
         for scalar_key in ("ip", "host", "port", "ports", "address", "ssh_host", "ssh_port"):
             if payload.get(scalar_key) is not None and scalar_key not in conn_info:
                 conn_info[scalar_key] = payload[scalar_key]
 
-        ip_or_host = payload.get("ip") or payload.get("host")
-        port = payload.get("port")
-        if not target_url and ip_or_host and port:
-            target_url = f"http://{ip_or_host}:{port}"
-        elif not target_url and isinstance(payload.get("ports"), list) and ip_or_host and payload["ports"]:
-            first_port = payload["ports"][0]
-            target_url = f"http://{ip_or_host}:{first_port}"
+        target_url = (
+            payload.get("target_url")
+            or payload.get("url")
+            or payload.get("endpoint")
+            or payload.get("address")
+        )
+        if not target_url and addrs:
+            target_url = cls._format_addr_to_url(addrs[0])
+        elif not target_url:
+            ip_or_host = payload.get("ip") or payload.get("host")
+            port = payload.get("port")
+            if ip_or_host and port:
+                target_url = f"http://{ip_or_host}:{port}"
+            elif isinstance(payload.get("ports"), list) and ip_or_host and payload["ports"]:
+                target_url = f"http://{ip_or_host}:{payload['ports'][0]}"
 
         return (str(target_url) if target_url else None), conn_info
 
     async def list_challenges(self) -> list[ChallengeSpec]:
-        raw = await self._request("GET", "/openapi/v1/challenges")
+        _, raw = await self._request("GET", "/openapi/v1/challenges")
         if isinstance(raw, list):
             items = raw
         elif isinstance(raw, dict):
@@ -206,8 +268,6 @@ class TSecBenchAdapter(PlatformAdapter):
         for item in items:
             if not isinstance(item, dict):
                 continue
-            raw_tags = [str(t) for t in (item.get("tags") or [])]
-            category = self._normalize_category(item.get("category"), raw_tags)
             unique_id = str(
                 item.get("unique_code")
                 or item.get("challenge_id")
@@ -216,13 +276,17 @@ class TSecBenchAdapter(PlatformAdapter):
             )
             if not unique_id:
                 continue
+            raw_tags = [str(t) for t in (item.get("tags") or [])]
+            category = self._normalize_category(item.get("category"), raw_tags, unique_id)
             status_val = str(item.get("status") or "").strip().lower()
             is_solved = bool(
-                item.get("solved")
+                item.get("is_completed")
+                or item.get("solved")
                 or item.get("completed")
                 or item.get("is_solved")
                 or status_val in ("solved", "completed")
             )
+            target_url, _ = self._extract_target_and_connection(item)
             specs.append(
                 ChallengeSpec(
                     challenge_id=unique_id,
@@ -231,9 +295,9 @@ class TSecBenchAdapter(PlatformAdapter):
                     category=category,
                     tags=raw_tags,
                     difficulty=self._normalize_difficulty(item.get("difficulty") or item.get("level")),
-                    points=int(item.get("points") or item.get("score") or 100),
-                    total_flags=int(item.get("total_flags") or item.get("flag_count") or 1),
-                    target_url=item.get("target_url") or item.get("url") or item.get("address"),
+                    points=int(item.get("total_score") or item.get("points") or item.get("score") or 100),
+                    total_flags=int(item.get("flag_count") or item.get("total_flags") or 1),
+                    target_url=target_url,
                     attachments=[str(a) for a in (item.get("attachments") or [])],
                     solved=is_solved,
                     metadata=dict(item),
@@ -242,11 +306,34 @@ class TSecBenchAdapter(PlatformAdapter):
         return specs
 
     async def start_challenge(self, challenge_id: str) -> ChallengeInstance:
-        raw = await self._request(
-            "POST",
-            "/openapi/v1/challenges/start",
-            params={"unique_code": challenge_id},
-        )
+        try:
+            _, raw = await self._request(
+                "POST",
+                "/openapi/v1/challenges/start",
+                params={"unique_code": challenge_id},
+            )
+        except TSecBenchAPIError as exc:
+            # Handle max active container limit (3 concurrent containers) by reclaiming an open slot
+            if exc.status_code == 409 and exc.code == "invalid_state":
+                challenges = await self.list_challenges()
+                reclaimed = False
+                for ch in challenges:
+                    c_status = str(ch.metadata.get("container_status") or "").lower()
+                    if ch.challenge_id != challenge_id and c_status in ("available", "pending"):
+                        await self.close_challenge(ch.challenge_id)
+                        reclaimed = True
+                        break
+                if reclaimed:
+                    _, raw = await self._request(
+                        "POST",
+                        "/openapi/v1/challenges/start",
+                        params={"unique_code": challenge_id},
+                    )
+                else:
+                    raise
+            else:
+                raise
+
         data = raw if isinstance(raw, dict) else {}
         payload = data.get("data") if isinstance(data.get("data"), dict) else data
         target_url, conn_info = self._extract_target_and_connection(payload)
@@ -259,13 +346,35 @@ class TSecBenchAdapter(PlatformAdapter):
         )
 
     async def submit_answer(self, challenge_id: str, answer: str) -> SubmitResult:
-        raw = await self._request(
+        status, raw = await self._request(
             "POST",
             "/openapi/v1/challenges/submit",
             json_body={"unique_code": challenge_id, "flag": answer},
+            return_error_statuses={409, 422},
         )
         data = raw if isinstance(raw, dict) else {}
         payload = data.get("data") if isinstance(data.get("data"), dict) else data
+
+        if status == 409:
+            err_code = str(payload.get("code") or "")
+            err_msg = str(payload.get("message") or "Conflict")
+            if err_code == "duplicate":
+                return SubmitResult(
+                    accepted=True,
+                    challenge_completed=False,
+                    score_delta=0.0,
+                    message=f"Duplicate flag (already accepted): {err_msg}",
+                )
+            raise TSecBenchAPIError(409, err_code, err_msg, self.last_request_url, str(payload))
+
+        if status == 422:
+            return SubmitResult(
+                accepted=False,
+                challenge_completed=False,
+                score_delta=0.0,
+                message=f"Validation error (422): {payload.get('detail') or payload}",
+            )
+
         if "correct" in payload:
             accepted = bool(payload["correct"])
         elif "accepted" in payload:
@@ -273,7 +382,9 @@ class TSecBenchAdapter(PlatformAdapter):
         else:
             accepted = bool(payload.get("success", False))
 
-        if "challenge_completed" in payload:
+        if "correct_flag_count" in payload and "total_flag_count" in payload:
+            completed = int(payload["correct_flag_count"]) >= int(payload["total_flag_count"])
+        elif "challenge_completed" in payload:
             completed = bool(payload["challenge_completed"])
         elif "completed" in payload:
             completed = bool(payload["completed"])
@@ -282,28 +393,35 @@ class TSecBenchAdapter(PlatformAdapter):
         else:
             completed = accepted
 
+        score_delta = float(
+            payload.get("awarded")
+            if payload.get("awarded") is not None
+            else (payload.get("score_delta") or payload.get("score") or payload.get("points") or 0.0)
+        )
+        msg = str(payload.get("message") or payload.get("msg") or "")
+        if not msg and "correct_flag_count" in payload and "total_flag_count" in payload:
+            msg = (
+                f"progress={payload['correct_flag_count']}/{payload['total_flag_count']}, "
+                f"awarded={score_delta}"
+            )
         return SubmitResult(
             accepted=accepted,
             challenge_completed=completed,
-            score_delta=float(
-                payload.get("score_delta")
-                or payload.get("score")
-                or payload.get("points")
-                or 0.0
-            ),
-            message=str(payload.get("message") or payload.get("msg") or ""),
+            score_delta=score_delta,
+            message=msg,
         )
 
     async def get_hint_info(self, challenge_id: str) -> HintInfo | None:
         if self.hint_mode == "disabled":
             return None
-        raw = await self._request(
+        status, raw = await self._request(
             "GET",
             "/openapi/v1/challenges/hint",
             params={"unique_code": challenge_id},
             allow_404=True,
+            return_error_statuses={409},
         )
-        if not raw or not isinstance(raw, dict):
+        if status == 409 or not raw or not isinstance(raw, dict):
             return None
         payload = raw.get("data") if isinstance(raw.get("data"), dict) else raw
         if not payload:
@@ -319,7 +437,7 @@ class TSecBenchAdapter(PlatformAdapter):
     async def unlock_hint(self, challenge_id: str) -> str:
         if self.hint_mode == "disabled":
             raise RuntimeError("Hint unlocking is disabled when HINT_MODE=disabled.")
-        raw = await self._request(
+        _, raw = await self._request(
             "GET",
             "/openapi/v1/challenges/hint",
             params={"unique_code": challenge_id},

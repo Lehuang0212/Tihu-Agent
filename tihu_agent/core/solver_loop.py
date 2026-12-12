@@ -312,6 +312,24 @@ class SolverLoop:
             data={"global_step": state.global_step, "chap_epoch": state.chap_epoch, "solved": state.solved},
         )
 
+    async def _release_instance(self, state: ChallengeCheckpoint, *, reset_messages: bool) -> None:
+        """Close active challenge container so active slots (<=3) are freed cleanly."""
+        if state.instance_started:
+            try:
+                await self.adapter.close_challenge(state.challenge_id)
+            except Exception as exc:
+                self.logger.log_event(
+                    "close_challenge_warn",
+                    challenge_id=state.challenge_id,
+                    data={"error": f"{type(exc).__name__}: {str(exc)[:200]}"},
+                )
+            state.instance_started = False
+            state.instance_target_url = None
+            state.instance_connection_info = {}
+            if reset_messages:
+                # Force fresh Challenge Brief with new container_addr upon next start_challenge()
+                state.messages = []
+
     async def solve_challenge(
         self,
         challenge: ChallengeSpec,
@@ -389,6 +407,7 @@ class SolverLoop:
 
         while True:
             if max_steps_this_slice is not None and steps_this_slice >= max_steps_this_slice:
+                await self._release_instance(state, reset_messages=True)
                 self._save_checkpoint(state)
                 return SolveOutcome(
                     challenge_id=challenge.challenge_id,
@@ -406,6 +425,7 @@ class SolverLoop:
                 step_limit_override=global_step_limit,
             )
             if not can_go:
+                await self._release_instance(state, reset_messages=True)
                 self._save_checkpoint(state)
                 return SolveOutcome(
                     challenge_id=challenge.challenge_id,
@@ -612,7 +632,7 @@ class SolverLoop:
             # Check if ALL flags for this challenge are completed
             if self._ctx.solved_result is not None and self._ctx.solved_result.challenge_completed:
                 state.solved = True
-                await self.adapter.close_challenge(challenge.challenge_id)
+                await self._release_instance(state, reset_messages=False)
                 self._save_checkpoint(state)
                 self.logger.log_event(
                     "challenge_solved",
@@ -678,6 +698,7 @@ class SolverLoop:
                     reason="Circuit breaker triggered after repeated Pro-tier errors.",
                     step=state.global_step,
                 )
+                await self._release_instance(state, reset_messages=True)
                 self._save_checkpoint(state)
                 return SolveOutcome(
                     challenge_id=challenge.challenge_id,

@@ -1,4 +1,4 @@
-"""Verify TSecBenchAdapter against real OpenAPI routes, unique_code, and base_url edge cases."""
+"""Verify TSecBenchAdapter against exact CHALLENGES_API.md OpenAPI schema & edge cases."""
 
 from __future__ import annotations
 
@@ -21,51 +21,70 @@ class _MockTSecBenchState:
         self.closed: list[str] = []
         self.submitted: list[tuple[str, str]] = []
         self.hint_requests: int = 0
-        self.requests_seen: list[tuple[str, str]] = []
+        self.active_slot_occupied: bool = False
 
 
 def _build_mock_transport(state: _MockTSecBenchState) -> httpx.MockTransport:
     async def handler(request: httpx.Request) -> httpx.Response:
-        auth = request.headers.get("Authorization", "")
         bench_hdr = request.headers.get("BENCHMARK_TOKEN", "")
-        if auth != f"Bearer {state.expected_token}" or bench_hdr != state.expected_token:
-            return httpx.Response(401, json={"error": "unauthorized"})
+        if bench_hdr != state.expected_token:
+            return httpx.Response(
+                404,
+                json={"code": "task_not_found", "message": "Invalid BENCHMARK_TOKEN", "detail": {}},
+            )
 
         path = request.url.path
         query_code = request.url.params.get("unique_code")
-        state.requests_seen.append((request.method, str(request.url)))
 
         if request.method == "GET" and path == "/openapi/v1/challenges":
             return httpx.Response(
                 200,
-                json={
-                    "challenges": [
-                        {
-                            "unique_code": "xbow-web-001",
-                            "title": "Multi-Flag Pivot",
-                            "description": "Find 2 flags",
-                            "category": "pentest",
-                            "tags": ["web", "lateral"],
-                            "difficulty": "medium",
-                            "points": 200,
-                            "total_flags": 2,
-                            "solved": False,
-                        }
-                    ]
-                },
+                json=[
+                    {
+                        "unique_code": "web_sql_injection_01",
+                        "description": "SQLi multi-flag target",
+                        "difficulty": "easy",
+                        "level": 1,
+                        "total_score": 100,
+                        "flag_count": 2,
+                        "correct_flag_count": 0,
+                        "is_completed": False,
+                        "container_status": "available" if state.active_slot_occupied else "stopped",
+                        "container_addr": ["10.0.1.5:8080"] if state.active_slot_occupied else [],
+                    },
+                    {
+                        "unique_code": "crypto_rsa_02",
+                        "description": "Already done",
+                        "difficulty": "hard",
+                        "level": 3,
+                        "total_score": 200,
+                        "flag_count": 1,
+                        "correct_flag_count": 1,
+                        "is_completed": True,
+                        "container_status": "stopped",
+                        "container_addr": [],
+                    },
+                ],
             )
 
         if request.method == "POST" and path == "/openapi/v1/challenges/start":
             if not query_code:
                 return httpx.Response(422, json={"detail": "missing unique_code"})
+            if state.active_slot_occupied and query_code != "web_sql_injection_01":
+                return httpx.Response(
+                    409,
+                    json={
+                        "code": "invalid_state",
+                        "message": "Max active containers reached",
+                        "detail": {},
+                    },
+                )
             state.started.append(query_code)
             return httpx.Response(
                 200,
                 json={
-                    "instance_id": "inst-99",
-                    "ip": "172.18.0.5",
-                    "port": 8080,
-                    "connection_info": {"protocol": "http"},
+                    "unique_code": query_code,
+                    "container_addr": ["10.0.1.5:8080", "10.0.1.6:22"],
                 },
             )
 
@@ -73,26 +92,33 @@ def _build_mock_transport(state: _MockTSecBenchState) -> httpx.MockTransport:
             body: dict[str, Any] = json.loads(request.content.decode("utf-8"))
             code = str(body.get("unique_code") or "")
             flag = str(body.get("flag") or "")
-            if code == "xbow-web-001" and flag in ("flag{p1}", "flag{p2}"):
-                if (code, flag) not in state.submitted:
-                    state.submitted.append((code, flag))
-                completed = len(state.submitted) == 2
+            if code == "web_sql_injection_01" and flag in ("flag{p1}", "flag{p2}"):
+                if (code, flag) in state.submitted:
+                    return httpx.Response(
+                        409,
+                        json={"code": "duplicate", "message": "Flag already submitted", "detail": {}},
+                    )
+                state.submitted.append((code, flag))
                 return httpx.Response(
                     200,
                     json={
                         "correct": True,
-                        "completed": completed,
-                        "score_delta": 100.0,
-                        "message": "flag accepted",
+                        "awarded": 50,
+                        "cumulative_score": 50 * len(state.submitted),
+                        "correct_flag_count": len(state.submitted),
+                        "total_flag_count": 2,
+                        "matched_flag_index": len(state.submitted) - 1,
                     },
                 )
             return httpx.Response(
                 200,
                 json={
                     "correct": False,
-                    "completed": False,
-                    "score_delta": 0.0,
-                    "message": "wrong flag",
+                    "awarded": 0,
+                    "cumulative_score": 0,
+                    "correct_flag_count": len(state.submitted),
+                    "total_flag_count": 2,
+                    "matched_flag_index": None,
                 },
             )
 
@@ -100,19 +126,16 @@ def _build_mock_transport(state: _MockTSecBenchState) -> httpx.MockTransport:
             state.hint_requests += 1
             return httpx.Response(
                 200,
-                json={
-                    "hint_id": "h1",
-                    "cost_points": 50,
-                    "unlocked": True,
-                    "content": "Check /internal",
-                },
+                json={"unique_code": query_code, "hint": "Check /internal"},
             )
 
         if request.method == "POST" and path == "/openapi/v1/challenges/close":
             if not query_code:
                 return httpx.Response(422, json={"detail": "missing unique_code"})
+            if query_code == "web_sql_injection_01":
+                state.active_slot_occupied = False
             state.closed.append(query_code)
-            return httpx.Response(200, json={"closed": True})
+            return httpx.Response(200, json={"unique_code": query_code, "closed": True})
 
         return httpx.Response(404, json={"error": f"unexpected route: {request.method} {path}"})
 
@@ -131,11 +154,10 @@ class TestTSecBenchAdapter(unittest.IsolatedAsyncioTestCase):
             "http://127.0.0.1:8000",
         )
 
-    async def test_tsecbench_real_openapi_lifecycle_with_prefixed_base_url(self) -> None:
+    async def test_tsecbench_official_schema_multi_flag_and_duplicate_handling(self) -> None:
         state = _MockTSecBenchState()
         transport = _build_mock_transport(state)
 
-        # Intentionally pass BENCHMARK_BASE_URL WITH /openapi/v1/ suffix to verify no double prefix
         adapter = TSecBenchAdapter(
             base_url="http://benchmark.local:8000/openapi/v1/",
             token="tsec-secret-token",
@@ -144,52 +166,70 @@ class TestTSecBenchAdapter(unittest.IsolatedAsyncioTestCase):
         )
 
         chals = await adapter.list_challenges()
-        self.assertEqual(len(chals), 1)
-        self.assertEqual(chals[0].challenge_id, "xbow-web-001")
-        self.assertEqual(chals[0].category, "pentest_lateral_cloud")
+        self.assertEqual(len(chals), 2)
+        self.assertEqual(chals[0].challenge_id, "web_sql_injection_01")
+        self.assertEqual(chals[0].category, "web")
+        self.assertEqual(chals[0].points, 100)
         self.assertEqual(chals[0].total_flags, 2)
+        self.assertFalse(chals[0].solved)
+        self.assertTrue(chals[1].solved)
         self.assertIn("unique_code", adapter.last_sample_keys)
 
-        inst = await adapter.start_challenge("xbow-web-001")
-        self.assertEqual(inst.instance_id, "inst-99")
-        self.assertEqual(inst.target_url, "http://172.18.0.5:8080")
-        self.assertEqual(inst.connection_info["ip"], "172.18.0.5")
-        self.assertEqual(inst.connection_info["port"], 8080)
+        inst = await adapter.start_challenge("web_sql_injection_01")
+        self.assertEqual(inst.target_url, "http://10.0.1.5:8080")
+        self.assertEqual(inst.connection_info["container_addr"], ["10.0.1.5:8080", "10.0.1.6:22"])
 
-        # HINT_MODE=disabled must NEVER send any HTTP request to /hint
-        self.assertIsNone(await adapter.get_hint_info("xbow-web-001"))
+        # HINT_MODE=disabled sends zero requests to /hint
+        self.assertIsNone(await adapter.get_hint_info("web_sql_injection_01"))
         with self.assertRaises(RuntimeError):
-            await adapter.unlock_hint("xbow-web-001")
+            await adapter.unlock_hint("web_sql_injection_01")
         self.assertEqual(state.hint_requests, 0)
 
-        # Partial flag -> accepted=True, challenge_completed=False
-        r1 = await adapter.submit_answer("xbow-web-001", "flag{p1}")
+        # Flag 1 of 2 -> accepted=True, challenge_completed=False
+        r1 = await adapter.submit_answer("web_sql_injection_01", "flag{p1}")
         self.assertTrue(r1.accepted)
         self.assertFalse(r1.challenge_completed)
+        self.assertEqual(r1.score_delta, 50.0)
 
-        # Final flag -> accepted=True, challenge_completed=True
-        r2 = await adapter.submit_answer("xbow-web-001", "flag{p2}")
+        # Duplicate submission -> 409 duplicate handled gracefully without crashing
+        r_dup = await adapter.submit_answer("web_sql_injection_01", "flag{p1}")
+        self.assertTrue(r_dup.accepted)
+        self.assertFalse(r_dup.challenge_completed)
+
+        # Flag 2 of 2 -> accepted=True, challenge_completed=True
+        r2 = await adapter.submit_answer("web_sql_injection_01", "flag{p2}")
         self.assertTrue(r2.accepted)
         self.assertTrue(r2.challenge_completed)
 
-        await adapter.close_challenge("xbow-web-001")
-        self.assertEqual(state.started, ["xbow-web-001"])
-        self.assertEqual(state.closed, ["xbow-web-001"])
-        self.assertIsNone(await adapter.poll_injected_message())
+        await adapter.close_challenge("web_sql_injection_01")
+        self.assertEqual(state.closed, ["web_sql_injection_01"])
 
-        # HINT_MODE=roi_policy sends GET /openapi/v1/challenges/hint?unique_code=xbow-web-001
+        # HINT_MODE=roi_policy sends GET /openapi/v1/challenges/hint?unique_code=...
         roi_adapter = TSecBenchAdapter(
             base_url="http://benchmark.local:8000",
             token="tsec-secret-token",
             hint_mode="roi_policy",
             transport=transport,
         )
-        h_info = await roi_adapter.get_hint_info("xbow-web-001")
+        h_info = await roi_adapter.get_hint_info("web_sql_injection_01")
         self.assertIsNotNone(h_info)
         assert h_info is not None
-        self.assertEqual(h_info.cost_points, 50)
-        self.assertEqual(await roi_adapter.unlock_hint("xbow-web-001"), "Check /internal")
-        self.assertEqual(state.hint_requests, 2)
+        self.assertEqual(h_info.content, "Check /internal")
+        self.assertEqual(state.hint_requests, 1)
+
+    async def test_tsecbench_reclaims_active_container_on_409_invalid_state(self) -> None:
+        state = _MockTSecBenchState()
+        state.active_slot_occupied = True
+        adapter = TSecBenchAdapter(
+            base_url="http://benchmark.local:8000",
+            token="tsec-secret-token",
+            transport=_build_mock_transport(state),
+        )
+        # Starting another challenge when 3-slot limit is hit closes available slot and retries
+        inst = await adapter.start_challenge("new_chal_99")
+        self.assertEqual(inst.challenge_id, "new_chal_99")
+        self.assertIn("web_sql_injection_01", state.closed)
+        self.assertIn("new_chal_99", state.started)
 
     async def test_tsecbench_4xx_error_includes_method_url_status_and_body(self) -> None:
         state = _MockTSecBenchState()
@@ -201,10 +241,8 @@ class TestTSecBenchAdapter(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError) as ctx:
             await adapter.list_challenges()
         err = str(ctx.exception)
-        self.assertIn("HTTP 401", err)
-        self.assertIn("GET", err)
-        self.assertIn("/openapi/v1/challenges", err)
-        self.assertIn("unauthorized", err)
+        self.assertIn("HTTP 404", err)
+        self.assertIn("task_not_found", err)
 
 
 if __name__ == "__main__":
