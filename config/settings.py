@@ -18,11 +18,11 @@ HintMode = Literal["disabled", "extreme_fallback", "roi_policy"]
 
 
 class ModelPricing(BaseModel):
-    """Per-1M-token pricing in USD."""
+    """Per-1M-token pricing in USD (Peak base; offpeak_discount applies off-peak)."""
 
-    input: float = 0.14
-    cached_input: float = 0.0028
-    output: float = 0.28
+    input: float = 0.30
+    cached_input: float = 0.006
+    output: float = 1.20
 
 
 class ModelTierConfig(BaseModel):
@@ -42,7 +42,7 @@ class LLMConfig(BaseModel):
     base_url: str = "https://api.deepseek.com/v1"
     api_key: str = "sk-mock-key"
 
-    fast_model: str = "deepseek-v4.1-flash"
+    fast_model: str = "deepseek-flash"
     fast_reasoning_effort: Literal["low", "medium", "high", ""] | None = "low"
     fast_base_url: str | None = None
     fast_api_key: str | None = None
@@ -196,8 +196,8 @@ class Settings(BaseSettings):
         tier_cfg = self.tiers.get(tier)
         if tier_cfg is None:
             if tier == "pro":
-                return ModelPricing(input=0.55, cached_input=0.011, output=2.19), 0.5
-            return ModelPricing(input=0.14, cached_input=0.0028, output=0.28), 0.5
+                return ModelPricing(input=1.32, cached_input=0.044, output=3.96), 0.5
+            return ModelPricing(input=0.30, cached_input=0.006, output=1.20), 0.5
         return tier_cfg.pricing_per_1m, tier_cfg.offpeak_discount
 
 

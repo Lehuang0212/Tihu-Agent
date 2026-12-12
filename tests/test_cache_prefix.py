@@ -134,6 +134,110 @@ class TestCachePrefix(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(epoch2_msgs), 2)
             self.assertIn("Previous CHAP Handoff Summary", epoch2_msgs[1]["content"])
 
+    async def test_reasoning_content_roundtrip_and_dual_model_routing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            settings = Settings(workspace_dir=ws)
+            settings.load_models_yaml()
+            settings.ensure_directories()
+
+            self.assertEqual(settings.llm.fast_model, "deepseek-flash")
+            self.assertEqual(settings.llm.pro_model, "deepseek-v4-pro")
+
+            adapter = MockAdapter(
+                challenges=[
+                    MockChallengeRecord(
+                        spec=ChallengeSpec(
+                            challenge_id="think-01",
+                            title="Thinking Mode Roundtrip",
+                            description="Verify reasoning_content is echoed back across tool calls.",
+                            category="web",
+                            difficulty="easy",
+                            points=100,
+                        ),
+                        flag="flag{reasoning_ok}",
+                    )
+                ]
+            )
+
+            turn_idx = 0
+            models_called: list[str] = []
+
+            async def handler(request: httpx.Request) -> httpx.Response:
+                nonlocal turn_idx
+                turn_idx += 1
+                body = json.loads(request.content.decode("utf-8"))
+                models_called.append(body["model"])
+
+                if turn_idx == 2:
+                    # Turn 2 MUST receive Turn 1's exact reasoning_content in historical assistant msg
+                    hist_assistant = body["messages"][2]
+                    self.assertEqual(hist_assistant["role"], "assistant")
+                    self.assertEqual(
+                        hist_assistant.get("reasoning_content"),
+                        "Internal step-1 planning thought from Pro.",
+                    )
+
+                tc = (
+                    {
+                        "id": "call_t1",
+                        "type": "function",
+                        "function": {
+                            "name": "mock_probe",
+                            "arguments": json.dumps({"action": "inspect", "target": "/"}),
+                        },
+                    }
+                    if turn_idx == 1
+                    else {
+                        "id": "call_t2",
+                        "type": "function",
+                        "function": {
+                            "name": "submit_flag",
+                            "arguments": json.dumps({"answer": "flag{reasoning_ok}"}),
+                        },
+                    }
+                )
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": f"cmpl_{turn_idx}",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "finish_reason": "tool_calls",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "reasoning_content": (
+                                        "Internal step-1 planning thought from Pro."
+                                        if turn_idx == 1
+                                        else "Submit verified flag."
+                                    ),
+                                    "tool_calls": [tc],
+                                },
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 500, "completion_tokens": 30},
+                    },
+                )
+
+            router = LLMRouter(settings, transport=httpx.MockTransport(handler))
+            solver = SolverLoop(
+                settings=settings,
+                adapter=adapter,
+                llm_router=router,
+                tools=[MockTool()],
+                budget=BudgetTracker(),
+                evolution=EvolutionMemory(settings.evolution_db_dir),
+                checkpoints=CheckpointManager(settings.checkpoints_dir),
+                logger=TraceLogger(settings.logs_dir),
+            )
+            challenges = await adapter.list_challenges()
+            outcome = await solver.solve_challenge(challenges[0])
+            self.assertTrue(outcome.solved)
+            # Both Pro (Turn 1 planning) and Flash (Turn 2 execution) are invoked in the same run
+            self.assertEqual(models_called, ["deepseek-v4-pro", "deepseek-flash"])
+
 
 if __name__ == "__main__":
     unittest.main()

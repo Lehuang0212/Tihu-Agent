@@ -241,6 +241,8 @@ class LLMRouter:
                         "role": "assistant",
                         "content": content,
                     }
+                    if msg.get("reasoning_content") is not None:
+                        assistant_msg["reasoning_content"] = msg["reasoning_content"]
                     if raw_tool_calls:
                         assistant_msg["tool_calls"] = raw_tool_calls
 
@@ -275,7 +277,11 @@ class LLMRouter:
             if template_path and template_path.exists()
             else "Summarize the session into JSON keys: summary_text, new_facts, dead_ends, next_priorities."
         )
-        compact_history = json.dumps(recent_messages[-12:], ensure_ascii=False)[:8000]
+        sanitized_recent = [
+            {k: v for k, v in m.items() if k != "reasoning_content"}
+            for m in recent_messages[-12:]
+        ]
+        compact_history = json.dumps(sanitized_recent, ensure_ascii=False)[:8000]
         resp = await self.chat(
             tier="fast",
             messages=[
@@ -286,7 +292,7 @@ class LLMRouter:
                 },
             ],
             tools=None,
-            reasoning_effort="medium",
+            reasoning_effort="low",
             temperature=0.1,
             record_payload=False,
         )
