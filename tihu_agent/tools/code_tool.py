@@ -1,0 +1,211 @@
+"""Source code & truncated-log inspection tool (directory tree, search, line-range read)."""
+
+from __future__ import annotations
+
+import fnmatch
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+from tihu_agent.tools.base import (
+    MAX_TOOL_SUMMARY_CHARS,
+    BaseTool,
+    ToolResult,
+    truncate_output,
+)
+
+_SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".mypy_cache", ".pytest_cache"}
+
+
+class CodeTool(BaseTool):
+    """Read-only source navigation, regex/keyword search, and line-numbered file/log reader."""
+
+    name = "code_inspect"
+    description = (
+        "Inspect source directories or truncated full_log_path files. Actions: "
+        "'tree' (directory overview), 'search' (regex/substring match), 'read_lines' (1-indexed line slice)."
+    )
+    parameters_schema = {
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["tree", "search", "read_lines"],
+                "description": "Inspection action.",
+            },
+            "path": {
+                "type": "string",
+                "description": "File or directory path (supports absolute full_log_path).",
+            },
+            "pattern": {
+                "type": "string",
+                "description": "Search pattern (required for action='search').",
+            },
+            "regex": {
+                "type": "boolean",
+                "description": "Interpret pattern as regex when true (default true).",
+            },
+            "include_glob": {
+                "type": "string",
+                "description": "Optional filename glob filter for search (e.g. '*.py').",
+            },
+            "start_line": {
+                "type": "integer",
+                "description": "1-indexed start line for read_lines (default 1).",
+            },
+            "end_line": {
+                "type": "integer",
+                "description": "1-indexed end line for read_lines (default start_line + 120).",
+            },
+            "max_depth": {
+                "type": "integer",
+                "description": "Maximum directory traversal depth for tree (default 3).",
+            },
+            "max_results": {
+                "type": "integer",
+                "description": "Maximum search matches to return (default 60).",
+            },
+        },
+        "required": ["action", "path"],
+        "additionalProperties": False,
+    }
+
+    def __init__(self, root_dir: Path | None = None) -> None:
+        self.root_dir = Path(root_dir) if root_dir else Path.cwd()
+
+    def _resolve_path(self, raw_path: str) -> Path:
+        p = Path(raw_path)
+        if not p.is_absolute():
+            p = self.root_dir / p
+        return p.resolve()
+
+    def _build_tree(self, base: Path, max_depth: int) -> str:
+        lines: list[str] = [f"{base.name}/"]
+
+        def walk(curr: Path, prefix: str, depth: int) -> None:
+            if depth > max_depth or len(lines) >= 250:
+                return
+            try:
+                entries = sorted(
+                    [e for e in curr.iterdir() if e.name not in _SKIP_DIRS],
+                    key=lambda p: (not p.is_dir(), p.name.lower()),
+                )
+            except OSError:
+                return
+            for idx, entry in enumerate(entries):
+                is_last = idx == len(entries) - 1
+                connector = "`-- " if is_last else "|-- "
+                suffix = "/" if entry.is_dir() else f" ({entry.stat().st_size}B)"
+                lines.append(f"{prefix}{connector}{entry.name}{suffix}")
+                if entry.is_dir() and depth < max_depth:
+                    child_prefix = prefix + ("    " if is_last else "|   ")
+                    walk(entry, child_prefix, depth + 1)
+
+        walk(base, "", 1)
+        return "\n".join(lines)
+
+    def _search(
+        self,
+        target: Path,
+        pattern: str,
+        *,
+        use_regex: bool,
+        include_glob: str | None,
+        max_results: int,
+    ) -> list[str]:
+        compiled = re.compile(pattern) if use_regex else None
+        files_to_scan: list[Path] = []
+        if target.is_file():
+            files_to_scan.append(target)
+        else:
+            for root, dirs, files in os.walk(target):
+                dirs[:] = [d for d in sorted(dirs) if d not in _SKIP_DIRS]
+                for fname in sorted(files):
+                    if include_glob and not fnmatch.fnmatch(fname, include_glob):
+                        continue
+                    files_to_scan.append(Path(root) / fname)
+
+        matches: list[str] = []
+        for fpath in files_to_scan:
+            if len(matches) >= max_results:
+                break
+            try:
+                if fpath.stat().st_size > 2 * 1024 * 1024:
+                    continue
+                content = fpath.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for lineno, line in enumerate(content.splitlines(), 1):
+                hit = bool(compiled.search(line)) if compiled is not None else (pattern in line)
+                if hit:
+                    rel = str(fpath)
+                    matches.append(f"{rel}:L{lineno}: {line[:240]}")
+                    if len(matches) >= max_results:
+                        break
+        return matches
+
+    async def execute(self, *, log_dir: Path | None = None, **kwargs: Any) -> ToolResult:
+        action = str(kwargs.get("action", "")).strip()
+        raw_path = str(kwargs.get("path", "")).strip()
+        if not raw_path:
+            return ToolResult(ok=False, summary="Missing required 'path'.", error="missing_path")
+
+        target = self._resolve_path(raw_path)
+        if not target.exists():
+            return ToolResult(ok=False, summary=f"Path not found: {target}", error="path_not_found")
+
+        if action == "tree":
+            if not target.is_dir():
+                return ToolResult(ok=False, summary=f"Not a directory: {target}", error="not_a_directory")
+            max_depth = max(1, min(int(kwargs.get("max_depth", 3)), 6))
+            raw_out = self._build_tree(target, max_depth)
+
+        elif action == "search":
+            pattern = str(kwargs.get("pattern", ""))
+            if not pattern:
+                return ToolResult(ok=False, summary="Missing 'pattern' for search.", error="missing_pattern")
+            use_regex = bool(kwargs.get("regex", True))
+            include_glob = kwargs.get("include_glob")
+            max_results = max(1, min(int(kwargs.get("max_results", 60)), 200))
+            try:
+                hits = self._search(
+                    target,
+                    pattern,
+                    use_regex=use_regex,
+                    include_glob=str(include_glob) if include_glob else None,
+                    max_results=max_results,
+                )
+            except re.error as exc:
+                return ToolResult(ok=False, summary=f"Invalid regex '{pattern}': {exc}", error="invalid_regex")
+            raw_out = "\n".join(hits) if hits else f"No matches for {pattern!r} in {target}."
+
+        elif action == "read_lines":
+            if not target.is_file():
+                return ToolResult(ok=False, summary=f"Not a file: {target}", error="not_a_file")
+            start_line = max(1, int(kwargs.get("start_line", 1)))
+            end_line = int(kwargs.get("end_line", start_line + 120))
+            if end_line < start_line:
+                end_line = start_line
+            lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+            total = len(lines)
+            slice_lines = lines[start_line - 1 : end_line]
+            numbered = [f"L{idx}: {text}" for idx, text in enumerate(slice_lines, start=start_line)]
+            header = f"File: {target} (lines {start_line}-{min(end_line, total)} of {total})\n"
+            raw_out = header + "\n".join(numbered)
+
+        else:
+            return ToolResult(ok=False, summary=f"Unsupported action: {action}", error="invalid_action")
+
+        summary, truncated, full_log_path = truncate_output(
+            raw_out,
+            max_chars=MAX_TOOL_SUMMARY_CHARS,
+            log_dir=log_dir,
+            tool_name=self.name,
+        )
+        return ToolResult(
+            ok=True,
+            summary=summary,
+            full_log_path=full_log_path,
+            truncated=truncated,
+        )

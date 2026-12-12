@@ -1,0 +1,212 @@
+"""Pydantic settings loader supporting single/multi-vendor routing and env overrides."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import AliasChoices, BaseModel, Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+PlatformAdapterMode = Literal["mock", "tsecbench", "aliyun"]
+HintMode = Literal["disabled", "extreme_fallback", "roi_policy"]
+
+
+class ModelPricing(BaseModel):
+    """Per-1M-token pricing in USD."""
+
+    input: float = 0.14
+    cached_input: float = 0.0028
+    output: float = 0.28
+
+
+class ModelTierConfig(BaseModel):
+    """Configuration for a single model tier (fast or pro)."""
+
+    model: str
+    default_reasoning_effort: Literal["low", "medium", "high"] = "low"
+    max_context_tokens: int = 64000
+    max_output_tokens: int = 4096
+    pricing_per_1m: ModelPricing = Field(default_factory=ModelPricing)
+    offpeak_discount: float = 0.5
+
+
+class LLMConfig(BaseModel):
+    """OpenAI-compatible LLM routing settings supporting single or split endpoints."""
+
+    base_url: str = "https://api.deepseek.com/v1"
+    api_key: str = "sk-mock-key"
+
+    fast_model: str = "deepseek-v4.1-flash"
+    fast_reasoning_effort: Literal["low", "medium", "high", ""] | None = "low"
+    fast_base_url: str | None = None
+    fast_api_key: str | None = None
+
+    pro_model: str = "deepseek-v4-pro"
+    pro_reasoning_effort: Literal["low", "medium", "high", ""] | None = "high"
+    pro_base_url: str | None = None
+    pro_api_key: str | None = None
+
+    request_timeout_sec: float = 60.0
+    max_retries: int = 3
+    retry_backoff_sec: float = 1.0
+
+    def resolve_tier_endpoint(self, tier: Literal["fast", "pro"]) -> tuple[str, str, str, str | None]:
+        """Return (base_url, api_key, model, reasoning_effort) for the requested tier."""
+        if tier == "pro":
+            return (
+                (self.pro_base_url or self.base_url).rstrip("/"),
+                self.pro_api_key or self.api_key,
+                self.pro_model,
+                self.pro_reasoning_effort or None,
+            )
+        return (
+            (self.fast_base_url or self.base_url).rstrip("/"),
+            self.fast_api_key or self.api_key,
+            self.fast_model,
+            self.fast_reasoning_effort or None,
+        )
+
+
+class BudgetConfig(BaseModel):
+    """Token, time, CHAP handoff, and HintChestPolicy thresholds."""
+
+    session_hours: float = 8.0
+    scouting_phase_ratio: float = 0.25
+    attack_phase_ratio: float = 0.55
+    endgame_phase_ratio: float = 0.20
+
+    max_total_cost_usd: float = 20.0
+    challenge_max_cost_usd: float = 2.5
+    scouting_step_budget: int = 8
+    challenge_max_steps: int = 45
+
+    chap_step_threshold: int = 12
+    chap_token_threshold: int = 48000
+    repeat_error_threshold: int = 3
+    stagnant_escalate_threshold: int = 3
+
+    hint_min_steps_before_unlock: int = 10
+    hint_stagnant_steps: int = 4
+    hint_min_reserve_points: int = 100
+    hint_high_stall_categories: list[str] = Field(
+        default_factory=lambda: [
+            "binary_reverse",
+            "source_audit",
+            "agent_vs_agent",
+            "web",
+            "simulated_social",
+            "pentest_lateral_cloud",
+        ]
+    )
+
+
+class ToolConfig(BaseModel):
+    """Tool execution guardrails locked by Global-Plan Chapter 5.1."""
+
+    max_summary_chars: int = 3000
+    default_timeout_sec: float = 30.0
+    max_timeout_sec: float = 120.0
+
+
+class Settings(BaseSettings):
+    """Global settings with YAML model table loading and PLATFORM_ADAPTER / HINT_MODE switches."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="TIHU_",
+        env_nested_delimiter="__",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    platform_adapter: PlatformAdapterMode = Field(
+        default="mock",
+        validation_alias=AliasChoices("PLATFORM_ADAPTER", "TIHU_PLATFORM_ADAPTER", "TIHU_RUN_MODE"),
+    )
+    hint_mode: HintMode = Field(
+        default="roi_policy",
+        validation_alias=AliasChoices("HINT_MODE", "TIHU_HINT_MODE"),
+    )
+    benchmark_base_url: str = Field(
+        default="",
+        validation_alias=AliasChoices("BENCHMARK_BASE_URL", "TIHU_BENCHMARK_BASE_URL"),
+    )
+    benchmark_token: str = Field(
+        default="",
+        validation_alias=AliasChoices("BENCHMARK_TOKEN", "TIHU_BENCHMARK_TOKEN"),
+    )
+
+    workspace_dir: Path = PROJECT_ROOT / "workspace_data"
+    prompts_dir: Path = PROJECT_ROOT / "tihu_agent" / "prompts"
+    models_yaml_path: Path = PROJECT_ROOT / "config" / "models.yaml"
+
+    llm: LLMConfig = Field(default_factory=LLMConfig)
+    budget: BudgetConfig = Field(default_factory=BudgetConfig)
+    tools: ToolConfig = Field(default_factory=ToolConfig)
+    tiers: dict[str, ModelTierConfig] = Field(default_factory=dict)
+    offpeak_mode: bool = False
+
+    @property
+    def checkpoints_dir(self) -> Path:
+        return self.workspace_dir / "checkpoints"
+
+    @property
+    def evolution_db_dir(self) -> Path:
+        return self.workspace_dir / "evolution_db"
+
+    @property
+    def custom_scripts_dir(self) -> Path:
+        return self.evolution_db_dir / "custom_scripts"
+
+    @property
+    def logs_dir(self) -> Path:
+        return self.workspace_dir / "logs"
+
+    def ensure_directories(self) -> None:
+        """Create required persistent workspace directories if missing."""
+        for directory in (
+            self.workspace_dir,
+            self.checkpoints_dir,
+            self.evolution_db_dir,
+            self.custom_scripts_dir,
+            self.logs_dir,
+        ):
+            directory.mkdir(parents=True, exist_ok=True)
+
+    def load_models_yaml(self) -> None:
+        """Load model pricing and tier metadata from config/models.yaml."""
+        if not self.models_yaml_path.exists():
+            return
+        raw: dict[str, Any] = yaml.safe_load(self.models_yaml_path.read_text(encoding="utf-8")) or {}
+        tiers_raw = raw.get("tiers", {})
+        parsed_tiers: dict[str, ModelTierConfig] = {}
+        for tier_name, tier_data in tiers_raw.items():
+            parsed_tiers[tier_name] = ModelTierConfig.model_validate(tier_data)
+        if parsed_tiers:
+            self.tiers = parsed_tiers
+
+    def get_tier_pricing(self, tier: Literal["fast", "pro"]) -> tuple[ModelPricing, float]:
+        """Return pricing table and offpeak multiplier for a tier."""
+        tier_cfg = self.tiers.get(tier)
+        if tier_cfg is None:
+            if tier == "pro":
+                return ModelPricing(input=0.55, cached_input=0.011, output=2.19), 0.5
+            return ModelPricing(input=0.14, cached_input=0.0028, output=0.28), 0.5
+        return tier_cfg.pricing_per_1m, tier_cfg.offpeak_discount
+
+
+@lru_cache(maxsize=1)
+def load_settings(workspace_dir: Path | None = None) -> Settings:
+    """Load and cache Settings instance; optionally override workspace_dir."""
+    settings = Settings()
+    if workspace_dir is not None:
+        settings.workspace_dir = Path(workspace_dir)
+    settings.load_models_yaml()
+    settings.ensure_directories()
+    return settings

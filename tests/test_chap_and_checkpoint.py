@@ -1,0 +1,283 @@
+"""Verify CHAP context handoff, atomic Checkpoint crash/restart recovery, and HintChestPolicy."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import httpx
+
+from config.settings import Settings
+from tihu_agent.adapters.base import ChallengeSpec
+from tihu_agent.adapters.mock_adapter import MockAdapter, MockChallengeRecord
+from tihu_agent.core.budget import BudgetTracker, ChallengeBudgetStats, HintChestPolicy
+from tihu_agent.core.llm_router import LLMRouter, _extract_json_dict
+from tihu_agent.core.orchestrator import Orchestrator
+from tihu_agent.tools.mock_tool import MockTool
+
+
+class TestChapAndCheckpoint(unittest.IsolatedAsyncioTestCase):
+    async def test_mid_challenge_shutdown_and_resume_preserves_blackboard_and_chap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            settings = Settings(workspace_dir=ws)
+            settings.budget.chap_step_threshold = 2
+            settings.budget.scouting_step_budget = 3
+            settings.ensure_directories()
+
+            adapter = MockAdapter(
+                challenges=[
+                    MockChallengeRecord(
+                        spec=ChallengeSpec(
+                            challenge_id="resume-01",
+                            title="Checkpoint Resume Test",
+                            description="Requires 4 steps across CHAP and simulated restart.",
+                            category="web",
+                            difficulty="easy",
+                            points=150,
+                        ),
+                        flag="flag{resumed_cleanly}",
+                    )
+                ]
+            )
+
+            call_idx = 0
+
+            async def handler(request: httpx.Request) -> httpx.Response:
+                nonlocal call_idx
+                call_idx += 1
+                if call_idx == 1:
+                    tc = {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {
+                            "name": "update_blackboard",
+                            "arguments": json.dumps(
+                                {
+                                    "entry_type": "fact",
+                                    "content": "Admin panel located at /secret-admin",
+                                    "detail": "Observed in initial scan",
+                                }
+                            ),
+                        },
+                    }
+                elif call_idx == 2:
+                    tc = {
+                        "id": "c2",
+                        "type": "function",
+                        "function": {
+                            "name": "update_blackboard",
+                            "arguments": json.dumps(
+                                {
+                                    "entry_type": "rule_out",
+                                    "content": "/login SQLi",
+                                    "detail": "Parameterized query verified",
+                                }
+                            ),
+                        },
+                    }
+                elif call_idx == 3:
+                    tc = {
+                        "id": "c3",
+                        "type": "function",
+                        "function": {
+                            "name": "mock_probe",
+                            "arguments": json.dumps({"action": "exploit", "target": "/secret-admin"}),
+                        },
+                    }
+                else:
+                    tc = {
+                        "id": "c4",
+                        "type": "function",
+                        "function": {
+                            "name": "submit_flag",
+                            "arguments": json.dumps({"answer": "flag{resumed_cleanly}"}),
+                        },
+                    }
+
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": f"cmpl_{call_idx}",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "finish_reason": "tool_calls",
+                                "message": {"role": "assistant", "content": "", "tool_calls": [tc]},
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 500, "completion_tokens": 25},
+                    },
+                )
+
+            transport = httpx.MockTransport(handler)
+
+            # Phase A: Run only 1 scouting cycle (3 steps), triggering CHAP at step 2 -> step 3 in epoch 2,
+            # then simulate process shutdown by discarding Orchestrator instance.
+            orch1 = Orchestrator(
+                settings=settings,
+                adapter=adapter,
+                llm_router=LLMRouter(settings, transport=transport),
+                tools=[MockTool()],
+            )
+            state1 = await orch1.run(max_cycles=1)
+            self.assertEqual(state1.solved_ids, [])
+            cp1 = orch1.inspect_challenge_checkpoint("resume-01")
+            self.assertIsNotNone(cp1)
+            assert cp1 is not None
+            self.assertEqual(cp1.global_step, 3)
+            self.assertEqual(cp1.chap_epoch, 2)
+            self.assertEqual(len(cp1.blackboard.verified_facts), 1)
+            self.assertEqual(len(cp1.blackboard.ruled_out), 1)
+
+            # Phase B: Brand new Orchestrator instance restores from disk and finishes solving on step 4!
+            # Advance budget phase to attack by simulating elapsed scouting time so full solve runs.
+            orch2 = Orchestrator(
+                settings=settings,
+                adapter=adapter,
+                llm_router=LLMRouter(settings, transport=transport),
+                tools=[MockTool()],
+            )
+            self.assertEqual(orch2.state.total_runs, 2)
+            orch2.state.budget.session_elapsed_sec = settings.budget.session_hours * 3600.0 * 0.30
+            state2 = await orch2.run(max_cycles=2)
+
+            self.assertIn("resume-01", state2.solved_ids)
+            cp2 = orch2.inspect_challenge_checkpoint("resume-01")
+            assert cp2 is not None
+            self.assertTrue(cp2.solved)
+            self.assertEqual(cp2.global_step, 4)
+            # Facts and ruled_out items survived restart intact
+            self.assertEqual(cp2.blackboard.verified_facts[0].statement, "Admin panel located at /secret-admin")
+            self.assertEqual(cp2.blackboard.ruled_out[0].item, "/login SQLi")
+
+    async def test_hint_chest_policy_enforces_roi_gates(self) -> None:
+        settings = Settings()
+        policy = HintChestPolicy(settings.budget)
+        adapter = MockAdapter(initial_points=200)
+        chal = (await adapter.list_challenges())[0]  # cost=30
+        hint_info = await adapter.get_hint_info(chal.challenge_id)
+
+        # Gate 1: Not enough steps -> deny
+        d1 = await policy.evaluate(
+            challenge=chal,
+            stats=ChallengeBudgetStats(challenge_id=chal.challenge_id, steps_used=3, stagnant_steps=5),
+            hint_info=hint_info,
+            available_points=200,
+        )
+        self.assertFalse(d1.should_unlock)
+
+        # Gate 2: Not enough reserve margin (200 - 150 < 100) -> deny
+        assert hint_info is not None
+        expensive_hint = hint_info.model_copy(update={"cost_points": 150})
+        d2 = await policy.evaluate(
+            challenge=chal,
+            stats=ChallengeBudgetStats(challenge_id=chal.challenge_id, steps_used=12, stagnant_steps=5),
+            hint_info=expensive_hint,
+            available_points=200,
+        )
+        self.assertFalse(d2.should_unlock)
+
+        # Gate 3: All conditions met in roi_policy -> approve
+        d3 = await policy.evaluate(
+            challenge=chal,
+            stats=ChallengeBudgetStats(challenge_id=chal.challenge_id, steps_used=12, stagnant_steps=5),
+            hint_info=hint_info,
+            available_points=200,
+        )
+        self.assertTrue(d3.should_unlock)
+
+        # Gate 4: Disabled mode (TSecBench default) blocks unlocking even when all ROI gates pass
+        disabled_policy = HintChestPolicy(settings.budget, hint_mode="disabled")
+        d4 = await disabled_policy.evaluate(
+            challenge=chal,
+            stats=ChallengeBudgetStats(challenge_id=chal.challenge_id, steps_used=12, stagnant_steps=5),
+            hint_info=hint_info,
+            available_points=200,
+        )
+        self.assertFalse(d4.should_unlock)
+        self.assertEqual(d4.reason, "hint_mode_disabled")
+
+    def test_extract_json_dict_handles_raw_and_fenced_json(self) -> None:
+        self.assertEqual(_extract_json_dict('{"a": 1}'), {"a": 1})
+        self.assertEqual(_extract_json_dict('```json\n{"a": 2}\n```'), {"a": 2})
+
+    async def test_scouting_rotates_to_next_challenge_after_slice(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            settings = Settings(workspace_dir=ws)
+            settings.budget.scouting_step_budget = 1
+            settings.ensure_directories()
+
+            adapter = MockAdapter(
+                challenges=[
+                    MockChallengeRecord(
+                        spec=ChallengeSpec(
+                            challenge_id="c1",
+                            title="First Easy",
+                            description="First",
+                            category="web",
+                            difficulty="easy",
+                            points=200,
+                        ),
+                        flag="flag{1}",
+                    ),
+                    MockChallengeRecord(
+                        spec=ChallengeSpec(
+                            challenge_id="c2",
+                            title="Second Easy",
+                            description="Second",
+                            category="web",
+                            difficulty="easy",
+                            points=100,
+                        ),
+                        flag="flag{2}",
+                    ),
+                ]
+            )
+
+            seen_cids: list[str] = []
+
+            async def handler(request: httpx.Request) -> httpx.Response:
+                body = json.loads(request.content.decode("utf-8"))
+                intro = body["messages"][1]["content"]
+                cid = "c1" if "- ID: `c1`" in intro else "c2"
+                seen_cids.append(cid)
+                tc = {
+                    "id": f"call_{len(seen_cids)}",
+                    "type": "function",
+                    "function": {
+                        "name": "mock_probe",
+                        "arguments": json.dumps({"action": "inspect", "target": cid}),
+                    },
+                }
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "cmpl",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "finish_reason": "tool_calls",
+                                "message": {"role": "assistant", "content": "", "tool_calls": [tc]},
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 10},
+                    },
+                )
+
+            orch = Orchestrator(
+                settings=settings,
+                adapter=adapter,
+                llm_router=LLMRouter(settings, transport=httpx.MockTransport(handler)),
+                tools=[MockTool()],
+            )
+            state = await orch.run(max_cycles=2)
+            self.assertEqual(seen_cids, ["c1", "c2"])
+            self.assertEqual(set(state.scouted_ids), {"c1", "c2"})
+
+
+if __name__ == "__main__":
+    unittest.main()

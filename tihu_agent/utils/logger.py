@@ -1,0 +1,73 @@
+"""Structured JSONL full-chain audit logger with token/cache metrics."""
+
+from __future__ import annotations
+
+import json
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+
+class TraceLogger:
+    """Append-only JSONL audit logger for LLM calls, tool runs, CHAP handoffs, and checkpoints."""
+
+    def __init__(self, log_dir: Path, run_id: str | None = None, echo_stdout: bool = False) -> None:
+        self.log_dir = Path(log_dir)
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        self.run_id = run_id or datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S") + "_" + uuid4().hex[:6]
+        self.trace_file = self.log_dir / f"trace_{self.run_id}.jsonl"
+        self.echo_stdout = echo_stdout
+        self._lock = threading.Lock()
+
+    def log_event(
+        self,
+        event_type: str,
+        *,
+        challenge_id: str | None = None,
+        model: str | None = None,
+        tier: str | None = None,
+        usage: dict[str, Any] | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Write a single structured JSONL event atomically under a thread lock."""
+        record: dict[str, Any] = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "run_id": self.run_id,
+            "event_type": event_type,
+            "challenge_id": challenge_id,
+            "model": model,
+            "tier": tier,
+            "usage": usage or {},
+            "data": data or {},
+        }
+        line = json.dumps(record, ensure_ascii=False, default=str)
+        with self._lock:
+            with self.trace_file.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+                fh.flush()
+        if self.echo_stdout:
+            summary_bits = [f"[{event_type}]"]
+            if challenge_id:
+                summary_bits.append(f"chal={challenge_id}")
+            if tier:
+                summary_bits.append(f"tier={tier}")
+            if usage:
+                summary_bits.append(
+                    f"tokens(in={usage.get('prompt_tokens', 0)},cache={usage.get('cached_tokens', 0)},out={usage.get('completion_tokens', 0)})"
+                )
+            print(" ".join(summary_bits))
+        return record
+
+    def read_events(self) -> list[dict[str, Any]]:
+        """Read all recorded JSONL events for inspection or verification."""
+        if not self.trace_file.exists():
+            return []
+        events: list[dict[str, Any]] = []
+        with self.trace_file.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                stripped = line.strip()
+                if stripped:
+                    events.append(json.loads(stripped))
+        return events

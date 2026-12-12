@@ -1,0 +1,32 @@
+# Model Mapping & Cost Estimation Table (USD per 1M tokens)
+# Used by BudgetTracker for real-time token & cost accounting.
+
+default_tier: fast
+
+tiers:
+  fast:
+    model: "deepseek-v4.1-flash"
+    default_reasoning_effort: "low"
+    max_context_tokens: 64000
+    max_output_tokens: 4096
+    pricing_per_1m:
+      input: 0.14
+      cached_input: 0.0028   # ~1/50 cache hit discount
+      output: 0.28
+    offpeak_discount: 0.5
+
+  pro:
+    model: "deepseek-v4-pro"
+    default_reasoning_effort: "high"
+    max_context_tokens: 128000
+    max_output_tokens: 8192
+    pricing_per_1m:
+      input: 0.55
+      cached_input: 0.011    # ~1/50 cache hit discount
+      output: 2.19
+    offpeak_discount: 0.5
+
+# Fallback model overrides if gateway uses vendor-prefixed names
+aliases:
+  deepseek-chat: fast
+  deepseek-reasoner: pro

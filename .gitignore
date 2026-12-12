@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environment & Secrets
+.env
+.env.local
+.venv/
+venv/
+
+# Runtime Persistent Data
+workspace_data/
+
+# Local IDE / Tooling Metadata
+.commandcode/
+.vscode/
+.idea/

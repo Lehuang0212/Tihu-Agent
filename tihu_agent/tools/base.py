@@ -1,0 +1,300 @@
+"""Tool execution contracts, head/tail output truncation, and ordered registry."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import signal
+import subprocess
+import sys
+from abc import ABC, abstractmethod
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from pydantic import BaseModel, Field, field_validator
+
+MAX_TOOL_SUMMARY_CHARS = 3000
+DEFAULT_TOOL_TIMEOUT_SEC = 30.0
+MAX_TOOL_TIMEOUT_SEC = 120.0
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def strip_ansi(text: str) -> str:
+    """Remove terminal ANSI color/control sequences for cleaner token usage."""
+    return _ANSI_ESCAPE_RE.sub("", text)
+
+
+async def terminate_process_tree(proc: asyncio.subprocess.Process) -> None:
+    """Terminate a subprocess and its entire child process group across OSes."""
+    if proc.returncode is not None:
+        return
+    if sys.platform == "win32":
+        try:
+            killer = await asyncio.create_subprocess_exec(
+                "taskkill",
+                "/F",
+                "/T",
+                "/PID",
+                str(proc.pid),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(killer.wait(), timeout=5.0)
+        except Exception:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+    else:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except Exception:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=3.0)
+    except Exception:
+        pass
+
+
+async def run_subprocess_safe(
+    cmd: str | list[str],
+    *,
+    shell: bool = False,
+    cwd: str | Path | None = None,
+    env: dict[str, str] | None = None,
+    timeout_sec: float = DEFAULT_TOOL_TIMEOUT_SEC,
+    log_dir: Path | None = None,
+    tool_name: str = "subprocess",
+) -> ToolResult:
+    """Execute a subprocess with clamped hard timeout, process-group kill, and truncation."""
+    timeout = max(0.1, min(float(timeout_sec), MAX_TOOL_TIMEOUT_SEC))
+    merged_env = os.environ.copy()
+    if env:
+        merged_env.update({str(k): str(v) for k, v in env.items()})
+
+    spawn_kwargs: dict[str, Any] = {
+        "stdout": asyncio.subprocess.PIPE,
+        "stderr": asyncio.subprocess.PIPE,
+        "cwd": str(cwd) if cwd else None,
+        "env": merged_env,
+    }
+    if sys.platform == "win32":
+        spawn_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        spawn_kwargs["start_new_session"] = True
+
+    if shell:
+        proc = await asyncio.create_subprocess_shell(str(cmd), **spawn_kwargs)
+    else:
+        if isinstance(cmd, str):
+            raise ValueError("cmd must be a list[str] when shell=False")
+        proc = await asyncio.create_subprocess_exec(*cmd, **spawn_kwargs)
+
+    try:
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        await terminate_process_tree(proc)
+        return ToolResult(
+            ok=False,
+            summary=f"Command timed out after {timeout:.1f}s and process group was terminated.",
+            error="timeout",
+        )
+
+    stdout = strip_ansi(stdout_b.decode("utf-8", errors="replace"))
+    stderr = strip_ansi(stderr_b.decode("utf-8", errors="replace"))
+    combined = f"exit_code={proc.returncode}\n"
+    if stdout:
+        combined += f"[stdout]\n{stdout}\n"
+    if stderr:
+        combined += f"[stderr]\n{stderr}\n"
+
+    summary, truncated, full_log_path = truncate_output(
+        combined.strip(),
+        max_chars=MAX_TOOL_SUMMARY_CHARS,
+        log_dir=log_dir,
+        tool_name=tool_name,
+    )
+    ok = proc.returncode == 0
+    return ToolResult(
+        ok=ok,
+        summary=summary,
+        full_log_path=full_log_path,
+        truncated=truncated,
+        error=None if ok else f"exit_code={proc.returncode}",
+    )
+
+
+def truncate_output(
+    raw_text: str,
+    *,
+    max_chars: int = MAX_TOOL_SUMMARY_CHARS,
+    log_dir: Path | None = None,
+    tool_name: str = "tool",
+) -> tuple[str, bool, str | None]:
+    """Truncate output via head+tail preservation and persist full raw text when needed.
+
+    Strictly guarantees len(summary) <= max_chars.
+    """
+    if len(raw_text) <= max_chars:
+        return raw_text, False, None
+
+    full_log_path: str | None = None
+    if log_dir is not None:
+        log_dir_path = Path(log_dir)
+        log_dir_path.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        file_path = log_dir_path / f"{tool_name}_{stamp}_{uuid4().hex[:8]}.log"
+        file_path.write_text(raw_text, encoding="utf-8")
+        full_log_path = str(file_path)
+
+    omitted = len(raw_text) - max_chars
+    marker = (
+        f"\n... [TRUNCATED {omitted}+ chars; full_log_path={full_log_path or 'N/A'}] ...\n"
+    )
+    if len(marker) >= max_chars:
+        return raw_text[:max_chars], True, full_log_path
+
+    remaining = max_chars - len(marker)
+    head_len = int(remaining * 0.65)
+    tail_len = remaining - head_len
+    summary = raw_text[:head_len] + marker + (raw_text[-tail_len:] if tail_len > 0 else "")
+    if len(summary) > max_chars:
+        summary = summary[:max_chars]
+    return summary, True, full_log_path
+
+
+class ToolResult(BaseModel):
+    """Locked output contract for all Tihu-Agent tools (Global-Plan Chapter 5.1)."""
+
+    ok: bool
+    summary: str
+    full_log_path: str | None = None
+    truncated: bool = False
+    error: str | None = None
+
+    @field_validator("summary")
+    @classmethod
+    def _enforce_max_summary_len(cls, value: str) -> str:
+        if len(value) > MAX_TOOL_SUMMARY_CHARS:
+            raise ValueError(
+                f"ToolResult.summary exceeds {MAX_TOOL_SUMMARY_CHARS} chars ({len(value)}); "
+                "use truncate_output() before returning."
+            )
+        return value
+
+
+class BaseTool(ABC):
+    """Abstract base class for all tools executed by the SolverLoop."""
+
+    name: str
+    description: str
+    parameters_schema: dict[str, Any]
+    default_timeout_sec: float = DEFAULT_TOOL_TIMEOUT_SEC
+
+    def to_openai_schema(self) -> dict[str, Any]:
+        """Return deterministic OpenAI tool schema for Prefix Caching stability."""
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": self.parameters_schema,
+            },
+        }
+
+    @abstractmethod
+    async def execute(self, *, log_dir: Path | None = None, **kwargs: Any) -> ToolResult:
+        """Execute tool logic and return a compliant ToolResult."""
+
+    async def safe_execute(
+        self,
+        *,
+        log_dir: Path | None = None,
+        timeout_sec: float | None = None,
+        **kwargs: Any,
+    ) -> ToolResult:
+        """Run execute() with clamped hard timeout and automatic summary truncation."""
+        requested = self.default_timeout_sec if timeout_sec is None else float(timeout_sec)
+        clamped_timeout = max(0.1, min(requested, MAX_TOOL_TIMEOUT_SEC))
+        try:
+            result = await asyncio.wait_for(
+                self.execute(log_dir=log_dir, timeout_sec=clamped_timeout, **kwargs),
+                timeout=clamped_timeout + 1.0,
+            )
+        except asyncio.TimeoutError:
+            return ToolResult(
+                ok=False,
+                summary=f"Tool '{self.name}' timed out after {clamped_timeout:.1f}s.",
+                error="timeout",
+            )
+        except Exception as exc:
+            err_msg = f"Tool '{self.name}' failed: {type(exc).__name__}: {exc}"
+            summary, truncated, full_log = truncate_output(
+                err_msg, max_chars=MAX_TOOL_SUMMARY_CHARS, log_dir=log_dir, tool_name=self.name
+            )
+            return ToolResult(
+                ok=False,
+                summary=summary,
+                full_log_path=full_log,
+                truncated=truncated,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+
+        if len(result.summary) > MAX_TOOL_SUMMARY_CHARS:
+            summary, truncated, full_log = truncate_output(
+                result.summary,
+                max_chars=MAX_TOOL_SUMMARY_CHARS,
+                log_dir=log_dir,
+                tool_name=self.name,
+            )
+            return ToolResult(
+                ok=result.ok,
+                summary=summary,
+                full_log_path=result.full_log_path or full_log,
+                truncated=True,
+                error=result.error,
+            )
+        return result
+
+
+class ToolRegistry:
+    """Ordered registry guaranteeing identical tools[...] schema ordering across turns."""
+
+    def __init__(self, tools: list[BaseTool] | None = None) -> None:
+        self._tools: list[BaseTool] = []
+        self._by_name: dict[str, BaseTool] = {}
+        self._frozen_schemas: list[dict[str, Any]] | None = None
+        if tools:
+            for tool in tools:
+                self.register(tool)
+
+    def register(self, tool: BaseTool) -> None:
+        if self._frozen_schemas is not None:
+            raise RuntimeError("Cannot register tools after schemas are frozen for Prefix Caching.")
+        if tool.name in self._by_name:
+            raise ValueError(f"Duplicate tool registration: {tool.name}")
+        self._tools.append(tool)
+        self._by_name[tool.name] = tool
+
+    def freeze_schemas(self) -> list[dict[str, Any]]:
+        """Lock and cache OpenAI tool definitions to preserve Prefix Caching."""
+        if self._frozen_schemas is None:
+            self._frozen_schemas = [tool.to_openai_schema() for tool in self._tools]
+        return self._frozen_schemas
+
+    def get(self, name: str) -> BaseTool | None:
+        return self._by_name.get(name)
+
+    def list_names(self) -> list[str]:
+        return [tool.name for tool in self._tools]
+
+    def openai_schemas(self) -> list[dict[str, Any]]:
+        return self.freeze_schemas()

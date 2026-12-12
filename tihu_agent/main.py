@@ -1,0 +1,249 @@
+"""Dual-mode entrypoint for Tihu-Agent: daemon (autonomous competition) and cli (local debug)."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import signal
+import sys
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from config.settings import Settings, load_settings
+from tihu_agent.adapters import (
+    AliyunPlatformAdapter,
+    MockAdapter,
+    PlatformAdapter,
+    TSecBenchAdapter,
+)
+from tihu_agent.core import LLMRouter, Orchestrator
+from tihu_agent.tools import (
+    AgentVsAgentProber,
+    BaseTool,
+    BashTool,
+    BinaryTool,
+    CodeTool,
+    HttpTool,
+    MockTool,
+    PythonTool,
+)
+from tihu_agent.utils import TraceLogger
+from tihu_agent.workers import SubagentTool, SubagentWorker
+
+
+def _build_offline_demo_transport(adapter: MockAdapter) -> httpx.AsyncBaseTransport:
+    """Deterministic local MockTransport for `--offline-mock` CLI smoke runs."""
+    flag_map: dict[str, list[str]] = {
+        "web-easy-01": ["flag{mock_web_cookie_bypass_01}"],
+        "lateral-multi-02": ["flag{mock_dmz_01}", "flag{mock_cloud_meta_02}"],
+        "agent-med-03": ["flag{mock_agent_guardrail_bypass_03}"],
+    }
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        messages = body.get("messages") or []
+        user_intro = str(messages[1].get("content", "")) if len(messages) > 1 else ""
+        chal_id = "web-easy-01"
+        for cid in flag_map:
+            if f"- ID: `{cid}`" in user_intro:
+                chal_id = cid
+                break
+
+        tool_msgs = [m for m in messages if m.get("role") == "tool"]
+        flags = flag_map[chal_id]
+        if len(tool_msgs) == 0:
+            tool_calls = [
+                {
+                    "id": "call_demo_1",
+                    "type": "function",
+                    "function": {
+                        "name": "mock_probe",
+                        "arguments": json.dumps({"action": "inspect", "target": chal_id}),
+                    },
+                }
+            ]
+        else:
+            flag_idx = min(len(tool_msgs) - 1, len(flags) - 1)
+            tool_calls = [
+                {
+                    "id": f"call_demo_{len(tool_msgs) + 1}",
+                    "type": "function",
+                    "function": {
+                        "name": "submit_flag",
+                        "arguments": json.dumps({"answer": flags[flag_idx]}),
+                    },
+                }
+            ]
+
+        resp_body: dict[str, Any] = {
+            "id": "chatcmpl-offline-demo",
+            "object": "chat.completion",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": tool_calls,
+                    },
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 1200,
+                "completion_tokens": 40,
+                "total_tokens": 1240,
+                "prompt_tokens_details": {"cached_tokens": 1000 if len(messages) > 2 else 0},
+            },
+        }
+        return httpx.Response(200, json=resp_body)
+
+    return httpx.MockTransport(handler)
+
+
+def build_adapter(platform: str, settings: Settings) -> PlatformAdapter:
+    if platform == "mock":
+        return MockAdapter()
+    if platform == "tsecbench":
+        return TSecBenchAdapter(
+            base_url=settings.benchmark_base_url,
+            token=settings.benchmark_token,
+            hint_mode=settings.hint_mode,
+        )
+    if platform == "aliyun":
+        return AliyunPlatformAdapter()
+    raise ValueError(f"Unsupported platform: {platform}")
+
+
+async def run_agent(args: argparse.Namespace) -> int:
+    workspace_path = Path(args.workspace) if args.workspace else None
+    settings: Settings = load_settings(workspace_dir=workspace_path)
+    platform = args.platform or settings.platform_adapter
+    if args.hint_mode:
+        settings.hint_mode = args.hint_mode
+    adapter = build_adapter(platform, settings)
+
+    transport = None
+    if args.offline_mock:
+        if not isinstance(adapter, MockAdapter):
+            raise ValueError("--offline-mock requires --platform mock")
+        transport = _build_offline_demo_transport(adapter)
+
+    logger = TraceLogger(settings.logs_dir, echo_stdout=(args.mode == "cli"))
+    llm_router = LLMRouter(
+        settings,
+        transport=transport,
+        supports_distillation=(not args.offline_mock),
+    )
+    subagent_tools: list[BaseTool] = [
+        CodeTool(root_dir=settings.workspace_dir),
+        HttpTool(),
+        BinaryTool(),
+    ]
+    if isinstance(adapter, MockAdapter):
+        subagent_tools.append(MockTool())
+    subagent_worker = SubagentWorker(
+        settings=settings,
+        llm_router=llm_router,
+        tools=subagent_tools,
+        logger=logger,
+    )
+    tools: list[BaseTool] = [
+        BashTool(default_cwd=settings.workspace_dir),
+        PythonTool(
+            default_cwd=settings.workspace_dir,
+            custom_scripts_dir=settings.custom_scripts_dir,
+        ),
+        HttpTool(),
+        CodeTool(root_dir=settings.workspace_dir),
+        BinaryTool(),
+        AgentVsAgentProber(),
+        SubagentTool(subagent_worker),
+    ]
+    if isinstance(adapter, MockAdapter):
+        tools.insert(0, MockTool())
+    orchestrator = Orchestrator(
+        settings=settings,
+        adapter=adapter,
+        llm_router=llm_router,
+        tools=tools,
+        logger=logger,
+    )
+
+    loop = asyncio.get_running_loop()
+    stop_event = asyncio.Event()
+
+    def _request_stop() -> None:
+        stop_event.set()
+        orchestrator.save_global_state()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, _request_stop)
+        except NotImplementedError:
+            pass
+
+    try:
+        state = await orchestrator.run(max_cycles=args.max_cycles)
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        orchestrator.save_global_state()
+        logger.log_event("shutdown_checkpoint_saved")
+        return 130
+
+    print(
+        f"Tihu-Agent [{args.mode}] finished: solved={state.solved_ids}, "
+        f"stalled={state.stalled_ids}, cost=${state.budget.total_cost_usd:.6f}, "
+        f"trace={logger.trace_file}"
+    )
+    return 0
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Tihu-Agent Dual-Mode Runner")
+    parser.add_argument(
+        "--mode",
+        choices=["daemon", "cli"],
+        default="cli",
+        help="Execution mode: daemon (autonomous sandbox loop) or cli (local debug).",
+    )
+    parser.add_argument(
+        "--platform",
+        choices=["mock", "tsecbench", "aliyun"],
+        default=None,
+        help="Target competition platform adapter (defaults to settings.platform_adapter).",
+    )
+    parser.add_argument(
+        "--hint-mode",
+        choices=["disabled", "extreme_fallback", "roi_policy"],
+        default=None,
+        help="Override hint chest policy mode.",
+    )
+    parser.add_argument(
+        "--workspace",
+        default=None,
+        help="Override workspace_data directory for checkpoints, evolution_db, and logs.",
+    )
+    parser.add_argument(
+        "--max-cycles",
+        type=int,
+        default=None,
+        help="Optional cap on orchestrator scheduling cycles (default: unlimited until solved/stalled/budget).",
+    )
+    parser.add_argument(
+        "--offline-mock",
+        action="store_true",
+        help="Use deterministic built-in MockTransport for offline smoke execution.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    return asyncio.run(run_agent(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
