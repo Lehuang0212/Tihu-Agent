@@ -7,6 +7,7 @@ import asyncio
 import json
 import signal
 import sys
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -139,9 +140,12 @@ async def run_agent(args: argparse.Namespace) -> int:
             "mode": args.mode,
             "platform": platform,
             "hint_mode": settings.hint_mode,
+            "benchmark_base_url": settings.benchmark_base_url or "(empty)",
+            "benchmark_token_len": len(settings.benchmark_token),
+            "llm_base_url": settings.llm.base_url,
+            "llm_api_key_len": len(settings.llm.api_key),
             "fast_model": settings.llm.fast_model,
             "pro_model": settings.llm.pro_model,
-            "base_url": settings.llm.base_url,
             "offpeak": settings.offpeak_mode,
         },
     )
@@ -206,10 +210,20 @@ async def run_agent(args: argparse.Namespace) -> int:
         return 130
     except Exception as exc:
         orchestrator.save_global_state()
+        last_url = getattr(adapter, "last_request_url", "")
+        last_status = getattr(adapter, "last_status_code", None)
+        last_resp = getattr(adapter, "last_response_snippet", "")
         logger.log_event(
             "fatal_error",
-            data={"error": f"{type(exc).__name__}: {str(exc)[:300]}"},
+            data={
+                "error": f"{type(exc).__name__}: {str(exc)[:300]}",
+                "last_url": last_url or None,
+                "last_status": last_status,
+                "last_resp": last_resp[:300] if last_resp else None,
+            },
         )
+        traceback.print_exc(file=sys.stderr)
+        sys.stderr.flush()
         return 1
 
     print(

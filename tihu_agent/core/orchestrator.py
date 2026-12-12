@@ -128,9 +128,14 @@ class Orchestrator:
             challenges = await self.adapter.list_challenges()
             unsolved_count = sum(1 for c in challenges if not c.solved)
             if cycle == 1:
+                sample_keys = getattr(self.adapter, "last_sample_keys", None) or None
                 self.logger.log_event(
                     "challenges_loaded",
-                    data={"total": len(challenges), "unsolved": unsolved_count},
+                    data={
+                        "total": len(challenges),
+                        "unsolved": unsolved_count,
+                        "sample_keys": sample_keys,
+                    },
                 )
             for chal in challenges:
                 if chal.solved and chal.challenge_id not in self.state.solved_ids:
