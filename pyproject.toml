@@ -31,6 +31,10 @@ tihu-agent = "tihu_agent.main:main"
 where = ["."]
 include = ["tihu_agent*", "config*"]
 
+[tool.setuptools.package-data]
+config = ["*.yaml"]
+tihu_agent = ["prompts/*.md", "prompts/skills/*.md"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"

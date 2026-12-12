@@ -220,10 +220,16 @@ class LLMRouter:
                 try:
                     resp = await client.post(url, headers=headers, json=payload)
                     if resp.status_code in (429, 500, 502, 503, 504):
+                        snippet = resp.text[:500]
                         raise httpx.HTTPStatusError(
-                            f"Transient HTTP {resp.status_code}",
+                            f"Transient HTTP {resp.status_code}: {snippet}",
                             request=resp.request,
                             response=resp,
+                        )
+                    if 400 <= resp.status_code < 500:
+                        snippet = resp.text[:500]
+                        raise RuntimeError(
+                            f"LLM API HTTP {resp.status_code} (model={model_name}): {snippet}"
                         )
                     resp.raise_for_status()
                     data = resp.json()

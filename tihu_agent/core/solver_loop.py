@@ -57,8 +57,9 @@ class SolveOutcome(BaseModel):
 class _SolverRuntimeContext:
     """Mutable binding for static platform/blackboard tools so schemas never change."""
 
-    def __init__(self, adapter: PlatformAdapter) -> None:
+    def __init__(self, adapter: PlatformAdapter, logger: TraceLogger | None = None) -> None:
         self.adapter = adapter
+        self.logger = logger
         self.challenge_id: str = ""
         self.blackboard: Blackboard | None = None
         self.current_step: int = 0
@@ -88,6 +89,17 @@ class SubmitFlagTool(BaseTool):
         if not answer:
             return ToolResult(ok=False, summary="Empty answer cannot be submitted.", error="empty_answer")
         res = await self._ctx.adapter.submit_answer(self._ctx.challenge_id, answer)
+        if self._ctx.logger is not None:
+            self._ctx.logger.log_event(
+                "flag_submit",
+                challenge_id=self._ctx.challenge_id,
+                data={
+                    "accepted": res.accepted,
+                    "completed": res.challenge_completed,
+                    "score_delta": res.score_delta,
+                    "msg": res.message[:120],
+                },
+            )
         if res.accepted:
             if self._ctx.blackboard is not None:
                 added = self._ctx.blackboard.add_flag(answer, step=self._ctx.current_step)
@@ -254,7 +266,7 @@ class SolverLoop:
         self.checkpoints = checkpoints
         self.logger = logger
 
-        self._ctx = _SolverRuntimeContext(adapter)
+        self._ctx = _SolverRuntimeContext(adapter, logger=logger)
         self.registry = ToolRegistry()
         for tool in tools:
             self.registry.register(tool)

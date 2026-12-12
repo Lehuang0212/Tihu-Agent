@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -57,7 +58,23 @@ class TraceLogger:
                 summary_bits.append(
                     f"tokens(in={usage.get('prompt_tokens', 0)},cache={usage.get('cached_tokens', 0)},out={usage.get('completion_tokens', 0)})"
                 )
-            print(" ".join(summary_bits))
+            if data and event_type in (
+                "startup",
+                "challenges_loaded",
+                "challenge_switch",
+                "flag_submit",
+                "challenge_solved",
+                "chap_handoff",
+                "tier_escalate",
+                "orchestrator_stop",
+                "fatal_error",
+                "error",
+            ):
+                compact = " ".join(f"{k}={v}" for k, v in data.items() if v is not None)
+                if compact:
+                    summary_bits.append(compact[:240])
+            stream = sys.stderr if event_type in ("fatal_error", "error") else sys.stdout
+            print(" ".join(summary_bits), file=stream, flush=True)
         return record
 
     def read_events(self) -> list[dict[str, Any]]:

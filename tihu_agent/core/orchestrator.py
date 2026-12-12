@@ -126,6 +126,12 @@ class Orchestrator:
                 break
 
             challenges = await self.adapter.list_challenges()
+            unsolved_count = sum(1 for c in challenges if not c.solved)
+            if cycle == 1:
+                self.logger.log_event(
+                    "challenges_loaded",
+                    data={"total": len(challenges), "unsolved": unsolved_count},
+                )
             for chal in challenges:
                 if chal.solved and chal.challenge_id not in self.state.solved_ids:
                     self.state.solved_ids.append(chal.challenge_id)

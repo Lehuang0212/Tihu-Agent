@@ -13,8 +13,12 @@ dist/
 # Environment & Secrets
 .env
 .env.local
+.env.tsecbench.upload
 .venv/
 venv/
+
+# Exported Container Archives
+*.tar.gz
 
 # Runtime Persistent Data
 workspace_data/

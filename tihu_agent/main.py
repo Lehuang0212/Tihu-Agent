@@ -132,7 +132,19 @@ async def run_agent(args: argparse.Namespace) -> int:
             raise ValueError("--offline-mock requires --platform mock")
         transport = _build_offline_demo_transport(adapter)
 
-    logger = TraceLogger(settings.logs_dir, echo_stdout=(args.mode == "cli"))
+    logger = TraceLogger(settings.logs_dir, echo_stdout=True)
+    logger.log_event(
+        "startup",
+        data={
+            "mode": args.mode,
+            "platform": platform,
+            "hint_mode": settings.hint_mode,
+            "fast_model": settings.llm.fast_model,
+            "pro_model": settings.llm.pro_model,
+            "base_url": settings.llm.base_url,
+            "offpeak": settings.offpeak_mode,
+        },
+    )
     llm_router = LLMRouter(
         settings,
         transport=transport,
@@ -192,11 +204,19 @@ async def run_agent(args: argparse.Namespace) -> int:
         orchestrator.save_global_state()
         logger.log_event("shutdown_checkpoint_saved")
         return 130
+    except Exception as exc:
+        orchestrator.save_global_state()
+        logger.log_event(
+            "fatal_error",
+            data={"error": f"{type(exc).__name__}: {str(exc)[:300]}"},
+        )
+        return 1
 
     print(
         f"Tihu-Agent [{args.mode}] finished: solved={state.solved_ids}, "
         f"stalled={state.stalled_ids}, cost=${state.budget.total_cost_usd:.6f}, "
-        f"trace={logger.trace_file}"
+        f"trace={logger.trace_file}",
+        flush=True,
     )
     return 0
 

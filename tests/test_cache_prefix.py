@@ -238,6 +238,30 @@ class TestCachePrefix(unittest.IsolatedAsyncioTestCase):
             # Both Pro (Turn 1 planning) and Flash (Turn 2 execution) are invoked in the same run
             self.assertEqual(models_called, ["deepseek-v4-pro", "deepseek-flash"])
 
+    async def test_http_4xx_includes_response_body_snippet_without_retries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            settings = Settings(workspace_dir=Path(tmpdir))
+            settings.llm.max_retries = 3
+            attempts = 0
+
+            async def handler(request: httpx.Request) -> httpx.Response:
+                nonlocal attempts
+                attempts += 1
+                return httpx.Response(
+                    400,
+                    json={"error": {"message": "Missing reasoning_content in assistant tool call"}},
+                )
+
+            router = LLMRouter(settings, transport=httpx.MockTransport(handler))
+            with self.assertRaises(RuntimeError) as ctx:
+                await router.chat(
+                    tier="fast",
+                    messages=[{"role": "user", "content": "hi"}],
+                )
+            self.assertEqual(attempts, 1)
+            self.assertIn("HTTP 400", str(ctx.exception))
+            self.assertIn("Missing reasoning_content", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
