@@ -40,8 +40,10 @@ RUN bash -c ' \
 
 WORKDIR /app
 
-# Cache Python third-party dependencies in a separate layer before copying app source
+# Cache Python build & third-party dependencies in a separate layer before copying app source
 RUN pip install --no-cache-dir \
+    "setuptools>=68.0" \
+    "wheel" \
     "httpx>=0.27.0" \
     "openai>=1.50.0" \
     "pydantic>=2.7.0" \
