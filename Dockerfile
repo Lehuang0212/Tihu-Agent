@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # Tihu-Agent Unified Competition Runtime Image
 # Meets linux/amd64, non-root user, and < 2.5GB size constraints (TSecBench & Aliyun).
 
@@ -7,9 +6,17 @@ FROM --platform=linux/amd64 python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
+    PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
+    PIP_TRUSTED_HOST=mirrors.aliyun.com \
     TIHU_WORKSPACE_DIR=/app/workspace_data
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# Switch Debian APT mirrors to Aliyun for fast container builds on ECS / China hosts
+RUN for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; do \
+        if [ -f "$f" ]; then \
+            sed -i 's|deb.debian.org|mirrors.aliyun.com|g; s|security.debian.org|mirrors.aliyun.com|g' "$f"; \
+        fi; \
+    done \
+    && apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     wget \
