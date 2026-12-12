@@ -6,36 +6,55 @@ FROM --platform=linux/amd64 python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
-    PIP_TRUSTED_HOST=mirrors.aliyun.com \
     TIHU_WORKSPACE_DIR=/app/workspace_data
 
-# Switch Debian APT mirrors to Aliyun for fast container builds on ECS / China hosts
-RUN for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; do \
+# Prefer Alibaba Cloud ECS internal VPC mirror (mirrors.cloud.aliyuncs.com) when reachable,
+# otherwise fall back to public mirrors.aliyun.com; disable HTTP pipelining to avoid APT stalls.
+RUN bash -c ' \
+    MIRROR="mirrors.aliyun.com"; \
+    if timeout 2 bash -c "</dev/tcp/mirrors.cloud.aliyuncs.com/80" 2>/dev/null; then \
+        MIRROR="mirrors.cloud.aliyuncs.com"; \
+    fi; \
+    echo "Using APT/PyPI mirror: $MIRROR"; \
+    for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; do \
         if [ -f "$f" ]; then \
-            sed -i 's|deb.debian.org|mirrors.aliyun.com|g; s|security.debian.org|mirrors.aliyun.com|g' "$f"; \
+            sed -i "s|deb.debian.org|$MIRROR|g; s|security.debian.org|$MIRROR|g" "$f"; \
         fi; \
-    done \
-    && apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    curl \
-    wget \
-    file \
-    binutils \
-    netcat-openbsd \
-    iproute2 \
-    dnsutils \
-    procps \
-    git \
-    && rm -rf /var/lib/apt/lists/*
+    done; \
+    apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 -o Acquire::http::Timeout=15 update \
+    && apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 -o Acquire::http::Timeout=15 install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        wget \
+        file \
+        binutils \
+        netcat-openbsd \
+        iproute2 \
+        dnsutils \
+        procps \
+        git \
+    && rm -rf /var/lib/apt/lists/*; \
+    pip config set global.index-url "http://${MIRROR}/pypi/simple/"; \
+    pip config set global.trusted-host "$MIRROR" \
+'
 
 WORKDIR /app
+
+# Cache Python third-party dependencies in a separate layer before copying app source
+RUN pip install --no-cache-dir \
+    "httpx>=0.27.0" \
+    "openai>=1.50.0" \
+    "pydantic>=2.7.0" \
+    "pydantic-settings>=2.3.0" \
+    "pyyaml>=6.0.1" \
+    "python-dotenv>=1.0.1" \
+    "tenacity>=8.2.3"
 
 COPY pyproject.toml README.md ./
 COPY config/ ./config/
 COPY tihu_agent/ ./tihu_agent/
 
-RUN pip install --no-cache-dir . \
+RUN pip install --no-cache-dir --no-deps --no-build-isolation . \
     && useradd -m -u 10001 -s /bin/bash tihu \
     && mkdir -p /app/workspace_data/checkpoints \
                 /app/workspace_data/evolution_db/custom_scripts \
