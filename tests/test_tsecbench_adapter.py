@@ -231,19 +231,39 @@ class TestTSecBenchAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(h_info.content, "Check /internal")
         self.assertEqual(state.hint_requests, 1)
 
-    async def test_tsecbench_reclaims_active_container_on_409_invalid_state(self) -> None:
-        state = _MockTSecBenchState()
-        state.active_slot_occupied = True
-        adapter = TSecBenchAdapter(
+    async def test_tsecbench_reclaims_only_owned_active_container_on_409_invalid_state(self) -> None:
+        # 1. External unowned slot occupying capacity -> MUST NOT send close; records pending_reconcile
+        ext_state = _MockTSecBenchState()
+        ext_state.active_slot_occupied = True
+        adapter_ext = TSecBenchAdapter(
             base_url="http://benchmark.local:8000",
             token="tsec-secret-token",
-            transport=_build_mock_transport(state),
+            transport=_build_mock_transport(ext_state),
+            run_id="run-ext",
         )
-        # Starting another challenge when 3-slot limit is hit closes available slot and retries
-        inst = await adapter.start_challenge("new_chal_99")
+        with self.assertRaises(RuntimeError):
+            await adapter_ext.start_challenge("new_chal_99")
+        self.assertEqual(ext_state.closed, [])
+        self.assertEqual(len(adapter_ext.resource_registry.pending_reconcile), 1)
+        self.assertEqual(
+            adapter_ext.resource_registry.pending_reconcile[0].external_ref,
+            "web_sql_injection_01",
+        )
+
+        # 2. Resource started and owned by THIS run_id -> 409 safely reclaims own slot and retries
+        own_state = _MockTSecBenchState()
+        adapter_own = TSecBenchAdapter(
+            base_url="http://benchmark.local:8000",
+            token="tsec-secret-token",
+            transport=_build_mock_transport(own_state),
+            run_id="run-own",
+        )
+        await adapter_own.start_challenge("web_sql_injection_01")
+        own_state.active_slot_occupied = True
+        inst = await adapter_own.start_challenge("new_chal_99")
         self.assertEqual(inst.challenge_id, "new_chal_99")
-        self.assertIn("web_sql_injection_01", state.closed)
-        self.assertIn("new_chal_99", state.started)
+        self.assertIn("web_sql_injection_01", own_state.closed)
+        self.assertIn("new_chal_99", own_state.started)
 
     async def test_tsecbench_4xx_error_includes_method_url_status_and_body(self) -> None:
         state = _MockTSecBenchState()

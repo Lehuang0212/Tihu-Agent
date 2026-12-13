@@ -282,6 +282,7 @@ class TestChapAndCheckpoint(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             ws = Path(tmpdir)
             settings = Settings(workspace_dir=ws)
+            settings.budget.start_with_fast = False
             settings.budget.stagnant_escalate_threshold = 2
             settings.budget.challenge_max_steps = 4
             settings.ensure_directories()

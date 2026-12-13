@@ -5,14 +5,17 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
+from uuid import uuid4
 
 import httpx
 from pydantic import BaseModel, Field
 
 from config.settings import Settings
 from tihu_agent.adapters.base import ChallengeSpec
+from tihu_agent.core.receipts import ReceiptStatus, UsageReceipt, UsageRole
 
 ModelTier = Literal["fast", "pro"]
 
@@ -24,6 +27,9 @@ class LLMUsage(BaseModel):
     cached_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+    usage_known: bool = True
+    cache_known: bool = True
+    receipts: list[UsageReceipt] = Field(default_factory=list)
 
 
 class ToolCallRequest(BaseModel):
@@ -45,11 +51,13 @@ class LLMRouterError(RuntimeError):
         error_category: str = "unknown",
         attempts: int = 1,
         latency_ms: float = 0.0,
+        receipts: list[UsageReceipt] | None = None,
     ) -> None:
         super().__init__(message)
         self.error_category = error_category
         self.attempts = attempts
         self.latency_ms = latency_ms
+        self.receipts = receipts or []
 
 
 class LLMResponse(BaseModel):
@@ -65,6 +73,9 @@ class LLMResponse(BaseModel):
     attempts: int = 1
     latency_ms: float = 0.0
     reasoning_effort_sent: str | None = None
+    usage_known: bool = True
+    cache_known: bool = True
+    receipts: list[UsageReceipt] = Field(default_factory=list)
 
 
 def build_epoch_initial_messages(
@@ -76,14 +87,17 @@ def build_epoch_initial_messages(
     experiences_md: str,
     handoff_summary: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Construct messages[0] and messages[1] strictly obeying Global-Plan Chapter 5.2.
+    """Construct messages[0] and messages[1] maximizing static Prefix Caching reuse.
 
     - messages[0]: Byte-for-byte static system_core.md content (never modified).
-    - messages[1]: Initial UserMessage for this CHAP epoch (challenge + skill + blackboard + experiences).
+    - messages[1]: Reusable domain skill guide FIRST, followed by challenge-specific Brief/Snapshot/History.
     """
+    sections: list[str] = []
+    if skill_content.strip():
+        sections.append(f"## Domain Skill Guide ({challenge.category})\n{skill_content.strip()}")
     conn_info = challenge.metadata.get("connection_info")
     conn_line = f"\n- Connection Info: {json.dumps(conn_info, ensure_ascii=False)}" if conn_info else ""
-    sections: list[str] = [
+    sections.append(
         f"## Challenge Brief\n"
         f"- ID: `{challenge.challenge_id}`\n"
         f"- Title: {challenge.title}\n"
@@ -91,9 +105,7 @@ def build_epoch_initial_messages(
         f"- Target URL: {challenge.target_url or 'N/A'}{conn_line}\n"
         f"- Attachments: {', '.join(challenge.attachments) if challenge.attachments else 'None'}\n"
         f"\n### Description\n{challenge.description.strip()}"
-    ]
-    if skill_content.strip():
-        sections.append(f"## Domain Skill Guide ({challenge.category})\n{skill_content.strip()}")
+    )
     sections.append(blackboard_snapshot.strip())
     sections.append(experiences_md.strip())
     if handoff_summary:
@@ -140,11 +152,13 @@ class LLMRouter:
         transport: httpx.AsyncBaseTransport | None = None,
         supports_distillation: bool = False,
         record_payloads: bool = True,
+        on_receipt: Callable[[UsageReceipt], None] | None = None,
     ) -> None:
         self.settings = settings
         self._transport = transport
         self.supports_distillation = supports_distillation
         self.record_payloads = record_payloads
+        self.on_receipt = on_receipt
         self.sent_payloads: list[dict[str, Any]] = []
 
     def _build_client(self, timeout_sec: float) -> httpx.AsyncClient:
@@ -161,24 +175,38 @@ class LLMRouter:
         )
 
     @staticmethod
-    def _parse_usage(raw_usage: dict[str, Any] | None) -> LLMUsage:
-        if not raw_usage:
-            return LLMUsage()
+    def _parse_usage_with_flags(raw_usage: dict[str, Any] | None) -> tuple[LLMUsage, bool, bool]:
+        if not raw_usage or not isinstance(raw_usage, dict):
+            return LLMUsage(usage_known=False, cache_known=False), False, False
+        if "prompt_tokens" not in raw_usage and "completion_tokens" not in raw_usage:
+            return LLMUsage(usage_known=False, cache_known=False), False, False
         prompt_tokens = int(raw_usage.get("prompt_tokens") or 0)
         completion_tokens = int(raw_usage.get("completion_tokens") or 0)
         total_tokens = int(raw_usage.get("total_tokens") or (prompt_tokens + completion_tokens))
-        details = raw_usage.get("prompt_tokens_details") or {}
+        details = raw_usage.get("prompt_tokens_details")
+        cache_known = (
+            (isinstance(details, dict) and "cached_tokens" in details)
+            or ("prompt_cache_hit_tokens" in raw_usage)
+        )
         cached_tokens = int(
-            details.get("cached_tokens")
+            (details.get("cached_tokens") if isinstance(details, dict) else 0)
             or raw_usage.get("prompt_cache_hit_tokens")
             or 0
         )
-        return LLMUsage(
+        usage = LLMUsage(
             prompt_tokens=prompt_tokens,
             cached_tokens=cached_tokens,
             completion_tokens=completion_tokens,
             total_tokens=total_tokens,
+            usage_known=True,
+            cache_known=cache_known,
         )
+        return usage, True, cache_known
+
+    @classmethod
+    def _parse_usage(cls, raw_usage: dict[str, Any] | None) -> LLMUsage:
+        usage, _, _ = cls._parse_usage_with_flags(raw_usage)
+        return usage
 
     @staticmethod
     def _parse_tool_calls(raw_tool_calls: list[dict[str, Any]] | None) -> list[ToolCallRequest]:
@@ -215,10 +243,14 @@ class LLMRouter:
         reasoning_effort: str | None = None,
         temperature: float = 0.2,
         record_payload: bool = True,
+        scope_key: str = "default",
+        role: UsageRole = "solver",
+        logical_call_id: str | None = None,
     ) -> LLMResponse:
         """Send an OpenAI-compatible chat completion request with exponential-backoff retries."""
         base_url, api_key, model_name, default_effort = self.settings.llm.resolve_tier_endpoint(tier)
         effort = reasoning_effort or default_effort
+        lcall_id = logical_call_id or f"lcall_{uuid4().hex[:12]}"
 
         # Construct payload preserving exact message and tool list order for Prefix Caching
         payload: dict[str, Any] = {
@@ -246,9 +278,40 @@ class LLMRouter:
         last_exc: Exception | None = None
         last_category = "unknown"
         call_t0 = time.monotonic()
+        attempt_receipts: list[UsageReceipt] = []
+
+        def _emit_receipt(
+            *,
+            attempt_num: int,
+            att_t0: float,
+            status: ReceiptStatus,
+            usage_known: bool = False,
+            cache_known: bool = False,
+            usage_obj: LLMUsage | None = None,
+        ) -> UsageReceipt:
+            rec = UsageReceipt(
+                scope_key=scope_key,
+                logical_call_id=lcall_id,
+                attempt_id=f"{lcall_id}:a{attempt_num}",
+                role=role,
+                model=model_name,
+                started_at=datetime.now(timezone.utc),
+                elapsed_ms=round((time.monotonic() - att_t0) * 1000.0, 2),
+                input_tokens=usage_obj.prompt_tokens if (usage_known and usage_obj) else None,
+                cached_tokens=usage_obj.cached_tokens if (usage_known and cache_known and usage_obj) else None,
+                output_tokens=usage_obj.completion_tokens if (usage_known and usage_obj) else None,
+                usage_known=usage_known,
+                cache_known=cache_known,
+                status=status,
+            )
+            attempt_receipts.append(rec)
+            if self.on_receipt is not None:
+                self.on_receipt(rec)
+            return rec
 
         async with self._build_client(self.settings.llm.request_timeout_sec) as client:
             for attempt in range(max_attempts):
+                att_t0 = time.monotonic()
                 try:
                     resp = await client.post(url, headers=headers, json=payload)
                     if resp.status_code in (429, 500, 502, 503, 504):
@@ -261,11 +324,13 @@ class LLMRouter:
                         )
                     if 400 <= resp.status_code < 500:
                         snippet = resp.text[:500]
+                        _emit_receipt(attempt_num=attempt + 1, att_t0=att_t0, status="http_4xx")
                         raise LLMRouterError(
                             f"LLM API HTTP {resp.status_code} (model={model_name}): {snippet}",
                             error_category="http_4xx",
                             attempts=attempt + 1,
                             latency_ms=round((time.monotonic() - call_t0) * 1000.0, 2),
+                            receipts=attempt_receipts,
                         )
                     resp.raise_for_status()
                     try:
@@ -274,18 +339,29 @@ class LLMRouter:
                         if not choices:
                             raise ValueError("LLM response contained no choices.")
                     except (ValueError, KeyError, TypeError) as parse_exc:
+                        _emit_receipt(attempt_num=attempt + 1, att_t0=att_t0, status="parse_error")
                         raise LLMRouterError(
                             f"LLM response parse error (model={model_name}): {parse_exc}",
                             error_category="parse_error",
                             attempts=attempt + 1,
                             latency_ms=round((time.monotonic() - call_t0) * 1000.0, 2),
+                            receipts=attempt_receipts,
                         ) from parse_exc
                     choice = choices[0]
                     msg = choice.get("message") or {}
                     content = msg.get("content") or ""
                     raw_tool_calls = msg.get("tool_calls") or []
                     tool_calls = self._parse_tool_calls(raw_tool_calls)
-                    usage = self._parse_usage(data.get("usage"))
+                    usage, usage_known, cache_known = self._parse_usage_with_flags(data.get("usage"))
+                    _emit_receipt(
+                        attempt_num=attempt + 1,
+                        att_t0=att_t0,
+                        status="ok",
+                        usage_known=usage_known,
+                        cache_known=cache_known,
+                        usage_obj=usage,
+                    )
+                    usage.receipts = list(attempt_receipts)
 
                     assistant_msg: dict[str, Any] = {
                         "role": "assistant",
@@ -307,18 +383,24 @@ class LLMRouter:
                         attempts=attempt + 1,
                         latency_ms=round((time.monotonic() - call_t0) * 1000.0, 2),
                         reasoning_effort_sent=effort,
+                        usage_known=usage_known,
+                        cache_known=cache_known,
+                        receipts=attempt_receipts,
                     )
                 except LLMRouterError:
                     raise
                 except httpx.TimeoutException as exc:
                     last_exc = exc
                     last_category = "timeout"
+                    _emit_receipt(attempt_num=attempt + 1, att_t0=att_t0, status="timeout")
                     if attempt + 1 >= max_attempts:
                         break
                     delay = self.settings.llm.retry_backoff_sec * (2**attempt)
                     await asyncio.sleep(delay)
                 except httpx.HTTPStatusError as exc:
                     last_exc = exc
+                    status_lbl: ReceiptStatus = "rate_limit" if last_category == "rate_limit" else "http_5xx"
+                    _emit_receipt(attempt_num=attempt + 1, att_t0=att_t0, status=status_lbl)
                     if attempt + 1 >= max_attempts:
                         break
                     delay = self.settings.llm.retry_backoff_sec * (2**attempt)
@@ -326,6 +408,7 @@ class LLMRouter:
                 except httpx.TransportError as exc:
                     last_exc = exc
                     last_category = "network_error"
+                    _emit_receipt(attempt_num=attempt + 1, att_t0=att_t0, status="network_error")
                     if attempt + 1 >= max_attempts:
                         break
                     delay = self.settings.llm.retry_backoff_sec * (2**attempt)
@@ -336,6 +419,7 @@ class LLMRouter:
             error_category=last_category,
             attempts=max_attempts,
             latency_ms=round((time.monotonic() - call_t0) * 1000.0, 2),
+            receipts=attempt_receipts,
         )
 
     async def summarize_chap_handoff(
@@ -379,6 +463,8 @@ class LLMRouter:
             reasoning_effort="low",
             temperature=0.1,
             record_payload=False,
+            scope_key=f"chap:{blackboard_md.splitlines()[0][:60]}",
+            role="chap",
         )
         parsed = _extract_json_dict(resp.content)
         return (
@@ -417,5 +503,7 @@ class LLMRouter:
             reasoning_effort="low",
             temperature=0.1,
             record_payload=False,
+            scope_key=f"post_mortem:{challenge.challenge_id}",
+            role="post_mortem",
         )
         return _extract_json_dict(resp.content), resp.usage, resp.model

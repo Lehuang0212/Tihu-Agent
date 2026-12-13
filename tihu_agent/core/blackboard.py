@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 from typing import Literal
 
 from pydantic import BaseModel, Field
 
 TargetStatus = Literal["untested", "probing", "exploited", "dead"]
 HypothesisStatus = Literal["active", "confirmed", "rejected"]
+ClaimState = Literal["candidate", "verified", "disputed"]
 
 
 class TargetNode(BaseModel):
@@ -23,13 +25,19 @@ class TargetNode(BaseModel):
 
 
 class FactEntry(BaseModel):
-    """Verified evidence-backed fact discovered during probing."""
+    """Structured claim/fact with evidence grading (candidate | verified | disputed) and refs."""
 
     fact_id: str
     statement: str
     evidence: str = ""
+    evidence_refs: list[str] = Field(default_factory=list)
+    state: ClaimState = "verified"
+    text_digest: str = ""
     source_step: int = 0
     confidence: float = 1.0
+
+
+Claim = FactEntry
 
 
 class HypothesisEntry(BaseModel):
@@ -74,31 +82,84 @@ class Blackboard(BaseModel):
     unlocked_hints: list[str] = Field(default_factory=list)
     last_progress_step: int = 0
 
+    def verified_only(self) -> list[FactEntry]:
+        return [f for f in self.verified_facts if f.state == "verified"]
+
+    def candidate_only(self) -> list[FactEntry]:
+        return [f for f in self.verified_facts if f.state == "candidate"]
+
+    def disputed_only(self) -> list[FactEntry]:
+        return [f for f in self.verified_facts if f.state == "disputed"]
+
     def add_fact(
         self,
         statement: str,
         *,
         evidence: str = "",
+        evidence_refs: list[str] | None = None,
         step: int = 0,
         confidence: float = 1.0,
+        state: ClaimState | None = None,
     ) -> bool:
-        """Add a verified fact if not already recorded. Returns True when new fact added."""
+        """Add or upgrade a Claim. Merges evidence_refs and promotes candidate -> verified."""
         normalized = statement.strip()
         if not normalized:
             return False
-        if any(f.statement.strip() == normalized for f in self.verified_facts):
-            return False
+
+        clean_refs = [str(r).strip() for r in (evidence_refs or []) if str(r).strip()]
+        ev_lower = evidence.lower()
+        if state is not None:
+            target_state: ClaimState = state
+        elif clean_refs:
+            target_state = "verified"
+        elif "unverified" in ev_lower or "model summary" in ev_lower:
+            target_state = "candidate"
+        else:
+            target_state = "verified"
+
+        digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:24]
+        for existing in self.verified_facts:
+            if existing.statement.strip() != normalized:
+                continue
+            added_refs = [r for r in clean_refs if r not in existing.evidence_refs]
+            if added_refs:
+                existing.evidence_refs.extend(added_refs)
+            if evidence and evidence[:500] not in existing.evidence:
+                existing.evidence = (
+                    f"{existing.evidence}; {evidence}".strip("; ")[:500]
+                    if existing.evidence
+                    else evidence[:500]
+                )
+            if not existing.text_digest:
+                existing.text_digest = digest
+
+            upgraded = False
+            if target_state == "disputed":
+                existing.state = "disputed"
+                upgraded = True
+            elif existing.state == "candidate" and (target_state == "verified" or bool(clean_refs)):
+                existing.state = "verified"
+                existing.confidence = max(existing.confidence, confidence)
+                existing.source_step = max(existing.source_step, step)
+                self.last_progress_step = max(self.last_progress_step, step)
+                upgraded = True
+            return bool(upgraded or added_refs)
+
         fact_id = f"F{len(self.verified_facts) + 1}"
         self.verified_facts.append(
             FactEntry(
                 fact_id=fact_id,
                 statement=normalized,
                 evidence=evidence[:500],
+                evidence_refs=list(dict.fromkeys(clean_refs)),
+                state=target_state,
+                text_digest=digest,
                 source_step=step,
-                confidence=confidence,
+                confidence=0.5 if target_state == "candidate" and confidence == 1.0 else confidence,
             )
         )
-        self.last_progress_step = max(self.last_progress_step, step)
+        if target_state == "verified":
+            self.last_progress_step = max(self.last_progress_step, step)
         return True
 
     def upsert_target(
@@ -183,13 +244,31 @@ class Blackboard(BaseModel):
         """Render deterministic compact snapshot for injection into CHAP epoch UserMessage."""
         lines: list[str] = [f"### Blackboard Snapshot ({self.challenge_id} | {self.category})"]
 
+        verified_items = self.verified_only()
+        candidate_items = self.candidate_only()
+        disputed_items = self.disputed_only()
+
         lines.append("\n**Verified Facts:**")
-        if self.verified_facts:
-            for fact in self.verified_facts[-15:]:
+        if verified_items:
+            for fact in verified_items[-15:]:
+                refs = f" refs={fact.evidence_refs}" if fact.evidence_refs else ""
                 ev = f" (evidence: {fact.evidence})" if fact.evidence else ""
-                lines.append(f"- [{fact.fact_id}] {fact.statement}{ev}")
+                lines.append(f"- [{fact.fact_id}] {fact.statement}{ev}{refs}")
         else:
             lines.append("- (none yet)")
+
+        lines.append("\n**Candidate Claims (Pending Verification):**")
+        if candidate_items:
+            for cand in candidate_items[-10:]:
+                ev = f" (source: {cand.evidence})" if cand.evidence else ""
+                lines.append(f"- [{cand.fact_id}] {cand.statement}{ev}")
+        else:
+            lines.append("- (none)")
+
+        if disputed_items:
+            lines.append("\n**Disputed Claims:**")
+            for disp in disputed_items[-5:]:
+                lines.append(f"- [{disp.fact_id}] {disp.statement} ({disp.evidence})")
 
         lines.append("\n**Attack Surface:**")
         if self.attack_surface:

@@ -64,6 +64,18 @@ class HintInfo(BaseModel):
     content: str | None = None
 
 
+class PlatformAPIError(RuntimeError):
+    """Structured error raised on non-2xx platform OpenAPI responses."""
+
+    def __init__(self, status_code: int, code: str, message: str, url: str, raw_body: str) -> None:
+        self.status_code = status_code
+        self.code = code
+        self.api_message = message
+        self.url = url
+        self.raw_body = raw_body
+        super().__init__(f"Platform API HTTP {status_code} ({code}) at {url}: {message or raw_body[:400]}")
+
+
 class PlatformAdapter(ABC):
     """Abstract competition platform interface locked by Global-Plan Chapter 5.3."""
 

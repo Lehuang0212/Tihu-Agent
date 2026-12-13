@@ -12,6 +12,8 @@ from tihu_agent.tools.base import (
     MAX_TOOL_TIMEOUT_SEC,
     BaseTool,
     ToolResult,
+    get_active_tool_scope,
+    set_active_tool_scope,
     truncate_output,
 )
 
@@ -97,14 +99,17 @@ class BrowserTool(BaseTool):
     _MAX_SCOPES = 16
 
     def __init__(self) -> None:
-        self._active_scope: str = "__default__"
         self._scoped_cookies: dict[str, dict[str, list[dict[str, Any]]]] = {"__default__": {}}
         self._last_url_by_scope: dict[str, dict[str, str]] = {"__default__": {}}
 
+    @staticmethod
+    def _current_scope() -> str:
+        return get_active_tool_scope()
+
     def bind_challenge_scope(self, challenge_id: str, generation: int = 0) -> None:
-        """Isolate stored browser cookies strictly per (challenge_id, instance_generation)."""
+        """Isolate stored browser cookies strictly per (challenge_id, instance_generation) in ContextVar."""
         scope = f"{challenge_id}::gen={generation}"
-        self._active_scope = scope
+        set_active_tool_scope(scope)
         self._scoped_cookies.setdefault(scope, {})
         self._last_url_by_scope.setdefault(scope, {})
         while len(self._scoped_cookies) > self._MAX_SCOPES:
@@ -115,10 +120,11 @@ class BrowserTool(BaseTool):
             self._last_url_by_scope.pop(oldest, None)
 
     def clear_scope(self, challenge_id: str | None = None) -> None:
-        """Clear stored browser state for a challenge or active scope."""
+        """Clear stored browser state for a challenge or active ContextVar scope."""
         if challenge_id is None:
-            self._scoped_cookies[self._active_scope] = {}
-            self._last_url_by_scope[self._active_scope] = {}
+            curr = self._current_scope()
+            self._scoped_cookies[curr] = {}
+            self._last_url_by_scope[curr] = {}
             return
         prefix = f"{challenge_id}::"
         for key in [k for k in self._scoped_cookies if k.startswith(prefix)]:
@@ -126,24 +132,26 @@ class BrowserTool(BaseTool):
             self._last_url_by_scope.pop(key, None)
 
     def _get_session_cookies(self, session_name: str) -> list[dict[str, Any]]:
-        return self._scoped_cookies.setdefault(self._active_scope, {}).get(session_name, [])
+        return self._scoped_cookies.setdefault(self._current_scope(), {}).get(session_name, [])
 
     def _set_session_cookies(self, session_name: str, cookies: list[dict[str, Any]], url: str) -> None:
-        self._scoped_cookies.setdefault(self._active_scope, {})[session_name] = cookies
+        curr = self._current_scope()
+        self._scoped_cookies.setdefault(curr, {})[session_name] = cookies
         if url:
-            self._last_url_by_scope.setdefault(self._active_scope, {})[session_name] = url
+            self._last_url_by_scope.setdefault(curr, {})[session_name] = url
 
     async def execute(self, *, log_dir: Path | None = None, **kwargs: Any) -> ToolResult:
         action = str(kwargs.get("action", "")).strip()
         session_name = str(kwargs.get("session_name") or "default").strip() or "default"
+        curr = self._current_scope()
 
         if kwargs.get("reset_session"):
-            self._scoped_cookies.setdefault(self._active_scope, {}).pop(session_name, None)
-            self._last_url_by_scope.setdefault(self._active_scope, {}).pop(session_name, None)
+            self._scoped_cookies.setdefault(curr, {}).pop(session_name, None)
+            self._last_url_by_scope.setdefault(curr, {}).pop(session_name, None)
 
         if action == "get_state":
             stored = self._get_session_cookies(session_name)
-            last_url = self._last_url_by_scope.get(self._active_scope, {}).get(session_name, "(none)")
+            last_url = self._last_url_by_scope.get(curr, {}).get(session_name, "(none)")
             cookie_lines = [
                 f"- {c.get('name')}={c.get('value')} (domain={c.get('domain')}, path={c.get('path')})"
                 for c in stored

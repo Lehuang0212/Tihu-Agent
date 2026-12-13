@@ -309,6 +309,7 @@ class TestCompetitionUpgrades(unittest.IsolatedAsyncioTestCase):
     async def test_made_progress_requires_fact_new_target_exploited_or_flag_and_subagent_tier_pro(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             settings = self._make_settings(Path(tmp))
+            settings.budget.start_with_fast = False
             settings.budget.repeat_error_threshold = 5
             settings.budget.stagnant_escalate_threshold = 2
             settings.budget.chap_step_threshold = 20

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import sys
 from typing import Any
+from uuid import uuid4
 
 import httpx
 
@@ -15,9 +16,11 @@ from tihu_agent.adapters.base import (
     ChallengeInstance,
     ChallengeSpec,
     HintInfo,
+    PlatformAPIError,
     PlatformAdapter,
     SubmitResult,
 )
+from tihu_agent.core.resource_state import ResourceRegistry, Scope
 
 _CATEGORY_ALIASES: dict[str, ChallengeCategory] = {
     "web": "web",
@@ -49,16 +52,15 @@ def normalize_benchmark_base_url(raw_url: str) -> str:
     return cleaned
 
 
-class TSecBenchAPIError(RuntimeError):
+class TSecBenchAPIError(PlatformAPIError):
     """Structured error raised on non-2xx TSecBench OpenAPI responses."""
 
     def __init__(self, status_code: int, code: str, message: str, url: str, raw_body: str) -> None:
-        self.status_code = status_code
-        self.code = code
-        self.api_message = message
-        self.url = url
-        self.raw_body = raw_body
-        super().__init__(f"TSecBench API HTTP {status_code} ({code}) at {url}: {message or raw_body[:400]}")
+        super().__init__(status_code, code, message, url, raw_body)
+        # Preserve legacy message format while remaining a PlatformAPIError
+        RuntimeError.__init__(
+            self, f"TSecBench API HTTP {status_code} ({code}) at {url}: {message or raw_body[:400]}"
+        )
 
 
 class TSecBenchAdapter(PlatformAdapter):
@@ -73,6 +75,8 @@ class TSecBenchAdapter(PlatformAdapter):
         timeout_sec: float = 30.0,
         max_retries: int = 3,
         transport: httpx.AsyncBaseTransport | None = None,
+        run_id: str = "default",
+        resource_registry: ResourceRegistry | None = None,
     ) -> None:
         self.base_url = normalize_benchmark_base_url(base_url)
         self.token = token.strip()
@@ -80,6 +84,9 @@ class TSecBenchAdapter(PlatformAdapter):
         self.timeout_sec = timeout_sec
         self.max_retries = max(1, max_retries)
         self._transport = transport
+        self.run_id = run_id
+        self.resource_registry = resource_registry or ResourceRegistry()
+        self._gen_counter: dict[str, int] = {}
         self.last_request_url: str = ""
         self.last_status_code: int | None = None
         self.last_response_snippet: str = ""
@@ -352,16 +359,36 @@ class TSecBenchAdapter(PlatformAdapter):
                 params={"unique_code": challenge_id},
             )
         except TSecBenchAPIError as exc:
-            # Handle max active container limit (3 concurrent containers) by reclaiming an open slot
+            # Handle 409 invalid_state: ONLY reclaim resources strictly owned by THIS run_id!
             if exc.status_code == 409 and exc.code == "invalid_state":
+                owned_candidates = self.resource_registry.find_reclaimable_owned(
+                    self.run_id, exclude_task_id=challenge_id
+                )
+                owned_by_task = {rec.scope.task_id: rec for rec in owned_candidates}
                 challenges = await self.list_challenges()
                 reclaimed = False
                 for ch in challenges:
                     c_status = str(ch.metadata.get("container_status") or "").lower()
                     if ch.challenge_id != challenge_id and c_status in ("available", "pending"):
-                        await self.close_challenge(ch.challenge_id)
-                        reclaimed = True
-                        break
+                        if ch.challenge_id in owned_by_task:
+                            await self.close_challenge(ch.challenge_id)
+                            reclaimed = True
+                            break
+                        self.resource_registry.mark_pending_reconcile(
+                            Scope(run_id="external", task_id=ch.challenge_id, generation=0),
+                            external_ref=ch.challenge_id,
+                            reason="external_409_unowned_active_slot",
+                        )
+                        print(
+                            f"[resource_pending_reconcile] chal={ch.challenge_id} status={c_status} "
+                            "reason=external_409_unowned_active_slot",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                # Also reclaim owned slot even if list_challenges lagged behind
+                if not reclaimed and owned_candidates:
+                    await self.close_challenge(owned_candidates[0].scope.task_id)
+                    reclaimed = True
                 if reclaimed:
                     _, raw = await self._request(
                         "POST",
@@ -376,9 +403,19 @@ class TSecBenchAdapter(PlatformAdapter):
         data = raw if isinstance(raw, dict) else {}
         payload = data.get("data") if isinstance(data.get("data"), dict) else data
         target_url, conn_info = self._extract_target_and_connection(payload)
+        ext_id = str(payload.get("instance_id") or payload.get("id") or challenge_id)
+        gen = self._gen_counter.get(challenge_id, 0) + 1
+        self._gen_counter[challenge_id] = gen
+        proof = f"tsec:{self.run_id}:{challenge_id}:g{gen}:{uuid4().hex[:8]}"
+        self.resource_registry.register_owned(
+            Scope(run_id=self.run_id, task_id=challenge_id, generation=gen),
+            external_ref=ext_id,
+            owner_proof_ref=proof,
+            detail="started_via_tsecbench",
+        )
         return ChallengeInstance(
             challenge_id=challenge_id,
-            instance_id=str(payload.get("instance_id") or payload.get("id") or "") or None,
+            instance_id=ext_id if ext_id != challenge_id else (str(payload.get("instance_id") or payload.get("id") or "") or None),
             target_url=target_url,
             connection_info=conn_info,
             metadata=payload,
@@ -486,11 +523,24 @@ class TSecBenchAdapter(PlatformAdapter):
         return str(payload.get("content") or payload.get("hint") or "")
 
     async def close_challenge(self, challenge_id: str) -> None:
-        await self._request(
-            "POST",
-            "/openapi/v1/challenges/close",
-            params={"unique_code": challenge_id},
-        )
+        self.resource_registry.request_release(self.run_id, challenge_id)
+        try:
+            await self._request(
+                "POST",
+                "/openapi/v1/challenges/close",
+                params={"unique_code": challenge_id},
+            )
+        except Exception as exc:
+            active = self.resource_registry.get_active_for_task(self.run_id, challenge_id)
+            scope = active.scope if active else Scope(run_id=self.run_id, task_id=challenge_id)
+            self.resource_registry.mark_pending_reconcile(
+                scope,
+                external_ref=active.external_ref if active else challenge_id,
+                owner_proof_ref=active.owner_proof_ref if active else "",
+                reason=f"close_failed: {type(exc).__name__}: {str(exc)[:160]}",
+            )
+            raise
+        self.resource_registry.confirm_released(self.run_id, challenge_id, detail="http_close_200")
 
     async def poll_injected_message(self) -> str | None:
         return None

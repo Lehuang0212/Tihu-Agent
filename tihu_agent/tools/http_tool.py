@@ -13,6 +13,8 @@ from tihu_agent.tools.base import (
     MAX_TOOL_TIMEOUT_SEC,
     BaseTool,
     ToolResult,
+    get_active_tool_scope,
+    set_active_tool_scope,
     truncate_output,
 )
 
@@ -96,17 +98,20 @@ class HttpTool(BaseTool):
         self._transport = transport
         self.read_only = read_only
         self.max_response_bytes = max(4096, int(max_response_bytes))
-        self._active_scope: str = "__default__"
         self._scoped_jars: dict[str, dict[str, httpx.Cookies]] = {"__default__": {}}
+
+    @staticmethod
+    def _current_scope() -> str:
+        return get_active_tool_scope()
 
     @property
     def _session_jars(self) -> dict[str, httpx.Cookies]:
-        return self._scoped_jars.setdefault(self._active_scope, {})
+        return self._scoped_jars.setdefault(self._current_scope(), {})
 
     def bind_challenge_scope(self, challenge_id: str, generation: int = 0) -> None:
-        """Bind cookie jars strictly to (challenge_id, instance_generation)."""
+        """Bind cookie jars strictly to (challenge_id, instance_generation) in ContextVar."""
         scope = f"{challenge_id}::gen={generation}"
-        self._active_scope = scope
+        set_active_tool_scope(scope)
         self._scoped_jars.setdefault(scope, {})
         while len(self._scoped_jars) > self._MAX_SCOPES:
             oldest = next((k for k in self._scoped_jars if k != scope), None)
@@ -115,10 +120,11 @@ class HttpTool(BaseTool):
             self._scoped_jars.pop(oldest, None)
 
     def clear_scope(self, challenge_id: str | None = None) -> None:
-        """Clear cookie jars for a challenge (all generations) or active scope."""
+        """Clear cookie jars for a challenge (all generations) or active ContextVar scope."""
         if challenge_id is None:
-            self._scoped_jars.pop(self._active_scope, None)
-            self._scoped_jars[self._active_scope] = {}
+            curr = self._current_scope()
+            self._scoped_jars.pop(curr, None)
+            self._scoped_jars[curr] = {}
             return
         prefix = f"{challenge_id}::"
         for key in [k for k in self._scoped_jars if k.startswith(prefix)]:
@@ -126,8 +132,9 @@ class HttpTool(BaseTool):
 
     def clear_sessions(self, *, all_scopes: bool = False) -> None:
         if all_scopes:
+            curr = self._current_scope()
             self._scoped_jars.clear()
-            self._scoped_jars[self._active_scope] = {}
+            self._scoped_jars[curr] = {}
         else:
             self._session_jars.clear()
 

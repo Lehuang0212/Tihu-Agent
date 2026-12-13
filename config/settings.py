@@ -89,7 +89,11 @@ class BudgetConfig(BaseModel):
     chap_step_threshold: int = 12
     chap_token_threshold: int = 48000
     repeat_error_threshold: int = 2
-    stagnant_escalate_threshold: int = 2
+    stagnant_escalate_threshold: int = 3
+    start_with_fast: bool = True
+    pro_max_consecutive_turns: int = 2
+    pro_escalate_cooldown_steps: int = 4
+    max_transient_retries: int = 3
 
     hint_min_steps_before_unlock: int = 10
     hint_stagnant_steps: int = 4
@@ -151,6 +155,9 @@ class Settings(BaseSettings):
     tools: ToolConfig = Field(default_factory=ToolConfig)
     tiers: dict[str, ModelTierConfig] = Field(default_factory=dict)
     offpeak_mode: bool = False
+    enable_docs_search: bool = False
+    enable_advisor_review: bool = False
+    corpus_version: str = "v0.3"
 
     @property
     def checkpoints_dir(self) -> Path:
@@ -167,6 +174,10 @@ class Settings(BaseSettings):
     @property
     def logs_dir(self) -> Path:
         return self.workspace_dir / "logs"
+
+    @property
+    def sqlite_db_path(self) -> Path:
+        return self.workspace_dir / "tihu_state.db"
 
     def ensure_directories(self) -> None:
         """Create required persistent workspace directories if missing."""

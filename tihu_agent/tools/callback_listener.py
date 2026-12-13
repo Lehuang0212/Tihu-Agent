@@ -16,6 +16,8 @@ from tihu_agent.tools.base import (
     MAX_TOOL_SUMMARY_CHARS,
     BaseTool,
     ToolResult,
+    get_active_tool_scope,
+    set_active_tool_scope,
     truncate_output,
 )
 
@@ -148,12 +150,15 @@ class CallbackListenerTool(BaseTool):
     _MAX_BODY_CAPTURE = 8192
 
     def __init__(self) -> None:
-        self._active_scope: str = "__default__"
         self._scoped_listeners: dict[str, dict[str, _ScopedListener]] = {"__default__": {}}
+
+    @staticmethod
+    def _current_scope() -> str:
+        return get_active_tool_scope()
 
     @property
     def _listeners(self) -> dict[str, _ScopedListener]:
-        return self._scoped_listeners.setdefault(self._active_scope, {})
+        return self._scoped_listeners.setdefault(self._current_scope(), {})
 
     @staticmethod
     def _close_listener_entry(entry: _ScopedListener) -> None:
@@ -163,9 +168,9 @@ class CallbackListenerTool(BaseTool):
             pass
 
     def bind_challenge_scope(self, challenge_id: str, generation: int = 0) -> None:
-        """Scope callback listeners to (challenge_id, instance_generation)."""
+        """Scope callback listeners to (challenge_id, instance_generation) in ContextVar."""
         scope = f"{challenge_id}::gen={generation}"
-        self._active_scope = scope
+        set_active_tool_scope(scope)
         self._scoped_listeners.setdefault(scope, {})
         while len(self._scoped_listeners) > self._MAX_SCOPES:
             oldest = next((k for k in self._scoped_listeners if k != scope), None)
@@ -176,12 +181,13 @@ class CallbackListenerTool(BaseTool):
                 self._close_listener_entry(entry)
 
     def clear_scope(self, challenge_id: str | None = None) -> None:
-        """Stop and remove all callback listeners for a challenge or active scope."""
+        """Stop and remove all callback listeners for a challenge or active ContextVar scope."""
         if challenge_id is None:
-            removed = self._scoped_listeners.pop(self._active_scope, {})
+            curr = self._current_scope()
+            removed = self._scoped_listeners.pop(curr, {})
             for entry in removed.values():
                 self._close_listener_entry(entry)
-            self._scoped_listeners[self._active_scope] = {}
+            self._scoped_listeners[curr] = {}
             return
         prefix = f"{challenge_id}::"
         for key in [k for k in self._scoped_listeners if k.startswith(prefix)]:
@@ -191,11 +197,12 @@ class CallbackListenerTool(BaseTool):
 
     def close_all(self) -> None:
         """Synchronously close every open listener socket across all scopes."""
+        curr = self._current_scope()
         for scope_map in self._scoped_listeners.values():
             for entry in scope_map.values():
                 self._close_listener_entry(entry)
         self._scoped_listeners.clear()
-        self._scoped_listeners[self._active_scope] = {}
+        self._scoped_listeners[curr] = {}
 
     async def _handle_connection(
         self,

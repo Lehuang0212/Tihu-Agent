@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -11,6 +13,7 @@ from tihu_agent.core.blackboard import Blackboard
 
 if TYPE_CHECKING:
     from tihu_agent.core.budget import BudgetTracker
+    from tihu_agent.core.evidence_store import EvidenceStore
     from tihu_agent.core.llm_router import LLMRouter
     from tihu_agent.utils.logger import TraceLogger
 
@@ -25,7 +28,7 @@ class ChapCompactionPayload(BaseModel):
 
 
 class HandoffReport(BaseModel):
-    """Compact handoff state transferred into the next clean CHAP epoch."""
+    """Compact handoff state transferred into the next clean CHAP epoch with explicit bounds."""
 
     epoch: int
     reason: str
@@ -33,6 +36,14 @@ class HandoffReport(BaseModel):
     new_facts: list[str] = Field(default_factory=list)
     next_priorities: list[str] = Field(default_factory=list)
     dead_ends: list[str] = Field(default_factory=list)
+    from_seq: int = 0
+    through_seq: int = 0
+    schema_version: str = "chap.v3"
+    source_digest: str = ""
+    confirmed_ids: list[str] = Field(default_factory=list)
+    disputed_ids: list[str] = Field(default_factory=list)
+    missing_refs: list[str] = Field(default_factory=list)
+    committed_to_store: bool = True
 
 
 class ChapHandoffManager:
@@ -73,8 +84,55 @@ class ChapHandoffManager:
         llm_router: LLMRouter | None = None,
         budget: BudgetTracker | None = None,
         logger: TraceLogger | None = None,
+        from_seq: int = 0,
+        through_seq: int | None = None,
+        scope_key: str | None = None,
+        evidence_store: EvidenceStore | None = None,
     ) -> HandoffReport:
-        """Compact recent epoch messages into Blackboard updates and a clean HandoffReport."""
+        """Compact recent epoch messages into candidate Claims and a bounded HandoffReport."""
+        seq_end = current_step if through_seq is None else through_seq
+        digest_input = json.dumps(
+            {
+                "from_seq": from_seq,
+                "through_seq": seq_end,
+                "msgs": [
+                    {"role": m.get("role"), "content": str(m.get("content") or "")[:400]}
+                    for m in recent_messages[2:]
+                ],
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        src_digest = hashlib.sha256(digest_input.encode("utf-8")).hexdigest()[:24]
+        schema_version = "chap.v3"
+
+        # Prevent duplicate handoff execution/billing across checkpoint rollbacks
+        if (
+            evidence_store is not None
+            and scope_key
+            and evidence_store.has_handoff_window(
+                scope_key=scope_key,
+                from_seq=from_seq,
+                through_seq=seq_end,
+                schema_version=schema_version,
+                source_digest=src_digest,
+            )
+        ):
+            existing = evidence_store.load_handoffs(scope_key)
+            prior_summary = existing[-1]["summary_text"] if existing else f"Handoff window {from_seq}-{seq_end} already committed."
+            return HandoffReport(
+                epoch=epoch,
+                reason=f"duplicate_window_skipped ({reason})",
+                summary_text=prior_summary,
+                from_seq=from_seq,
+                through_seq=seq_end,
+                schema_version=schema_version,
+                source_digest=src_digest,
+                confirmed_ids=[f.fact_id for f in blackboard.verified_only()],
+                disputed_ids=[f.fact_id for f in blackboard.disputed_only()],
+                committed_to_store=False,
+            )
+
         new_facts: list[str] = []
         dead_ends: list[str] = []
         next_priorities: list[str] = []
@@ -105,6 +163,7 @@ class ChapHandoffManager:
 
         # Optional LLM compaction with strict Pydantic schema validation before mutating Blackboard
         summary_text = ""
+        distill_receipts = []
         if llm_router is not None and llm_router.supports_distillation:
             try:
                 compacted, usage, model_name = await llm_router.summarize_chap_handoff(
@@ -112,15 +171,32 @@ class ChapHandoffManager:
                     recent_messages=recent_messages[2:],
                     template_path=self.handoff_prompt_path,
                 )
+                distill_receipts = list(usage.receipts)
                 if budget is not None:
-                    cost = budget.record_llm_usage(
-                        llm_router.settings,
-                        challenge_id=blackboard.challenge_id,
-                        tier="fast",
-                        prompt_tokens=usage.prompt_tokens,
-                        cached_tokens=usage.cached_tokens,
-                        completion_tokens=usage.completion_tokens,
-                    )
+                    if usage.receipts:
+                        cost = 0.0
+                        for rec in usage.receipts:
+                            _, c_delta = budget.record_receipt(
+                                llm_router.settings,
+                                rec,
+                                challenge_id=blackboard.challenge_id,
+                                tier="fast",
+                            )
+                            if c_delta is not None:
+                                cost += c_delta
+                    else:
+                        cost = budget.record_llm_usage(
+                            llm_router.settings,
+                            challenge_id=blackboard.challenge_id,
+                            tier="fast",
+                            prompt_tokens=usage.prompt_tokens,
+                            cached_tokens=usage.cached_tokens,
+                            completion_tokens=usage.completion_tokens,
+                            usage_known=usage.usage_known,
+                            cache_known=usage.cache_known,
+                            role="chap",
+                            model=model_name,
+                        )
                     if logger is not None:
                         logger.log_event(
                             "chap_llm_call",
@@ -128,10 +204,11 @@ class ChapHandoffManager:
                             model=model_name,
                             tier="fast",
                             usage={
-                                "prompt_tokens": usage.prompt_tokens,
-                                "cached_tokens": usage.cached_tokens,
-                                "completion_tokens": usage.completion_tokens,
-                                "cost_usd": cost,
+                                "prompt_tokens": usage.prompt_tokens if usage.usage_known else None,
+                                "cached_tokens": usage.cached_tokens if usage.cache_known else None,
+                                "completion_tokens": usage.completion_tokens if usage.usage_known else None,
+                                "usage_known": usage.usage_known,
+                                "cost_usd": cost if usage.usage_known else None,
                             },
                         )
                 if compacted is not None:
@@ -146,11 +223,14 @@ class ChapHandoffManager:
             except Exception:
                 summary_text = ""
 
+        # Model-generated handoff facts MUST enter strictly as 'candidate' (never 'verified')
         for fact in new_facts:
             blackboard.add_fact(
                 fact,
-                evidence=f"CHAP model summary (epoch {epoch}, unverified)",
+                evidence=f"CHAP model summary (epoch {epoch})",
                 step=current_step,
+                state="candidate",
+                confidence=0.5,
             )
         for dead in dead_ends:
             blackboard.rule_out(dead, reason=f"Ruled out in CHAP epoch {epoch}", step=current_step)
@@ -161,14 +241,47 @@ class ChapHandoffManager:
                 next_priorities = active_hyps or ["Continue probing untested attack surface nodes."]
             recent_obs = "; ".join(tool_snippets[-6:]) or "No tool outputs recorded."
             summary_text = (
-                f"CHAP Epoch {epoch} closed ({reason}) at global step {current_step}. "
-                f"Verified facts: {len(blackboard.verified_facts)}, "
+                f"CHAP Epoch {epoch} closed ({reason}) at step {current_step}. "
+                f"Verified facts: {len(blackboard.verified_only())}, "
+                f"Candidate claims: {len(blackboard.candidate_only())}, "
                 f"Ruled out: {len(blackboard.ruled_out)}. "
                 f"Recent observations: {recent_obs}"
             )
 
         if next_priorities and "Next priorities:" not in summary_text:
             summary_text += "\nNext priorities: " + "; ".join(next_priorities[:5])
+
+        confirmed_ids = [f.fact_id for f in blackboard.verified_only()]
+        disputed_ids = [f.fact_id for f in blackboard.disputed_only()]
+        missing_refs = [f.fact_id for f in blackboard.verified_only() if not f.evidence_refs and not f.evidence]
+
+        committed = True
+        if evidence_store is not None and scope_key:
+            claim_rows = [
+                {
+                    "claim_id": f.fact_id,
+                    "statement": f.statement,
+                    "evidence_refs": f.evidence_refs,
+                    "evidence_text": f.evidence,
+                    "state": f.state,
+                    "source_step": f.source_step,
+                }
+                for f in blackboard.verified_facts
+            ]
+            committed = evidence_store.commit_handoff_transaction(
+                scope_key=scope_key,
+                epoch=epoch,
+                from_seq=from_seq,
+                through_seq=seq_end,
+                schema_version=schema_version,
+                source_digest=src_digest,
+                confirmed_ids=confirmed_ids,
+                disputed_ids=disputed_ids,
+                missing_refs=missing_refs,
+                summary_text=summary_text,
+                claims=claim_rows,
+                receipts=distill_receipts,
+            )
 
         return HandoffReport(
             epoch=epoch,
@@ -177,4 +290,12 @@ class ChapHandoffManager:
             new_facts=new_facts,
             next_priorities=next_priorities[:5],
             dead_ends=dead_ends,
+            from_seq=from_seq,
+            through_seq=seq_end,
+            schema_version=schema_version,
+            source_digest=src_digest,
+            confirmed_ids=confirmed_ids,
+            disputed_ids=disputed_ids,
+            missing_refs=missing_refs,
+            committed_to_store=committed,
         )

@@ -152,15 +152,30 @@ class SubagentWorker:
                     messages=messages,
                     tools=tool_schemas or None,
                     record_payload=False,
+                    scope_key=f"{self.budget.run_clock.run_id}:{challenge_id}:subagent",
+                    role="subagent",
                 )
-                call_cost = self.budget.record_llm_usage(
-                    self.settings,
-                    challenge_id=challenge_id,
-                    tier=tier,
-                    prompt_tokens=resp.usage.prompt_tokens,
-                    cached_tokens=resp.usage.cached_tokens,
-                    completion_tokens=resp.usage.completion_tokens,
-                )
+                call_cost = 0.0
+                if resp.receipts:
+                    for rec in resp.receipts:
+                        _, c_delta = self.budget.record_receipt(
+                            self.settings, rec, challenge_id=challenge_id, tier=tier
+                        )
+                        if c_delta is not None:
+                            call_cost = round(call_cost + c_delta, 8)
+                else:
+                    call_cost = self.budget.record_llm_usage(
+                        self.settings,
+                        challenge_id=challenge_id,
+                        tier=tier,
+                        prompt_tokens=resp.usage.prompt_tokens,
+                        cached_tokens=resp.usage.cached_tokens,
+                        completion_tokens=resp.usage.completion_tokens,
+                        usage_known=resp.usage_known,
+                        cache_known=resp.cache_known,
+                        role="subagent",
+                        model=resp.model,
+                    )
                 total_cost = round(total_cost + call_cost, 8)
                 if self.logger is not None:
                     self.logger.log_event(
@@ -169,10 +184,11 @@ class SubagentWorker:
                         model=resp.model,
                         tier=tier,
                         usage={
-                            "prompt_tokens": resp.usage.prompt_tokens,
-                            "cached_tokens": resp.usage.cached_tokens,
-                            "completion_tokens": resp.usage.completion_tokens,
-                            "cost_usd": call_cost,
+                            "prompt_tokens": resp.usage.prompt_tokens if resp.usage_known else None,
+                            "cached_tokens": resp.usage.cached_tokens if resp.cache_known else None,
+                            "completion_tokens": resp.usage.completion_tokens if resp.usage_known else None,
+                            "usage_known": resp.usage_known,
+                            "cost_usd": call_cost if resp.usage_known else None,
                         },
                         data={"step": step, "tools": [tc.name for tc in resp.tool_calls]},
                     )

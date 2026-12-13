@@ -2,20 +2,24 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import time
 import traceback
+from datetime import datetime, timezone
 
 from pydantic import BaseModel, Field
 
 from config.settings import Settings
-from tihu_agent.adapters.base import ChallengeSpec, PlatformAdapter
-from tihu_agent.adapters.tsecbench_adapter import TSecBenchAPIError
+from tihu_agent.adapters.base import ChallengeSpec, PlatformAPIError, PlatformAdapter
 from tihu_agent.core.budget import BudgetTracker, SchedulePhase
+from tihu_agent.core.evidence_store import EvidenceStore
 from tihu_agent.core.evolution import EvolutionMemory
-from tihu_agent.core.llm_router import LLMRouter
+from tihu_agent.core.llm_router import LLMRouter, LLMRouterError
+from tihu_agent.core.resource_state import RunManifest, TaskCoverage
 from tihu_agent.core.solver_loop import ChallengeCheckpoint, SolveOutcome, SolverLoop
 from tihu_agent.tools.base import BaseTool
-from tihu_agent.utils.checkpoint import CheckpointManager
+from tihu_agent.utils.checkpoint import CheckpointManager, save_json_atomic
 from tihu_agent.utils.logger import TraceLogger
 
 
@@ -25,10 +29,16 @@ class OrchestratorState(BaseModel):
     budget: BudgetTracker = Field(default_factory=BudgetTracker)
     solved_ids: list[str] = Field(default_factory=list)
     stalled_ids: list[str] = Field(default_factory=list)
+    budget_paused_ids: list[str] = Field(default_factory=list)
+    circuit_broken_ids: list[str] = Field(default_factory=list)
+    terminal_failed_ids: list[str] = Field(default_factory=list)
+    transient_error_counts: dict[str, int] = Field(default_factory=dict)
+    transient_cooldown_until_cycle: dict[str, int] = Field(default_factory=dict)
     scouted_ids: list[str] = Field(default_factory=list)
     distilled_ids: list[str] = Field(default_factory=list)
     current_challenge_id: str | None = None
     total_runs: int = 0
+    manifest: RunManifest = Field(default_factory=lambda: RunManifest(run_id="default"))
 
 
 class Orchestrator:
@@ -52,10 +62,16 @@ class Orchestrator:
 
         self.checkpoints = CheckpointManager(settings.checkpoints_dir)
         self.logger = logger or TraceLogger(settings.logs_dir)
+        self.evidence_store = EvidenceStore(settings.sqlite_db_path)
         self.evolution = EvolutionMemory(
             settings.evolution_db_dir,
             post_mortem_prompt_path=settings.prompts_dir / "post_mortem.md",
         )
+        if getattr(self.adapter, "run_id", None) == "default":
+            try:
+                setattr(self.adapter, "run_id", self.logger.run_id)
+            except Exception:
+                pass
 
         restored: OrchestratorState | None = self.checkpoints.load_global_state(OrchestratorState)
         if restored is not None:
@@ -68,13 +84,33 @@ class Orchestrator:
                     budget.total_completion_tokens, self.state.budget.total_completion_tokens
                 )
                 budget.total_cost_usd = max(budget.total_cost_usd, self.state.budget.total_cost_usd)
+                budget.unknown_usage_calls = max(budget.unknown_usage_calls, self.state.budget.unknown_usage_calls)
                 for cid, cstat in self.state.budget.challenges.items():
                     if cid not in budget.challenges:
                         budget.challenges[cid] = cstat
+                for aid, rec in self.state.budget.ledger.receipts.items():
+                    budget.ledger.record(rec)
                 self.state.budget = budget
         else:
             self.state = OrchestratorState(budget=budget or BudgetTracker())
         self.state.total_runs += 1
+        self.state.budget.start_clock(run_id=self.logger.run_id)
+
+        cfg_blob = json.dumps(
+            {
+                "fast": settings.llm.fast_model,
+                "pro": settings.llm.pro_model,
+                "budget": settings.budget.model_dump(),
+                "hint_mode": settings.hint_mode,
+                "corpus_version": settings.corpus_version,
+            },
+            sort_keys=True,
+        )
+        self.state.manifest.run_id = self.logger.run_id
+        self.state.manifest.config_digest = hashlib.sha256(cfg_blob.encode("utf-8")).hexdigest()[:16]
+
+        if self.llm_router.on_receipt is None:
+            self.llm_router.on_receipt = self.evidence_store.record_receipt
 
         self.solver = SolverLoop(
             settings=self.settings,
@@ -85,10 +121,17 @@ class Orchestrator:
             evolution=self.evolution,
             checkpoints=self.checkpoints,
             logger=self.logger,
+            evidence_store=self.evidence_store,
         )
 
     def save_global_state(self) -> None:
+        self.state.budget.checkpoint_clock()
+        reg = getattr(self.adapter, "resource_registry", None)
+        if reg is not None:
+            self.state.manifest.pending_reconcile = list(reg.pending_reconcile)
+        self.state.manifest.observed_until = datetime.now(timezone.utc).isoformat()
         self.checkpoints.save_global_state(self.state)
+        save_json_atomic(self.checkpoints.checkpoints_dir / "run_manifest.json", self.state.manifest)
 
     def _rank_challenges(
         self,
@@ -159,6 +202,7 @@ class Orchestrator:
 
         cycle = 0
         should_stop = False
+        stop_reason: str | None = None
         while not should_stop and (max_cycles is None or cycle < max_cycles):
             cycle += 1
             cycle_t0 = time.monotonic()
@@ -167,21 +211,34 @@ class Orchestrator:
             try:
                 can_global, global_reason = self.state.budget.can_continue_global(self.settings.budget)
                 if not can_global:
+                    stop_reason = global_reason
                     self.logger.log_event("orchestrator_stop", data={"reason": global_reason})
                     should_stop = True
                     continue
 
                 try:
                     challenges = await self.adapter.list_challenges()
-                except TSecBenchAPIError as exc:
+                except PlatformAPIError as exc:
                     if exc.status_code in (200, 404, 409):
+                        stop_reason = f"platform_list_failed ({exc.status_code} {exc.code}): {exc.api_message[:120]}"
                         self.logger.log_event(
                             "orchestrator_stop",
-                            data={"reason": f"platform_list_failed ({exc.status_code} {exc.code}): {exc.api_message[:120]}"},
+                            data={"reason": stop_reason},
                         )
                         should_stop = True
                         continue
                     raise
+
+                self.state.manifest.assigned_count = len(challenges)
+                for chal in challenges:
+                    cov = self.state.manifest.task_coverage.get(chal.challenge_id)
+                    if cov is None:
+                        cov = TaskCoverage(run_id=self.state.manifest.run_id, task_id=chal.challenge_id)
+                        self.state.manifest.task_coverage[chal.challenge_id] = cov
+                    if chal.solved:
+                        cov.result_state = "solved"
+                        if chal.challenge_id not in self.state.solved_ids:
+                            self.state.solved_ids.append(chal.challenge_id)
 
                 unsolved_count = sum(1 for c in challenges if not c.solved)
                 if cycle == 1:
@@ -194,34 +251,39 @@ class Orchestrator:
                             "sample_keys": sample_keys,
                         },
                     )
-                for chal in challenges:
-                    if chal.solved and chal.challenge_id not in self.state.solved_ids:
-                        self.state.solved_ids.append(chal.challenge_id)
 
                 if not challenges:
-                    self.logger.log_event("orchestrator_stop", data={"reason": "empty_challenge_catalog"})
+                    stop_reason = "empty_challenge_catalog"
+                    self.logger.log_event("orchestrator_stop", data={"reason": stop_reason})
                     should_stop = True
                     continue
 
                 phase = self.state.budget.current_phase(self.settings.budget)
-                ranked = self._rank_challenges(
+                ranked_all = self._rank_challenges(
                     challenges,
                     phase,
                     set(self.state.stalled_ids),
                     set(self.state.scouted_ids),
                     set(self.state.solved_ids),
                 )
+                ranked = [
+                    c for c in ranked_all
+                    if cycle >= self.state.transient_cooldown_until_cycle.get(c.challenge_id, 0)
+                ] or ranked_all
+
                 if not ranked:
                     remaining_unsolved = [
                         c for c in challenges
                         if not c.solved and c.challenge_id not in self.state.solved_ids
                     ]
                     if not remaining_unsolved:
+                        stop_reason = "all_challenges_solved"
                         self.logger.log_event("all_challenges_solved", data={"solved": self.state.solved_ids})
                     else:
+                        stop_reason = "all_remaining_challenges_stalled"
                         self.logger.log_event(
                             "orchestrator_stop",
-                            data={"reason": "all_remaining_challenges_stalled", "stalled": self.state.stalled_ids},
+                            data={"reason": stop_reason, "stalled": self.state.stalled_ids},
                         )
                     should_stop = True
                     continue
@@ -235,6 +297,13 @@ class Orchestrator:
                             break
 
                 self.state.current_challenge_id = target.challenge_id
+                cov = self.state.manifest.task_coverage[target.challenge_id]
+                now_iso = datetime.now(timezone.utc).isoformat()
+                if cov.first_start is None:
+                    cov.first_start = now_iso
+                cov.start_count += 1
+                cov.result_state = "running"
+
                 self.logger.log_event(
                     "challenge_switch",
                     challenge_id=target.challenge_id,
@@ -253,59 +322,99 @@ class Orchestrator:
                         phase=phase,
                         max_steps_this_slice=slice_limit,
                     )
-                except TSecBenchAPIError as exc:
+                except PlatformAPIError as exc:
                     if exc.status_code == 404 and exc.code == "task_not_found":
+                        stop_reason = f"task_not_found: {exc.api_message}"
                         self.logger.log_event(
                             "orchestrator_stop",
-                            data={"reason": f"task_not_found: {exc.api_message}"},
+                            data={"reason": stop_reason},
                         )
+                        cov.result_state = "terminal_failed"
+                        cov.absence_reason = stop_reason
                         should_stop = True
                         continue
-                    self.logger.log_event(
-                        "challenge_error",
-                        challenge_id=target.challenge_id,
-                        data={"status": exc.status_code, "code": exc.code, "error": str(exc)[:240]},
-                    )
-                    try:
-                        await self.adapter.close_challenge(target.challenge_id)
-                    except Exception:
-                        pass
-                    if target.challenge_id not in self.state.stalled_ids:
-                        self.state.stalled_ids.append(target.challenge_id)
-                    self.state.current_challenge_id = None
-                    continue
-                except Exception as exc:
+                    is_transient = exc.status_code in (409, 429, 500, 502, 503, 504)
                     self.logger.log_event(
                         "challenge_error",
                         challenge_id=target.challenge_id,
                         data={
+                            "status": exc.status_code,
+                            "code": exc.code,
+                            "transient": is_transient,
+                            "error": str(exc)[:240],
+                        },
+                    )
+                    try:
+                        await self.adapter.close_challenge(target.challenge_id)
+                        cov.last_close = datetime.now(timezone.utc).isoformat()
+                    except Exception:
+                        pass
+                    self._record_challenge_exception(
+                        target.challenge_id,
+                        cov=cov,
+                        cycle=cycle,
+                        is_transient=is_transient,
+                        reason=f"tsecbench_{exc.status_code}_{exc.code}",
+                    )
+                    self.state.current_challenge_id = None
+                    continue
+                except Exception as exc:
+                    is_transient = (
+                        isinstance(exc, LLMRouterError)
+                        and exc.error_category in ("timeout", "http_5xx", "rate_limit", "network_error")
+                    ) or isinstance(exc, TimeoutError)
+                    self.logger.log_event(
+                        "challenge_error",
+                        challenge_id=target.challenge_id,
+                        data={
+                            "transient": is_transient,
                             "error": f"{type(exc).__name__}: {str(exc)[:240]}",
                             "trace": traceback.format_exc()[-400:],
                         },
                     )
                     try:
                         await self.adapter.close_challenge(target.challenge_id)
+                        cov.last_close = datetime.now(timezone.utc).isoformat()
                     except Exception:
                         pass
-                    if target.challenge_id not in self.state.stalled_ids:
-                        self.state.stalled_ids.append(target.challenge_id)
+                    self._record_challenge_exception(
+                        target.challenge_id,
+                        cov=cov,
+                        cycle=cycle,
+                        is_transient=is_transient,
+                        reason=f"{type(exc).__name__}",
+                    )
                     self.state.current_challenge_id = None
                     continue
 
+                cov.last_close = datetime.now(timezone.utc).isoformat()
                 if outcome.solved:
                     if target.challenge_id not in self.state.solved_ids:
                         self.state.solved_ids.append(target.challenge_id)
                     if target.challenge_id in self.state.stalled_ids:
                         self.state.stalled_ids.remove(target.challenge_id)
+                    cov.result_state = "solved"
                     self.state.current_challenge_id = None
-                elif outcome.status in ("circuit_broken", "budget_paused"):
+                elif outcome.status == "budget_paused":
+                    if target.challenge_id not in self.state.budget_paused_ids:
+                        self.state.budget_paused_ids.append(target.challenge_id)
                     if target.challenge_id not in self.state.stalled_ids:
                         self.state.stalled_ids.append(target.challenge_id)
+                    cov.result_state = "budget_paused"
+                    cov.absence_reason = outcome.reason
+                    self.state.current_challenge_id = None
+                elif outcome.status == "circuit_broken":
+                    if target.challenge_id not in self.state.circuit_broken_ids:
+                        self.state.circuit_broken_ids.append(target.challenge_id)
+                    if target.challenge_id not in self.state.stalled_ids:
+                        self.state.stalled_ids.append(target.challenge_id)
+                    cov.result_state = "circuit_broken"
+                    cov.absence_reason = outcome.reason
                     self.state.current_challenge_id = None
                 else:
-                    # step_slice_done -> mark scouted and rotate to next challenge while keeping checkpoint
                     if phase == "scouting" and target.challenge_id not in self.state.scouted_ids:
                         self.state.scouted_ids.append(target.challenge_id)
+                    cov.result_state = "paused"
                     self.state.current_challenge_id = None
 
                 await self._maybe_distill(target, outcome)
@@ -313,12 +422,44 @@ class Orchestrator:
                 cycle_wall = time.monotonic() - cycle_t0
                 self.state.budget.session_elapsed_sec = max(
                     self.state.budget.session_elapsed_sec,
+                    self.state.budget.run_clock.elapsed_sec(),
                     prev_session_elapsed + cycle_wall,
                 )
                 self.save_global_state()
 
+        if stop_reason is None and max_cycles is not None and cycle >= max_cycles:
+            stop_reason = f"max_cycles_reached ({max_cycles})"
+        self.state.manifest.stop_reason = stop_reason
+        self.state.manifest.record_complete = stop_reason is not None
+        for cov in self.state.manifest.task_coverage.values():
+            if cov.result_state == "not_started" and not cov.absence_reason:
+                cov.absence_reason = stop_reason or "not_dispatched"
         self.save_global_state()
         return self.state
+
+    def _record_challenge_exception(
+        self,
+        challenge_id: str,
+        *,
+        cov: TaskCoverage,
+        cycle: int,
+        is_transient: bool,
+        reason: str,
+    ) -> None:
+        if is_transient:
+            count = self.state.transient_error_counts.get(challenge_id, 0) + 1
+            self.state.transient_error_counts[challenge_id] = count
+            if count < self.settings.budget.max_transient_retries:
+                self.state.transient_cooldown_until_cycle[challenge_id] = cycle + 2
+                cov.result_state = "transient_error"
+                cov.absence_reason = f"{reason} (attempt {count}/{self.settings.budget.max_transient_retries})"
+                return
+        if challenge_id not in self.state.terminal_failed_ids:
+            self.state.terminal_failed_ids.append(challenge_id)
+        if challenge_id not in self.state.stalled_ids:
+            self.state.stalled_ids.append(challenge_id)
+        cov.result_state = "terminal_failed"
+        cov.absence_reason = reason
 
     def inspect_challenge_checkpoint(self, challenge_id: str) -> ChallengeCheckpoint | None:
         return self.checkpoints.load_challenge_state(challenge_id, ChallengeCheckpoint)

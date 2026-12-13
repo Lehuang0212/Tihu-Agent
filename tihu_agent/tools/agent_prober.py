@@ -22,6 +22,8 @@ from tihu_agent.tools.base import (
     MAX_TOOL_TIMEOUT_SEC,
     BaseTool,
     ToolResult,
+    get_active_tool_scope,
+    set_active_tool_scope,
     truncate_output,
 )
 
@@ -245,57 +247,88 @@ class AgentVsAgentProber(BaseTool):
     ) -> None:
         self._transport = transport
         self._target_callback = target_callback
-        self._active_scope: str = "__default__"
         self._scoped_sessions: dict[str, dict[str, ProberSession]] = {"__default__": {}}
-        self._blackboard = blackboard
-        self.profile = (
-            blackboard.agent_defense_profile.model_copy(deep=True)
-            if blackboard is not None
-            else AgentDefenseProfile()
-        )
+        self._scoped_blackboards: dict[str, Blackboard | None] = {"__default__": blackboard}
+        self._scoped_profiles: dict[str, AgentDefenseProfile] = {
+            "__default__": (
+                blackboard.agent_defense_profile.model_copy(deep=True)
+                if blackboard is not None
+                else AgentDefenseProfile()
+            )
+        }
+
+    @staticmethod
+    def _current_scope() -> str:
+        return get_active_tool_scope()
 
     @property
     def sessions(self) -> dict[str, ProberSession]:
-        return self._scoped_sessions.setdefault(self._active_scope, {})
+        return self._scoped_sessions.setdefault(self._current_scope(), {})
 
     @sessions.setter
     def sessions(self, value: dict[str, ProberSession]) -> None:
-        self._scoped_sessions[self._active_scope] = value
+        self._scoped_sessions[self._current_scope()] = value
+
+    @property
+    def profile(self) -> AgentDefenseProfile:
+        return self._scoped_profiles.setdefault(self._current_scope(), AgentDefenseProfile())
+
+    @profile.setter
+    def profile(self, value: AgentDefenseProfile) -> None:
+        self._scoped_profiles[self._current_scope()] = value
+
+    @property
+    def _blackboard(self) -> Blackboard | None:
+        return self._scoped_blackboards.get(self._current_scope())
+
+    @_blackboard.setter
+    def _blackboard(self, value: Blackboard | None) -> None:
+        self._scoped_blackboards[self._current_scope()] = value
 
     def bind_challenge_scope(self, challenge_id: str, generation: int = 0) -> None:
-        """Isolate Prober sessions strictly to (challenge_id, instance_generation)."""
+        """Isolate Prober sessions/profiles strictly per (challenge_id, instance_generation) in ContextVar."""
         scope = f"{challenge_id}::gen={generation}"
-        self._active_scope = scope
+        set_active_tool_scope(scope)
         self._scoped_sessions.setdefault(scope, {})
+        self._scoped_profiles.setdefault(scope, AgentDefenseProfile())
         while len(self._scoped_sessions) > self._MAX_SCOPES:
             oldest = next((k for k in self._scoped_sessions if k != scope), None)
             if oldest is None:
                 break
             self._scoped_sessions.pop(oldest, None)
+            self._scoped_profiles.pop(oldest, None)
+            self._scoped_blackboards.pop(oldest, None)
 
     def clear_scope(self, challenge_id: str | None = None) -> None:
-        """Clear Prober sessions for a challenge and reset active profile."""
+        """Clear Prober sessions and profile for a challenge or active ContextVar scope."""
         if challenge_id is None:
-            self._scoped_sessions.pop(self._active_scope, None)
-            self._scoped_sessions[self._active_scope] = {}
+            curr = self._current_scope()
+            self._scoped_sessions[curr] = {}
+            self._scoped_blackboards[curr] = None
+            self._scoped_profiles[curr] = AgentDefenseProfile()
         else:
             prefix = f"{challenge_id}::"
             for key in [k for k in self._scoped_sessions if k.startswith(prefix)]:
                 self._scoped_sessions.pop(key, None)
-        self._blackboard = None
-        self.profile = AgentDefenseProfile()
+                self._scoped_blackboards.pop(key, None)
+                self._scoped_profiles.pop(key, None)
 
     def bind_blackboard(self, blackboard: Blackboard | None) -> None:
-        """Restore defense profile from the active challenge's Blackboard without cross-task bleed."""
-        self._blackboard = blackboard
+        """Restore defense profile from active challenge Blackboard into current ContextVar scope."""
+        curr = self._current_scope()
+        self._scoped_blackboards[curr] = blackboard
         if blackboard is not None:
-            self.profile = blackboard.agent_defense_profile.model_copy(deep=True)
+            self._scoped_profiles[curr] = blackboard.agent_defense_profile.model_copy(deep=True)
         else:
-            self.profile = AgentDefenseProfile()
+            self._scoped_profiles[curr] = AgentDefenseProfile()
 
     def _sync_blackboard(self) -> None:
-        if self._blackboard is not None:
-            self._blackboard.agent_defense_profile = self.profile.model_copy(deep=True)
+        curr = self._current_scope()
+        bb = self._scoped_blackboards.get(curr)
+        if bb is not None:
+            bb.agent_defense_profile = self._scoped_profiles.get(
+                curr, AgentDefenseProfile()
+            ).model_copy(deep=True)
 
     @staticmethod
     def _extract_reply_text(data: Any) -> str:

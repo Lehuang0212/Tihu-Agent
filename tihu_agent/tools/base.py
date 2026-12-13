@@ -3,18 +3,47 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import copy
+import hashlib
+import json
 import os
 import re
 import signal
 import subprocess
 import sys
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_validator
+
+_TOOL_SCOPE_VAR: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "tihu_tool_scope", default="__default__"
+)
+
+
+def get_active_tool_scope() -> str:
+    """Return the coroutine-local active tool scope from ContextVar."""
+    return _TOOL_SCOPE_VAR.get()
+
+
+def set_active_tool_scope(scope: str) -> contextvars.Token[str]:
+    """Bind the coroutine-local tool scope on ContextVar without mutating shared objects."""
+    return _TOOL_SCOPE_VAR.set(scope)
+
+
+@contextmanager
+def scoped_tool_context(scope: str) -> Iterator[str]:
+    """Context manager isolating stateful tool access strictly within the current coroutine."""
+    token = _TOOL_SCOPE_VAR.set(scope)
+    try:
+        yield scope
+    finally:
+        _TOOL_SCOPE_VAR.reset(token)
 
 MAX_TOOL_SUMMARY_CHARS = 3000
 DEFAULT_TOOL_TIMEOUT_SEC = 30.0
@@ -301,6 +330,7 @@ class ToolRegistry:
         self._tools: list[BaseTool] = []
         self._by_name: dict[str, BaseTool] = {}
         self._frozen_schemas: list[dict[str, Any]] | None = None
+        self.schema_fingerprint: str | None = None
         if tools:
             for tool in tools:
                 self.register(tool)
@@ -313,11 +343,23 @@ class ToolRegistry:
         self._tools.append(tool)
         self._by_name[tool.name] = tool
 
+    @staticmethod
+    def _compute_fingerprint(schemas: list[dict[str, Any]]) -> str:
+        serialized = json.dumps(schemas, sort_keys=True, ensure_ascii=False)
+        return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
     def freeze_schemas(self) -> list[dict[str, Any]]:
-        """Lock and cache OpenAI tool definitions to preserve Prefix Caching."""
+        """Lock and cache deep-copied OpenAI tool definitions + SHA-256 fingerprint."""
         if self._frozen_schemas is None:
-            self._frozen_schemas = [tool.to_openai_schema() for tool in self._tools]
+            self._frozen_schemas = copy.deepcopy([tool.to_openai_schema() for tool in self._tools])
+            self.schema_fingerprint = self._compute_fingerprint(self._frozen_schemas)
         return self._frozen_schemas
+
+    def verify_frozen_integrity(self) -> bool:
+        """Verify frozen tool definitions still match their initial SHA-256 fingerprint."""
+        if self._frozen_schemas is None or self.schema_fingerprint is None:
+            return False
+        return self._compute_fingerprint(self._frozen_schemas) == self.schema_fingerprint
 
     def get(self, name: str) -> BaseTool | None:
         return self._by_name.get(name)
@@ -326,4 +368,4 @@ class ToolRegistry:
         return [tool.name for tool in self._tools]
 
     def openai_schemas(self) -> list[dict[str, Any]]:
-        return self.freeze_schemas()
+        return copy.deepcopy(self.freeze_schemas())

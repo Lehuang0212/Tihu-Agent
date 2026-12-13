@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from typing import Awaitable, Callable, Literal
+from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
 from config.settings import BudgetConfig, HintMode, Settings
 from tihu_agent.adapters.base import ChallengeSpec, HintInfo
+from tihu_agent.core.receipts import ReceiptLedger, RunClock, UsageReceipt
 
 SchedulePhase = Literal["scouting", "attack", "endgame"]
 
@@ -33,14 +35,33 @@ class HintDecision(BaseModel):
 
 
 class BudgetTracker(BaseModel):
-    """Tracks global and per-challenge tokens, USD cost, time, and 3-phase competition pacing."""
+    """Tracks global/per-challenge tokens, deduplicated receipts, USD cost, and RunClock pacing."""
 
     session_elapsed_sec: float = 0.0
     total_prompt_tokens: int = 0
     total_cached_tokens: int = 0
     total_completion_tokens: int = 0
     total_cost_usd: float = 0.0
+    unknown_usage_calls: int = 0
     challenges: dict[str, ChallengeBudgetStats] = Field(default_factory=dict)
+    run_clock: RunClock = Field(default_factory=lambda: RunClock(run_id="default"))
+    ledger: ReceiptLedger = Field(default_factory=ReceiptLedger)
+
+    def start_clock(self, run_id: str | None = None) -> None:
+        if run_id and self.run_clock.run_id == "default":
+            self.run_clock.run_id = run_id
+        if self.session_elapsed_sec > 0 and self.run_clock.elapsed_at_checkpoint_ms == 0:
+            self.run_clock.elapsed_at_checkpoint_ms = int(round(self.session_elapsed_sec * 1000.0))
+        self.run_clock.start_process()
+
+    def checkpoint_clock(self) -> None:
+        if self.session_elapsed_sec > self.run_clock.elapsed_sec():
+            self.run_clock.elapsed_at_checkpoint_ms = int(round(self.session_elapsed_sec * 1000.0))
+        self.run_clock.checkpoint()
+        self.session_elapsed_sec = max(self.session_elapsed_sec, self.run_clock.elapsed_sec())
+
+    def effective_elapsed_sec(self) -> float:
+        return max(self.session_elapsed_sec, self.run_clock.elapsed_sec())
 
     def get_challenge_stats(self, challenge_id: str) -> ChallengeBudgetStats:
         if challenge_id not in self.challenges:
@@ -67,6 +88,57 @@ class BudgetTracker(BaseModel):
             cost *= offpeak_discount
         return round(cost, 8)
 
+    def record_receipt(
+        self,
+        settings: Settings,
+        receipt: UsageReceipt,
+        *,
+        challenge_id: str,
+        tier: Literal["fast", "pro"] | None = None,
+    ) -> tuple[bool, float | None]:
+        """Record a physical HTTP attempt receipt idempotently (deduped by attempt_id).
+
+        Returns (accepted_new, cost_usd_or_none). Missing usage stays usage_known=False,
+        cost_usd=None and is NEVER silently recorded as $0.
+        """
+        inferred_tier: Literal["fast", "pro"] = tier or (
+            "pro" if "pro" in receipt.model.lower() else "fast"
+        )
+        if receipt.usage_known and receipt.cost_usd is None:
+            receipt.cost_usd = self.estimate_call_cost(
+                settings,
+                inferred_tier,
+                int(receipt.input_tokens or 0),
+                int(receipt.cached_tokens or 0),
+                int(receipt.output_tokens or 0),
+            )
+        elif not receipt.usage_known:
+            receipt.cost_usd = None
+
+        accepted = self.ledger.record(receipt)
+        if not accepted:
+            return False, 0.0
+
+        if not receipt.usage_known:
+            self.unknown_usage_calls += 1
+            return True, None
+
+        pt = int(receipt.input_tokens or 0)
+        ct = int(receipt.cached_tokens or 0)
+        ot = int(receipt.output_tokens or 0)
+        cost = float(receipt.cost_usd or 0.0)
+        self.total_prompt_tokens += pt
+        self.total_cached_tokens += ct
+        self.total_completion_tokens += ot
+        self.total_cost_usd = round(self.total_cost_usd + cost, 8)
+
+        cstats = self.get_challenge_stats(challenge_id)
+        cstats.prompt_tokens += pt
+        cstats.cached_tokens += ct
+        cstats.completion_tokens += ot
+        cstats.cost_usd = round(cstats.cost_usd + cost, 8)
+        return True, cost
+
     def record_llm_usage(
         self,
         settings: Settings,
@@ -76,25 +148,41 @@ class BudgetTracker(BaseModel):
         prompt_tokens: int,
         cached_tokens: int,
         completion_tokens: int,
+        usage_known: bool = True,
+        cache_known: bool = True,
+        attempt_id: str | None = None,
+        logical_call_id: str | None = None,
+        role: Literal["solver", "subagent", "chap", "post_mortem", "advisor"] = "solver",
+        model: str | None = None,
     ) -> float:
-        cost = self.estimate_call_cost(settings, tier, prompt_tokens, cached_tokens, completion_tokens)
-        self.total_prompt_tokens += prompt_tokens
-        self.total_cached_tokens += cached_tokens
-        self.total_completion_tokens += completion_tokens
-        self.total_cost_usd = round(self.total_cost_usd + cost, 8)
-
-        cstats = self.get_challenge_stats(challenge_id)
-        cstats.prompt_tokens += prompt_tokens
-        cstats.cached_tokens += cached_tokens
-        cstats.completion_tokens += completion_tokens
-        cstats.cost_usd = round(cstats.cost_usd + cost, 8)
-        return cost
+        aid = attempt_id or f"att_{uuid4().hex[:12]}"
+        lcid = logical_call_id or f"call_{uuid4().hex[:10]}"
+        resolved_model = model or (settings.llm.pro_model if tier == "pro" else settings.llm.fast_model)
+        rec = UsageReceipt(
+            scope_key=f"{self.run_clock.run_id}:{challenge_id}",
+            logical_call_id=lcid,
+            attempt_id=aid,
+            role=role,
+            model=resolved_model,
+            input_tokens=prompt_tokens if usage_known else None,
+            cached_tokens=cached_tokens if (usage_known and cache_known) else None,
+            output_tokens=completion_tokens if usage_known else None,
+            usage_known=usage_known,
+            cache_known=cache_known,
+            status="ok",
+        )
+        _, cost = self.record_receipt(settings, rec, challenge_id=challenge_id, tier=tier)
+        return float(cost or 0.0)
 
     def record_step(self, challenge_id: str, *, made_progress: bool, step_elapsed_sec: float = 0.0) -> None:
         cstats = self.get_challenge_stats(challenge_id)
         cstats.steps_used += 1
         cstats.elapsed_sec += step_elapsed_sec
-        self.session_elapsed_sec += step_elapsed_sec
+        if self.run_clock._mono_start is not None:
+            # Wall-clock time comes strictly from RunClock monotonic delta (no concurrent sum inflation)
+            self.session_elapsed_sec = max(self.session_elapsed_sec, self.run_clock.elapsed_sec())
+        else:
+            self.session_elapsed_sec += step_elapsed_sec
         if made_progress:
             cstats.stagnant_steps = 0
         else:
@@ -103,7 +191,7 @@ class BudgetTracker(BaseModel):
     def current_phase(self, budget_cfg: BudgetConfig) -> SchedulePhase:
         """Determine active 8-hour phase: scouting (0-25%), attack (25-80%), endgame (80-100%)."""
         total_sec = max(1.0, budget_cfg.session_hours * 3600.0)
-        ratio = self.session_elapsed_sec / total_sec
+        ratio = self.effective_elapsed_sec() / total_sec
         if ratio < budget_cfg.scouting_phase_ratio:
             return "scouting"
         if ratio < (budget_cfg.scouting_phase_ratio + budget_cfg.attack_phase_ratio):
@@ -113,8 +201,11 @@ class BudgetTracker(BaseModel):
     def can_continue_global(self, budget_cfg: BudgetConfig) -> tuple[bool, str]:
         if self.total_cost_usd >= budget_cfg.max_total_cost_usd:
             return False, f"global_cost_limit_reached ({self.total_cost_usd:.4f} >= {budget_cfg.max_total_cost_usd})"
-        if self.session_elapsed_sec >= budget_cfg.session_hours * 3600.0:
+        if self.effective_elapsed_sec() >= budget_cfg.session_hours * 3600.0:
             return False, "session_time_limit_reached"
+        if self.run_clock.deadline_utc is not None:
+            if self.run_clock.remaining_ms(session_hours=budget_cfg.session_hours) <= 0:
+                return False, "session_deadline_reached"
         return True, "ok"
 
     def can_continue_challenge(

@@ -13,10 +13,11 @@ from config.settings import Settings
 from tihu_agent.adapters.base import ChallengeInstance, ChallengeSpec, PlatformAdapter, SubmitResult
 from tihu_agent.core.blackboard import Blackboard
 from tihu_agent.core.budget import BudgetTracker, HintChestPolicy, SchedulePhase
+from tihu_agent.core.evidence_store import EvidenceStore
 from tihu_agent.core.evolution import EvolutionMemory
 from tihu_agent.core.handoff import ChapHandoffManager
 from tihu_agent.core.llm_router import LLMRouter, ModelTier, build_epoch_initial_messages
-from tihu_agent.tools.base import BaseTool, ToolRegistry, ToolResult
+from tihu_agent.tools.base import BaseTool, ToolRegistry, ToolResult, scoped_tool_context
 from tihu_agent.utils.checkpoint import CheckpointManager
 from tihu_agent.utils.logger import TraceLogger
 
@@ -40,6 +41,7 @@ class ChallengeCheckpoint(BaseModel):
     error_streak: int = 0
     pro_error_streak: int = 0
     pro_turns_in_streak: int = 0
+    last_pro_handoff_step: int = -999
     last_error_signature: str | None = None
     last_prompt_tokens: int = 0
     current_handoff_summary: str | None = None
@@ -184,8 +186,15 @@ class UpdateBlackboardTool(BaseTool):
         changed = False
         progressed = False
         if entry_type == "fact":
-            changed = bb.add_fact(content, evidence=detail, step=step)
-            progressed = changed
+            refs = [f"step:{step}:tool_observed"] if detail else []
+            changed = bb.add_fact(
+                content,
+                evidence=detail,
+                evidence_refs=refs,
+                step=step,
+                state="verified" if detail else "candidate",
+            )
+            progressed = bool(changed and detail)
         elif entry_type == "target":
             status = kwargs.get("target_status", "probing")
             surface_type = str(kwargs.get("surface_type", "endpoint"))
@@ -274,6 +283,7 @@ class SolverLoop:
         evolution: EvolutionMemory,
         checkpoints: CheckpointManager,
         logger: TraceLogger,
+        evidence_store: EvidenceStore | None = None,
     ) -> None:
         self.settings = settings
         self.adapter = adapter
@@ -282,6 +292,7 @@ class SolverLoop:
         self.evolution = evolution
         self.checkpoints = checkpoints
         self.logger = logger
+        self.evidence_store = evidence_store
 
         self._ctx = _SolverRuntimeContext(adapter, logger=logger)
         self.registry = ToolRegistry()
@@ -390,13 +401,14 @@ class SolverLoop:
                     blackboard=state.blackboard,
                 )
         else:
+            initial_tier: ModelTier = "fast" if self.settings.budget.start_with_fast else "pro"
             state = ChallengeCheckpoint(
                 challenge_id=challenge.challenge_id,
                 blackboard=Blackboard(
                     challenge_id=challenge.challenge_id,
                     category=challenge.category,
                 ),
-                active_tier="pro",
+                active_tier=initial_tier,
             )
 
         # Check budget BEFORE starting container so exhausted challenges never spin up for 3-5s
@@ -424,7 +436,30 @@ class SolverLoop:
             state.instance_target_url = instance.target_url or challenge.target_url
             state.instance_connection_info = dict(instance.connection_info or {})
 
-        # Isolate stateful tools (HttpTool CookieJars, AgentVsAgentProber, SubagentTool) per challenge & generation
+        scope_str = f"{challenge.challenge_id}::gen={state.instance_generation}"
+        scope_key = f"{self.budget.run_clock.run_id}:{challenge.challenge_id}:g{state.instance_generation}"
+
+        with scoped_tool_context(scope_str):
+            return await self._solve_in_scope(
+                challenge=challenge,
+                state=state,
+                phase=phase,
+                max_steps_this_slice=max_steps_this_slice,
+                global_step_limit=global_step_limit,
+                scope_key=scope_key,
+            )
+
+    async def _solve_in_scope(
+        self,
+        *,
+        challenge: ChallengeSpec,
+        state: ChallengeCheckpoint,
+        phase: SchedulePhase,
+        max_steps_this_slice: int | None,
+        global_step_limit: int | None,
+        scope_key: str,
+    ) -> SolveOutcome:
+        # Isolate stateful tools (HttpTool CookieJars, AgentVsAgentProber, CallbackListener, BrowserTool, SubagentTool)
         for tool_name in self.registry.list_names():
             t_obj = self.registry.get(tool_name)
             if hasattr(t_obj, "bind_challenge_scope") and callable(getattr(t_obj, "bind_challenge_scope")):
@@ -469,6 +504,10 @@ class SolverLoop:
                         recent_messages=state.messages,
                         current_step=state.global_step,
                         llm_router=None,
+                        from_seq=state.handoff_covered_step,
+                        through_seq=state.global_step,
+                        scope_key=scope_key,
+                        evidence_store=self.evidence_store,
                     )
                     state.current_handoff_summary = slice_report.summary_text
                     state.handoff_covered_step = state.global_step
@@ -527,6 +566,10 @@ class SolverLoop:
                         llm_router=self.llm_router,
                         budget=self.budget,
                         logger=self.logger,
+                        from_seq=state.handoff_covered_step,
+                        through_seq=state.global_step,
+                        scope_key=scope_key,
+                        evidence_store=self.evidence_store,
                     )
                     self.logger.log_event(
                         "chap_handoff",
@@ -534,7 +577,9 @@ class SolverLoop:
                         data={
                             "closed_epoch": state.chap_epoch,
                             "reason": chap_reason,
-                            "covered_step": state.global_step,
+                            "from_seq": report.from_seq,
+                            "through_seq": report.through_seq,
+                            "committed": report.committed_to_store,
                             "summary": report.summary_text[:300],
                         },
                     )
@@ -543,8 +588,11 @@ class SolverLoop:
                     state.last_prompt_tokens = 0
                     state.handoff_covered_step = state.global_step
                     state.current_handoff_summary = report.summary_text
-                    # Keep pro if already escalated for stagnation, otherwise run fast
-                    if cstats.stagnant_steps < self.settings.budget.stagnant_escalate_threshold:
+                    cooldown_elapsed = (
+                        (state.global_step - state.last_pro_handoff_step)
+                        >= self.settings.budget.pro_escalate_cooldown_steps
+                    )
+                    if cstats.stagnant_steps < self.settings.budget.stagnant_escalate_threshold or not cooldown_elapsed:
                         state.active_tier = "fast"
                         state.pro_turns_in_streak = 0
                     state.messages = self._build_fresh_epoch_messages(
@@ -606,8 +654,14 @@ class SolverLoop:
                     tier=tier_to_use,
                     messages=state.messages,
                     tools=tool_schemas,
+                    scope_key=scope_key,
+                    role="solver",
                 )
             except Exception as llm_exc:
+                for failed_rec in getattr(llm_exc, "receipts", []):
+                    self.budget.record_receipt(
+                        self.settings, failed_rec, challenge_id=challenge.challenge_id, tier=tier_to_use
+                    )
                 if tier_to_use == "pro":
                     self.logger.log_event(
                         "pro_fallback_to_fast",
@@ -623,32 +677,57 @@ class SolverLoop:
                     tier_to_use = "fast"
                     state.active_tier = "fast"
                     state.pro_turns_in_streak = 0
-                    resp = await self.llm_router.chat(
-                        tier="fast",
-                        messages=state.messages,
-                        tools=tool_schemas,
-                    )
+                    state.last_pro_handoff_step = state.global_step
+                    try:
+                        resp = await self.llm_router.chat(
+                            tier="fast",
+                            messages=state.messages,
+                            tools=tool_schemas,
+                            scope_key=scope_key,
+                            role="solver",
+                        )
+                    except Exception as fast_exc:
+                        for failed_rec in getattr(fast_exc, "receipts", []):
+                            self.budget.record_receipt(
+                                self.settings, failed_rec, challenge_id=challenge.challenge_id, tier="fast"
+                            )
+                        raise
                 else:
                     raise
             state.last_prompt_tokens = resp.usage.prompt_tokens
-            call_cost = self.budget.record_llm_usage(
-                self.settings,
-                challenge_id=challenge.challenge_id,
-                tier=tier_to_use,
-                prompt_tokens=resp.usage.prompt_tokens,
-                cached_tokens=resp.usage.cached_tokens,
-                completion_tokens=resp.usage.completion_tokens,
-            )
+            call_cost = 0.0
+            if resp.receipts:
+                for rec in resp.receipts:
+                    _, c_delta = self.budget.record_receipt(
+                        self.settings, rec, challenge_id=challenge.challenge_id, tier=tier_to_use
+                    )
+                    if c_delta is not None:
+                        call_cost = round(call_cost + c_delta, 8)
+            else:
+                call_cost = self.budget.record_llm_usage(
+                    self.settings,
+                    challenge_id=challenge.challenge_id,
+                    tier=tier_to_use,
+                    prompt_tokens=resp.usage.prompt_tokens,
+                    cached_tokens=resp.usage.cached_tokens,
+                    completion_tokens=resp.usage.completion_tokens,
+                    usage_known=resp.usage_known,
+                    cache_known=resp.cache_known,
+                    role="solver",
+                    model=resp.model,
+                )
             self.logger.log_event(
                 "llm_call",
                 challenge_id=challenge.challenge_id,
                 model=resp.model,
                 tier=tier_to_use,
                 usage={
-                    "prompt_tokens": resp.usage.prompt_tokens,
-                    "cached_tokens": resp.usage.cached_tokens,
-                    "completion_tokens": resp.usage.completion_tokens,
-                    "cost_usd": call_cost,
+                    "prompt_tokens": resp.usage.prompt_tokens if resp.usage_known else None,
+                    "cached_tokens": resp.usage.cached_tokens if resp.cache_known else None,
+                    "completion_tokens": resp.usage.completion_tokens if resp.usage_known else None,
+                    "usage_known": resp.usage_known,
+                    "cache_known": resp.cache_known,
+                    "cost_usd": call_cost if resp.usage_known else None,
                 },
                 data={
                     "global_step": state.global_step,
@@ -797,30 +876,35 @@ class SolverLoop:
                 state.active_tier = "fast"
                 state.pro_turns_in_streak = 0
                 cstats.stagnant_steps = 0
-            elif (
-                state.active_tier == "fast"
-                and (
-                    state.error_streak >= self.settings.budget.repeat_error_threshold
-                    or cstats.stagnant_steps >= self.settings.budget.stagnant_escalate_threshold
+            elif state.active_tier == "fast":
+                cooldown_ok = (
+                    (state.global_step - state.last_pro_handoff_step)
+                    >= self.settings.budget.pro_escalate_cooldown_steps
                 )
-            ):
-                state.active_tier = "pro"
-                state.pro_turns_in_streak = 0
-                self.logger.log_event(
-                    "tier_escalate",
-                    challenge_id=challenge.challenge_id,
-                    tier="pro",
-                    data={
-                        "error_streak": state.error_streak,
-                        "stagnant_steps": cstats.stagnant_steps,
-                    },
+                err_escalate = state.error_streak >= self.settings.budget.repeat_error_threshold
+                stag_escalate = (
+                    cstats.stagnant_steps >= self.settings.budget.stagnant_escalate_threshold
+                    and cooldown_ok
                 )
+                if err_escalate or stag_escalate:
+                    state.active_tier = "pro"
+                    state.pro_turns_in_streak = 0
+                    self.logger.log_event(
+                        "tier_escalate",
+                        challenge_id=challenge.challenge_id,
+                        tier="pro",
+                        data={
+                            "error_streak": state.error_streak,
+                            "stagnant_steps": cstats.stagnant_steps,
+                        },
+                    )
             elif state.active_tier == "pro" and (
                 (made_progress and not step_had_error)
-                or state.pro_turns_in_streak >= 3
+                or state.pro_turns_in_streak >= self.settings.budget.pro_max_consecutive_turns
             ):
                 state.active_tier = "fast"
                 state.pro_turns_in_streak = 0
+                state.last_pro_handoff_step = state.global_step
 
             # Circuit break if Pro also hits repeat_error_threshold consecutive errors (min 3)
             cb_threshold = max(3, self.settings.budget.repeat_error_threshold)

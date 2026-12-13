@@ -86,6 +86,9 @@ class ExperienceCard(BaseModel):
     dead_ends: list[str] = Field(default_factory=list)
     reusable_script_paths: list[str] = Field(default_factory=list)
     solved: bool = False
+    corpus_version: str = "v0.3"
+    applicable_versions: list[str] = Field(default_factory=lambda: ["v0.3"])
+    expires_at: datetime | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
@@ -138,14 +141,8 @@ class EvolutionMemory:
         )[:12]
         effective_tactics = [
             _sanitize_cross_challenge_text(f.statement)[:200]
-            for f in blackboard.verified_facts[-6:]
-            if "unverified" not in (f.evidence or "").lower()
+            for f in blackboard.verified_only()[-6:]
         ]
-        if not effective_tactics:
-            effective_tactics = [
-                _sanitize_cross_challenge_text(f.statement)[:200]
-                for f in blackboard.verified_facts[-4:]
-            ]
         dead_ends = [
             _sanitize_cross_challenge_text(f"{r.item} ({r.reason})")[:200]
             for r in blackboard.ruled_out[-6:]
@@ -164,14 +161,30 @@ class EvolutionMemory:
                     template_path=self.post_mortem_prompt_path,
                 )
                 if budget is not None:
-                    cost = budget.record_llm_usage(
-                        llm_router.settings,
-                        challenge_id=challenge.challenge_id,
-                        tier="fast",
-                        prompt_tokens=usage.prompt_tokens,
-                        cached_tokens=usage.cached_tokens,
-                        completion_tokens=usage.completion_tokens,
-                    )
+                    if usage.receipts:
+                        cost = 0.0
+                        for rec in usage.receipts:
+                            _, c_delta = budget.record_receipt(
+                                llm_router.settings,
+                                rec,
+                                challenge_id=challenge.challenge_id,
+                                tier="fast",
+                            )
+                            if c_delta is not None:
+                                cost += c_delta
+                    else:
+                        cost = budget.record_llm_usage(
+                            llm_router.settings,
+                            challenge_id=challenge.challenge_id,
+                            tier="fast",
+                            prompt_tokens=usage.prompt_tokens,
+                            cached_tokens=usage.cached_tokens,
+                            completion_tokens=usage.completion_tokens,
+                            usage_known=usage.usage_known,
+                            cache_known=usage.cache_known,
+                            role="post_mortem",
+                            model=model_name,
+                        )
                     if logger is not None:
                         logger.log_event(
                             "post_mortem_llm_call",
@@ -179,10 +192,11 @@ class EvolutionMemory:
                             model=model_name,
                             tier="fast",
                             usage={
-                                "prompt_tokens": usage.prompt_tokens,
-                                "cached_tokens": usage.cached_tokens,
-                                "completion_tokens": usage.completion_tokens,
-                                "cost_usd": cost,
+                                "prompt_tokens": usage.prompt_tokens if usage.usage_known else None,
+                                "cached_tokens": usage.cached_tokens if usage.cache_known else None,
+                                "completion_tokens": usage.completion_tokens if usage.usage_known else None,
+                                "usage_known": usage.usage_known,
+                                "cost_usd": cost if usage.usage_known else None,
                             },
                         )
                 if distilled is not None:
@@ -212,17 +226,34 @@ class EvolutionMemory:
         )
         return self.append_card(card)
 
-    def retrieve_top_k(self, challenge: ChallengeSpec, k: int = 3) -> list[ExperienceCard]:
-        """Retrieve Top-K relevant historical experience cards requiring actual non-generic overlap."""
+    def retrieve_top_k(
+        self,
+        challenge: ChallengeSpec,
+        k: int = 3,
+        *,
+        corpus_version: str | None = "v0.3",
+        now: datetime | None = None,
+    ) -> list[ExperienceCard]:
+        """Retrieve Top-K relevant, non-expired, version-compatible experience cards."""
         cards = self.load_all()
         if not cards:
             return []
         query_tokens = _tokenize_keywords(f"{challenge.title} {challenge.description}")
         if not query_tokens:
             return []
+        curr_time = now or datetime.now(timezone.utc)
         scored: list[tuple[float, ExperienceCard]] = []
         for card in cards:
             if card.challenge_id == challenge.challenge_id:
+                continue
+            if card.expires_at is not None and card.expires_at <= curr_time:
+                continue
+            if (
+                corpus_version
+                and corpus_version != "*"
+                and card.applicable_versions
+                and corpus_version not in card.applicable_versions
+            ):
                 continue
             if not card.effective_tactics and not card.dead_ends:
                 continue
@@ -233,7 +264,8 @@ class EvolutionMemory:
             # Require real non-generic keyword overlap so category-only cards are never injected
             if overlap == 0:
                 continue
-            score = float(overlap)
+            # Direct overlap strictly dominates domain/solved bonuses
+            score = float(overlap) * 10.0
             if card.domain == challenge.category:
                 score += 2.0
             if card.solved:
