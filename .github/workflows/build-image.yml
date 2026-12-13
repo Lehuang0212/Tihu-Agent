@@ -1,0 +1,59 @@
+    name: Build Tihu-Agent Docker Image
+
+    on:
+      workflow_dispatch:
+        inputs:
+          tag:
+            description: "Release tag / image version (e.g. v0.4)"
+            required: true
+            default: "v0.4"
+
+    permissions:
+      contents: write
+
+    jobs:
+      build-and-release:
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+
+          - uses: actions/setup-python@v5
+            with:
+              python-version: "3.12"
+
+          - name: Install test dependencies & run unit tests
+            run: |
+              pip install --no-cache-dir httpx openai pydantic pydantic-settings pyyaml python-dotenv tenacity
+              python -m unittest discover -s tests -v
+
+          - uses: docker/setup-buildx-action@v3
+
+          - name: Build linux/amd64 Docker image
+            run: |
+              TAG="${{ inputs.tag }}"
+              docker build --platform linux/amd64 -t "tihu-agent:${TAG}" .
+
+          - name: Verify image size (< 2.5GB) & run offline mock smoke
+            run: |
+              TAG="${{ inputs.tag }}"
+              SIZE_BYTES=$(docker image inspect "tihu-agent:${TAG}" --format='{{.Size}}')
+              echo "Uncompressed image size: ${SIZE_BYTES} bytes"
+              test "${SIZE_BYTES}" -lt 2684354560
+              docker run --rm "tihu-agent:${TAG}" --mode cli --platform mock --offline-mock --max-cycles 2
+
+          - name: Export tar.gz & upload to GitHub Release
+            env:
+              GH_TOKEN: ${{ github.token }}
+            run: |
+              TAG="${{ inputs.tag }}"
+              ARCHIVE="tihu-agent-${TAG}.tar.gz"
+              docker save "tihu-agent:${TAG}" | gzip > "${ARCHIVE}"
+              ls -lh "${ARCHIVE}"
+              if gh release view "${TAG}" >/dev/null 2>&1; then
+                gh release upload "${TAG}" "${ARCHIVE}" --clobber
+              else
+                gh release create "${TAG}" "${ARCHIVE}" \
+                  --target "${GITHUB_SHA}" \
+                  --title "Tihu-Agent ${TAG}" \
+                  --notes "Automated linux/amd64 build (${GITHUB_SHA})"
+              fi
