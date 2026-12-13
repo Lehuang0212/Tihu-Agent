@@ -157,8 +157,8 @@ async def run_agent(args: argparse.Namespace) -> int:
     )
     shared_budget = BudgetTracker()
     subagent_tools: list[BaseTool] = [
-        CodeTool(root_dir=settings.workspace_dir),
-        HttpTool(),
+        CodeTool(root_dir=settings.workspace_dir, restrict_to_root=True),
+        HttpTool(read_only=True),
         BinaryTool(),
     ]
     if isinstance(adapter, MockAdapter):
@@ -170,6 +170,7 @@ async def run_agent(args: argparse.Namespace) -> int:
         budget=shared_budget,
         logger=logger,
     )
+    active_challenge_ref: dict[str, str] = {"id": "subagent"}
     tools: list[BaseTool] = [
         BashTool(default_cwd=settings.workspace_dir),
         PythonTool(
@@ -177,10 +178,10 @@ async def run_agent(args: argparse.Namespace) -> int:
             custom_scripts_dir=settings.custom_scripts_dir,
         ),
         HttpTool(),
-        CodeTool(root_dir=settings.workspace_dir),
+        CodeTool(root_dir=settings.workspace_dir, restrict_to_root=True),
         BinaryTool(),
         AgentVsAgentProber(),
-        SubagentTool(subagent_worker),
+        SubagentTool(subagent_worker, challenge_id_getter=lambda: active_challenge_ref["id"]),
     ]
     if isinstance(adapter, MockAdapter):
         tools.insert(0, MockTool())
@@ -192,6 +193,7 @@ async def run_agent(args: argparse.Namespace) -> int:
         logger=logger,
         budget=shared_budget,
     )
+    active_challenge_ref["id"] = orchestrator.state.current_challenge_id or "subagent"
 
     loop = asyncio.get_running_loop()
     stop_event = asyncio.Event()

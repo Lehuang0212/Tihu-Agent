@@ -82,12 +82,54 @@ class HttpTool(BaseTool):
         "additionalProperties": False,
     }
 
-    def __init__(self, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
-        self._transport = transport
-        self._session_jars: dict[str, httpx.Cookies] = {}
+    _READ_ONLY_METHODS = ("GET", "HEAD", "OPTIONS")
+    _MAX_RESPONSE_BYTES = 512 * 1024
+    _MAX_SCOPES = 16
 
-    def clear_sessions(self) -> None:
-        self._session_jars.clear()
+    def __init__(
+        self,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+        read_only: bool = False,
+        max_response_bytes: int = _MAX_RESPONSE_BYTES,
+    ) -> None:
+        self._transport = transport
+        self.read_only = read_only
+        self.max_response_bytes = max(4096, int(max_response_bytes))
+        self._active_scope: str = "__default__"
+        self._scoped_jars: dict[str, dict[str, httpx.Cookies]] = {"__default__": {}}
+
+    @property
+    def _session_jars(self) -> dict[str, httpx.Cookies]:
+        return self._scoped_jars.setdefault(self._active_scope, {})
+
+    def bind_challenge_scope(self, challenge_id: str, generation: int = 0) -> None:
+        """Bind cookie jars strictly to (challenge_id, instance_generation)."""
+        scope = f"{challenge_id}::gen={generation}"
+        self._active_scope = scope
+        self._scoped_jars.setdefault(scope, {})
+        while len(self._scoped_jars) > self._MAX_SCOPES:
+            oldest = next((k for k in self._scoped_jars if k != scope), None)
+            if oldest is None:
+                break
+            self._scoped_jars.pop(oldest, None)
+
+    def clear_scope(self, challenge_id: str | None = None) -> None:
+        """Clear cookie jars for a challenge (all generations) or active scope."""
+        if challenge_id is None:
+            self._scoped_jars.pop(self._active_scope, None)
+            self._scoped_jars[self._active_scope] = {}
+            return
+        prefix = f"{challenge_id}::"
+        for key in [k for k in self._scoped_jars if k.startswith(prefix)]:
+            self._scoped_jars.pop(key, None)
+
+    def clear_sessions(self, *, all_scopes: bool = False) -> None:
+        if all_scopes:
+            self._scoped_jars.clear()
+            self._scoped_jars[self._active_scope] = {}
+        else:
+            self._session_jars.clear()
 
     async def execute(self, *, log_dir: Path | None = None, **kwargs: Any) -> ToolResult:
         url = str(kwargs.get("url", "")).strip()
@@ -97,6 +139,12 @@ class HttpTool(BaseTool):
             return ToolResult(ok=False, summary=f"Invalid HTTP URL scheme: {url}", error="invalid_url")
 
         method = str(kwargs.get("method", "GET")).upper()
+        if self.read_only and method not in self._READ_ONLY_METHODS:
+            return ToolResult(
+                ok=False,
+                summary=f"HTTP method '{method}' blocked in read-only subagent HttpTool.",
+                error="http_method_not_allowed_readonly",
+            )
         headers = kwargs.get("headers") or None
         explicit_cookies = kwargs.get("cookies") or {}
         params = kwargs.get("params") or None
@@ -155,8 +203,19 @@ class HttpTool(BaseTool):
             )
 
         header_lines = "\n".join(f"  {k}: {v}" for k, v in resp.headers.items())
-        cookie_dict = dict(self._session_jars[session_name]) if session_name else dict(resp.cookies)
-        body_text = resp.text
+        jar_obj = self._session_jars[session_name] if session_name else resp.cookies
+        cookie_entries = [
+            f"{c.name}={c.value} (path={c.path or '/'})"
+            for c in jar_obj.jar
+        ]
+        cookie_summary = "; ".join(cookie_entries) if cookie_entries else "(none)"
+        raw_bytes = resp.content
+        if len(raw_bytes) > self.max_response_bytes:
+            encoding = resp.encoding or "utf-8"
+            body_text = raw_bytes[: self.max_response_bytes].decode(encoding, errors="replace")
+            body_text += f"\n... [RESPONSE_BYTES_CAPPED {len(raw_bytes)} -> {self.max_response_bytes}]"
+        else:
+            body_text = resp.text
         session_tag = f"Session: {session_name}\n" if session_name else ""
         formatted = (
             f"HTTP {resp.status_code} {resp.reason_phrase}\n"
@@ -164,7 +223,7 @@ class HttpTool(BaseTool):
             f"Redirects: {len(resp.history)}\n"
             f"{session_tag}"
             f"Headers:\n{header_lines}\n"
-            f"Cookies: {cookie_dict}\n"
+            f"Cookies: {cookie_summary}\n"
             f"Body ({len(body_text)} chars):\n{body_text}"
         )
         summary, truncated, full_log_path = truncate_output(

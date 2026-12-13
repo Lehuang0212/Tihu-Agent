@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
 from typing import Any, Literal
 
@@ -34,6 +35,23 @@ class ToolCallRequest(BaseModel):
     raw_arguments: str = "{}"
 
 
+class LLMRouterError(RuntimeError):
+    """Structured LLM invocation error distinguishing timeout/HTTP/network/parse categories."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_category: str = "unknown",
+        attempts: int = 1,
+        latency_ms: float = 0.0,
+    ) -> None:
+        super().__init__(message)
+        self.error_category = error_category
+        self.attempts = attempts
+        self.latency_ms = latency_ms
+
+
 class LLMResponse(BaseModel):
     """Structured response returned by LLMRouter.chat()."""
 
@@ -44,6 +62,9 @@ class LLMResponse(BaseModel):
     tier: ModelTier
     finish_reason: str = "stop"
     raw_assistant_message: dict[str, Any] = Field(default_factory=dict)
+    attempts: int = 1
+    latency_ms: float = 0.0
+    reasoning_effort_sent: str | None = None
 
 
 def build_epoch_initial_messages(
@@ -127,8 +148,15 @@ class LLMRouter:
         self.sent_payloads: list[dict[str, Any]] = []
 
     def _build_client(self, timeout_sec: float) -> httpx.AsyncClient:
+        t = max(1.0, float(timeout_sec))
         return httpx.AsyncClient(
-            timeout=timeout_sec,
+            timeout=httpx.Timeout(
+                t,
+                connect=min(15.0, t),
+                read=t,
+                write=min(30.0, t),
+                pool=min(10.0, t),
+            ),
             transport=self._transport,
         )
 
@@ -216,12 +244,15 @@ class LLMRouter:
 
         max_attempts = max(1, self.settings.llm.max_retries)
         last_exc: Exception | None = None
+        last_category = "unknown"
+        call_t0 = time.monotonic()
 
         async with self._build_client(self.settings.llm.request_timeout_sec) as client:
             for attempt in range(max_attempts):
                 try:
                     resp = await client.post(url, headers=headers, json=payload)
                     if resp.status_code in (429, 500, 502, 503, 504):
+                        last_category = "rate_limit" if resp.status_code == 429 else "http_5xx"
                         snippet = resp.text[:500]
                         raise httpx.HTTPStatusError(
                             f"Transient HTTP {resp.status_code}: {snippet}",
@@ -230,14 +261,25 @@ class LLMRouter:
                         )
                     if 400 <= resp.status_code < 500:
                         snippet = resp.text[:500]
-                        raise RuntimeError(
-                            f"LLM API HTTP {resp.status_code} (model={model_name}): {snippet}"
+                        raise LLMRouterError(
+                            f"LLM API HTTP {resp.status_code} (model={model_name}): {snippet}",
+                            error_category="http_4xx",
+                            attempts=attempt + 1,
+                            latency_ms=round((time.monotonic() - call_t0) * 1000.0, 2),
                         )
                     resp.raise_for_status()
-                    data = resp.json()
-                    choices = data.get("choices") or []
-                    if not choices:
-                        raise ValueError("LLM response contained no choices.")
+                    try:
+                        data = resp.json()
+                        choices = data.get("choices") or []
+                        if not choices:
+                            raise ValueError("LLM response contained no choices.")
+                    except (ValueError, KeyError, TypeError) as parse_exc:
+                        raise LLMRouterError(
+                            f"LLM response parse error (model={model_name}): {parse_exc}",
+                            error_category="parse_error",
+                            attempts=attempt + 1,
+                            latency_ms=round((time.monotonic() - call_t0) * 1000.0, 2),
+                        ) from parse_exc
                     choice = choices[0]
                     msg = choice.get("message") or {}
                     content = msg.get("content") or ""
@@ -262,15 +304,39 @@ class LLMRouter:
                         tier=tier,
                         finish_reason=str(choice.get("finish_reason") or "stop"),
                         raw_assistant_message=assistant_msg,
+                        attempts=attempt + 1,
+                        latency_ms=round((time.monotonic() - call_t0) * 1000.0, 2),
+                        reasoning_effort_sent=effort,
                     )
-                except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError) as exc:
+                except LLMRouterError:
+                    raise
+                except httpx.TimeoutException as exc:
+                    last_exc = exc
+                    last_category = "timeout"
+                    if attempt + 1 >= max_attempts:
+                        break
+                    delay = self.settings.llm.retry_backoff_sec * (2**attempt)
+                    await asyncio.sleep(delay)
+                except httpx.HTTPStatusError as exc:
                     last_exc = exc
                     if attempt + 1 >= max_attempts:
                         break
                     delay = self.settings.llm.retry_backoff_sec * (2**attempt)
                     await asyncio.sleep(delay)
+                except httpx.TransportError as exc:
+                    last_exc = exc
+                    last_category = "network_error"
+                    if attempt + 1 >= max_attempts:
+                        break
+                    delay = self.settings.llm.retry_backoff_sec * (2**attempt)
+                    await asyncio.sleep(delay)
 
-        raise RuntimeError(f"LLMRouter request failed after {max_attempts} attempts: {last_exc}")
+        raise LLMRouterError(
+            f"LLMRouter request failed after {max_attempts} attempts ({last_category}): {last_exc}",
+            error_category=last_category,
+            attempts=max_attempts,
+            latency_ms=round((time.monotonic() - call_t0) * 1000.0, 2),
+        )
 
     async def summarize_chap_handoff(
         self,

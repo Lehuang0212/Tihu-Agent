@@ -71,14 +71,20 @@ class CodeTool(BaseTool):
         "additionalProperties": False,
     }
 
-    def __init__(self, root_dir: Path | None = None) -> None:
-        self.root_dir = Path(root_dir) if root_dir else Path.cwd()
+    _MAX_READ_FILE_BYTES = 20 * 1024 * 1024
+
+    def __init__(self, root_dir: Path | None = None, *, restrict_to_root: bool = False) -> None:
+        self.root_dir = (Path(root_dir) if root_dir else Path.cwd()).resolve()
+        self.restrict_to_root = restrict_to_root
 
     def _resolve_path(self, raw_path: str) -> Path:
         p = Path(raw_path)
         if not p.is_absolute():
             p = self.root_dir / p
-        return p.resolve()
+        resolved = p.resolve()
+        if self.restrict_to_root and not resolved.is_relative_to(self.root_dir):
+            raise PermissionError(f"Path escapes workspace root {self.root_dir}: {resolved}")
+        return resolved
 
     def _build_tree(self, base: Path, max_depth: int) -> str:
         lines: list[str] = [f"{base.name}/"]
@@ -151,7 +157,10 @@ class CodeTool(BaseTool):
         if not raw_path:
             return ToolResult(ok=False, summary="Missing required 'path'.", error="missing_path")
 
-        target = self._resolve_path(raw_path)
+        try:
+            target = self._resolve_path(raw_path)
+        except PermissionError as exc:
+            return ToolResult(ok=False, summary=str(exc), error="path_outside_root")
         if not target.exists():
             return ToolResult(ok=False, summary=f"Path not found: {target}", error="path_not_found")
 
@@ -183,15 +192,29 @@ class CodeTool(BaseTool):
         elif action == "read_lines":
             if not target.is_file():
                 return ToolResult(ok=False, summary=f"Not a file: {target}", error="not_a_file")
+            file_size = target.stat().st_size
+            if file_size > self._MAX_READ_FILE_BYTES:
+                return ToolResult(
+                    ok=False,
+                    summary=f"File exceeds safe read limit ({file_size} > {self._MAX_READ_FILE_BYTES} bytes).",
+                    error="file_too_large",
+                )
             start_line = max(1, int(kwargs.get("start_line", 1)))
             end_line = int(kwargs.get("end_line", start_line + 120))
             if end_line < start_line:
                 end_line = start_line
-            lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
-            total = len(lines)
-            slice_lines = lines[start_line - 1 : end_line]
-            numbered = [f"L{idx}: {text}" for idx, text in enumerate(slice_lines, start=start_line)]
-            header = f"File: {target} (lines {start_line}-{min(end_line, total)} of {total})\n"
+            end_line = min(end_line, start_line + 400)
+            numbered: list[str] = []
+            last_seen = 0
+            with target.open("r", encoding="utf-8", errors="replace") as fh:
+                for idx, raw_ln in enumerate(fh, 1):
+                    last_seen = idx
+                    if idx < start_line:
+                        continue
+                    if idx > end_line:
+                        break
+                    numbered.append(f"L{idx}: {raw_ln.rstrip(chr(10)).rstrip(chr(13))}")
+            header = f"File: {target} (lines {start_line}-{min(end_line, last_seen)}, size={file_size}B)\n"
             raw_out = header + "\n".join(numbered)
 
         else:

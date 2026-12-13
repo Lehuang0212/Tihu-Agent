@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import sys
 import tempfile
 from pathlib import Path
@@ -76,8 +77,17 @@ class PythonTool(BaseTool):
                 safe_name = Path(str(save_name)).name
                 if safe_name and not safe_name.startswith("."):
                     self.custom_scripts_dir.mkdir(parents=True, exist_ok=True)
-                    saved_path = self.custom_scripts_dir / safe_name
-                    saved_path.write_text(code, encoding="utf-8")
+                    candidate = self.custom_scripts_dir / safe_name
+                    if candidate.exists():
+                        try:
+                            if candidate.read_text(encoding="utf-8") != code:
+                                digest = hashlib.sha256(code.encode("utf-8")).hexdigest()[:8]
+                                candidate = self.custom_scripts_dir / f"{candidate.stem}_{digest}{candidate.suffix}"
+                        except OSError:
+                            pass
+                    candidate.write_text(code, encoding="utf-8")
+                    if candidate.exists():
+                        saved_path = candidate
 
             cwd = kwargs.get("cwd") or self.default_cwd or tmp_path
             result = await run_subprocess_safe(
@@ -89,6 +99,6 @@ class PythonTool(BaseTool):
                 log_dir=log_dir,
                 tool_name=self.name,
             )
-            if saved_path is not None and len(result.summary) < 2850:
+            if saved_path is not None and saved_path.exists() and len(result.summary) < 2850:
                 result.summary = f"{result.summary}\n[saved_script={saved_path}]"
             return result

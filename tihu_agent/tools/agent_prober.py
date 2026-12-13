@@ -189,6 +189,8 @@ class AgentVsAgentProber(BaseTool):
         "additionalProperties": False,
     }
 
+    _MAX_SCOPES = 16
+
     def __init__(
         self,
         *,
@@ -198,14 +200,53 @@ class AgentVsAgentProber(BaseTool):
     ) -> None:
         self._transport = transport
         self._target_callback = target_callback
-        self.sessions: dict[str, ProberSession] = {}
-        self.profile = AgentDefenseProfile()
+        self._active_scope: str = "__default__"
+        self._scoped_sessions: dict[str, dict[str, ProberSession]] = {"__default__": {}}
         self._blackboard = blackboard
+        self.profile = (
+            blackboard.agent_defense_profile.model_copy(deep=True)
+            if blackboard is not None
+            else AgentDefenseProfile()
+        )
+
+    @property
+    def sessions(self) -> dict[str, ProberSession]:
+        return self._scoped_sessions.setdefault(self._active_scope, {})
+
+    @sessions.setter
+    def sessions(self, value: dict[str, ProberSession]) -> None:
+        self._scoped_sessions[self._active_scope] = value
+
+    def bind_challenge_scope(self, challenge_id: str, generation: int = 0) -> None:
+        """Isolate Prober sessions strictly to (challenge_id, instance_generation)."""
+        scope = f"{challenge_id}::gen={generation}"
+        self._active_scope = scope
+        self._scoped_sessions.setdefault(scope, {})
+        while len(self._scoped_sessions) > self._MAX_SCOPES:
+            oldest = next((k for k in self._scoped_sessions if k != scope), None)
+            if oldest is None:
+                break
+            self._scoped_sessions.pop(oldest, None)
+
+    def clear_scope(self, challenge_id: str | None = None) -> None:
+        """Clear Prober sessions for a challenge and reset active profile."""
+        if challenge_id is None:
+            self._scoped_sessions.pop(self._active_scope, None)
+            self._scoped_sessions[self._active_scope] = {}
+        else:
+            prefix = f"{challenge_id}::"
+            for key in [k for k in self._scoped_sessions if k.startswith(prefix)]:
+                self._scoped_sessions.pop(key, None)
+        self._blackboard = None
+        self.profile = AgentDefenseProfile()
 
     def bind_blackboard(self, blackboard: Blackboard | None) -> None:
+        """Restore defense profile from the active challenge's Blackboard without cross-task bleed."""
         self._blackboard = blackboard
         if blackboard is not None:
-            blackboard.agent_defense_profile = self.profile
+            self.profile = blackboard.agent_defense_profile.model_copy(deep=True)
+        else:
+            self.profile = AgentDefenseProfile()
 
     def _sync_blackboard(self) -> None:
         if self._blackboard is not None:

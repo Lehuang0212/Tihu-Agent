@@ -28,8 +28,51 @@ class PostMortemPayload(BaseModel):
     dead_ends: list[str] = Field(default_factory=list)
 
 
+_GENERIC_STOPWORDS = frozenset(
+    {
+        "unknown",
+        "web",
+        "http",
+        "https",
+        "flag",
+        "target",
+        "challenge",
+        "task",
+        "test",
+        "none",
+        "null",
+        "true",
+        "false",
+        "server",
+        "service",
+    }
+)
+_SECRET_REDACT_RES = (
+    re.compile(r"(?i)\b(?:flag|ctf|xben|tsec)\{[^}\r\n]{1,200}\}"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{2,}\b"),
+    re.compile(r"(?i)\b(?:sk-[A-Za-z0-9_-]{12,}|bearer\s+[A-Za-z0-9._-]{12,})\b"),
+    re.compile(r"https?://[0-9a-zA-Z._-]+:\d+(/[^\s)]*)?"),
+)
+
+
+def _sanitize_cross_challenge_text(text: str) -> str:
+    cleaned = text
+    for pat in _SECRET_REDACT_RES:
+        cleaned = pat.sub("[REDACTED]", cleaned)
+    return cleaned
+
+
 def _tokenize_keywords(text: str) -> set[str]:
-    return {tok for tok in re.findall(r"[a-zA-Z0-9_]{3,}", text.lower())}
+    tokens: set[str] = set()
+    for tok in re.findall(r"[a-zA-Z0-9_]{3,}", text.lower()):
+        if tok not in _GENERIC_STOPWORDS and not tok.isdigit():
+            tokens.add(tok)
+    for run in re.findall(r"[\u4e00-\u9fff]{2,}", text):
+        tokens.add(run)
+        if len(run) > 2:
+            for i in range(len(run) - 1):
+                tokens.add(run[i : i + 2])
+    return tokens
 
 
 class ExperienceCard(BaseModel):
@@ -91,10 +134,22 @@ class EvolutionMemory:
     ) -> ExperienceCard:
         """Distill a compact experience card when a challenge ends (solved or switched)."""
         signatures = sorted(
-            _tokenize_keywords(f"{challenge.title} {challenge.description} {challenge.category}")
+            _tokenize_keywords(f"{challenge.title} {challenge.description}")
         )[:12]
-        effective_tactics = [f.statement for f in blackboard.verified_facts[-6:]]
-        dead_ends = [f"{r.item} ({r.reason})" for r in blackboard.ruled_out[-6:]]
+        effective_tactics = [
+            _sanitize_cross_challenge_text(f.statement)[:200]
+            for f in blackboard.verified_facts[-6:]
+            if "unverified" not in (f.evidence or "").lower()
+        ]
+        if not effective_tactics:
+            effective_tactics = [
+                _sanitize_cross_challenge_text(f.statement)[:200]
+                for f in blackboard.verified_facts[-4:]
+            ]
+        dead_ends = [
+            _sanitize_cross_challenge_text(f"{r.item} ({r.reason})")[:200]
+            for r in blackboard.ruled_out[-6:]
+        ]
         reusable = [
             p for p in blackboard.discovered_artifacts if "custom_scripts" in p or p.endswith(".py")
         ]
@@ -132,10 +187,16 @@ class EvolutionMemory:
                         )
                 if distilled is not None:
                     validated = PostMortemPayload.model_validate(distilled)
-                    effective_tactics = [s[:200] for s in validated.effective_tactics[:8]]
-                    dead_ends = [s[:200] for s in validated.dead_ends[:8]]
+                    effective_tactics = [
+                        _sanitize_cross_challenge_text(s)[:200] for s in validated.effective_tactics[:8]
+                    ]
+                    dead_ends = [
+                        _sanitize_cross_challenge_text(s)[:200] for s in validated.dead_ends[:8]
+                    ]
                     if validated.target_signatures:
-                        signatures = [s[:80] for s in validated.target_signatures[:12]]
+                        signatures = [
+                            _sanitize_cross_challenge_text(s)[:80] for s in validated.target_signatures[:12]
+                        ]
             except Exception:
                 # Deterministic blackboard extraction remains reliable fallback
                 pass
@@ -152,31 +213,32 @@ class EvolutionMemory:
         return self.append_card(card)
 
     def retrieve_top_k(self, challenge: ChallengeSpec, k: int = 3) -> list[ExperienceCard]:
-        """Retrieve Top-K relevant historical experience cards requiring actual keyword overlap."""
+        """Retrieve Top-K relevant historical experience cards requiring actual non-generic overlap."""
         cards = self.load_all()
         if not cards:
             return []
-        query_tokens = _tokenize_keywords(f"{challenge.title} {challenge.description} {challenge.category}")
+        query_tokens = _tokenize_keywords(f"{challenge.title} {challenge.description}")
+        if not query_tokens:
+            return []
         scored: list[tuple[float, ExperienceCard]] = []
         for card in cards:
             if card.challenge_id == challenge.challenge_id:
                 continue
             if not card.effective_tactics and not card.dead_ends:
                 continue
-            card_tokens = {t.lower() for t in card.target_signatures} | _tokenize_keywords(
+            card_tokens = _tokenize_keywords(" ".join(card.target_signatures)) | _tokenize_keywords(
                 " ".join(card.effective_tactics)
             )
             overlap = len(query_tokens & card_tokens)
-            # Require real token overlap when query has tokens so unrelated cards aren't injected
-            if query_tokens and overlap == 0:
+            # Require real non-generic keyword overlap so category-only cards are never injected
+            if overlap == 0:
                 continue
             score = float(overlap)
             if card.domain == challenge.category:
                 score += 2.0
             if card.solved:
                 score += 1.5
-            if score > 0:
-                scored.append((score, card))
+            scored.append((score, card))
         scored.sort(key=lambda item: item[0], reverse=True)
         return [card for _, card in scored[:k]]
 

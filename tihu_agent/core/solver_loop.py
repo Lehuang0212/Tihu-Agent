@@ -27,11 +27,14 @@ class ChallengeCheckpoint(BaseModel):
     challenge_id: str
     solved: bool = False
     instance_started: bool = False
+    instance_generation: int = 0
+    instance_close_unknown: bool = False
     instance_target_url: str | None = None
     instance_connection_info: dict[str, Any] = Field(default_factory=dict)
     blackboard: Blackboard
     chap_epoch: int = 1
     steps_in_epoch: int = 0
+    handoff_covered_step: int = 0
     global_step: int = 0
     active_tier: ModelTier = "pro"
     error_streak: int = 0
@@ -283,6 +286,8 @@ class SolverLoop:
         self._ctx = _SolverRuntimeContext(adapter, logger=logger)
         self.registry = ToolRegistry()
         for tool in tools:
+            if hasattr(tool, "bind_challenge_getter") and callable(getattr(tool, "bind_challenge_getter")):
+                tool.bind_challenge_getter(lambda: self._ctx.challenge_id)
             self.registry.register(tool)
         if self.registry.get("update_blackboard") is None:
             self.registry.register(UpdateBlackboardTool(self._ctx))
@@ -329,17 +334,24 @@ class SolverLoop:
     async def _release_instance(self, state: ChallengeCheckpoint, *, reset_messages: bool) -> None:
         """Close active challenge container so active slots (<=3) are freed cleanly."""
         if state.instance_started:
+            close_ok = True
             try:
                 await self.adapter.close_challenge(state.challenge_id)
             except Exception as exc:
+                close_ok = False
                 self.logger.log_event(
                     "close_challenge_warn",
                     challenge_id=state.challenge_id,
-                    data={"error": f"{type(exc).__name__}: {str(exc)[:200]}"},
+                    data={"error": f"{type(exc).__name__}: {str(exc)[:200]}", "close_ok": False},
                 )
             state.instance_started = False
+            state.instance_close_unknown = not close_ok
             state.instance_target_url = None
             state.instance_connection_info = {}
+            for tool_name in self.registry.list_names():
+                t_obj = self.registry.get(tool_name)
+                if hasattr(t_obj, "clear_scope") and callable(getattr(t_obj, "clear_scope")):
+                    t_obj.clear_scope(state.challenge_id)
             if reset_messages:
                 # Force fresh Challenge Brief with new container_addr upon next start_challenge()
                 state.messages = []
@@ -404,17 +416,21 @@ class SolverLoop:
                 blackboard=state.blackboard,
             )
 
-        # Bind AgentVsAgentProber (if registered) to active Blackboard so defense profile persists
-        for tool_name in self.registry.list_names():
-            t_obj = self.registry.get(tool_name)
-            if hasattr(t_obj, "bind_blackboard") and callable(getattr(t_obj, "bind_blackboard")):
-                t_obj.bind_blackboard(state.blackboard)
-
         if not state.instance_started:
             instance: ChallengeInstance = await self.adapter.start_challenge(challenge.challenge_id)
             state.instance_started = True
+            state.instance_generation += 1
+            state.instance_close_unknown = False
             state.instance_target_url = instance.target_url or challenge.target_url
             state.instance_connection_info = dict(instance.connection_info or {})
+
+        # Isolate stateful tools (HttpTool CookieJars, AgentVsAgentProber, SubagentTool) per challenge & generation
+        for tool_name in self.registry.list_names():
+            t_obj = self.registry.get(tool_name)
+            if hasattr(t_obj, "bind_challenge_scope") and callable(getattr(t_obj, "bind_challenge_scope")):
+                t_obj.bind_challenge_scope(challenge.challenge_id, state.instance_generation)
+            if hasattr(t_obj, "bind_blackboard") and callable(getattr(t_obj, "bind_blackboard")):
+                t_obj.bind_blackboard(state.blackboard)
 
         updates: dict[str, Any] = {}
         if state.instance_target_url and state.instance_target_url != challenge.target_url:
@@ -455,6 +471,7 @@ class SolverLoop:
                         llm_router=None,
                     )
                     state.current_handoff_summary = slice_report.summary_text
+                    state.handoff_covered_step = state.global_step
                 await self._release_instance(state, reset_messages=True)
                 self._save_checkpoint(state)
                 return SolveOutcome(
@@ -491,37 +508,49 @@ class SolverLoop:
                 last_prompt_tokens=state.last_prompt_tokens,
             )
             if should_chap:
-                report = await self.handoff_mgr.create_handoff(
-                    epoch=state.chap_epoch,
-                    reason=chap_reason,
-                    blackboard=state.blackboard,
-                    recent_messages=state.messages,
-                    current_step=state.global_step,
-                    llm_router=self.llm_router,
-                    budget=self.budget,
-                    logger=self.logger,
-                )
-                self.logger.log_event(
-                    "chap_handoff",
-                    challenge_id=challenge.challenge_id,
-                    data={
-                        "closed_epoch": state.chap_epoch,
-                        "reason": chap_reason,
-                        "summary": report.summary_text[:300],
-                    },
-                )
-                state.chap_epoch += 1
-                state.steps_in_epoch = 0
-                state.last_prompt_tokens = 0
-                state.current_handoff_summary = report.summary_text
-                # Keep pro if already escalated for stagnation, otherwise run fast
-                if cstats.stagnant_steps < self.settings.budget.stagnant_escalate_threshold:
-                    state.active_tier = "fast"
-                    state.pro_turns_in_streak = 0
-                state.messages = self._build_fresh_epoch_messages(
-                    challenge, state.blackboard, state.current_handoff_summary
-                )
-                self._save_checkpoint(state)
+                if len(state.messages) <= 2 and state.current_handoff_summary:
+                    state.chap_epoch += 1
+                    state.steps_in_epoch = 0
+                    state.last_prompt_tokens = 0
+                    self.logger.log_event(
+                        "chap_empty_skipped",
+                        challenge_id=challenge.challenge_id,
+                        data={"epoch": state.chap_epoch, "reason": chap_reason},
+                    )
+                else:
+                    report = await self.handoff_mgr.create_handoff(
+                        epoch=state.chap_epoch,
+                        reason=chap_reason,
+                        blackboard=state.blackboard,
+                        recent_messages=state.messages,
+                        current_step=state.global_step,
+                        llm_router=self.llm_router,
+                        budget=self.budget,
+                        logger=self.logger,
+                    )
+                    self.logger.log_event(
+                        "chap_handoff",
+                        challenge_id=challenge.challenge_id,
+                        data={
+                            "closed_epoch": state.chap_epoch,
+                            "reason": chap_reason,
+                            "covered_step": state.global_step,
+                            "summary": report.summary_text[:300],
+                        },
+                    )
+                    state.chap_epoch += 1
+                    state.steps_in_epoch = 0
+                    state.last_prompt_tokens = 0
+                    state.handoff_covered_step = state.global_step
+                    state.current_handoff_summary = report.summary_text
+                    # Keep pro if already escalated for stagnation, otherwise run fast
+                    if cstats.stagnant_steps < self.settings.budget.stagnant_escalate_threshold:
+                        state.active_tier = "fast"
+                        state.pro_turns_in_streak = 0
+                    state.messages = self._build_fresh_epoch_messages(
+                        challenge, state.blackboard, state.current_handoff_summary
+                    )
+                    self._save_checkpoint(state)
 
             # Evaluate HintChestPolicy gates BEFORE querying get_hint_info() so disabled/ineligible
             # paths make zero side-effectful HTTP requests to /hint.
@@ -584,7 +613,12 @@ class SolverLoop:
                         "pro_fallback_to_fast",
                         challenge_id=challenge.challenge_id,
                         tier="fast",
-                        data={"error": f"{type(llm_exc).__name__}: {str(llm_exc)[:200]}"},
+                        data={
+                            "error_category": getattr(llm_exc, "error_category", type(llm_exc).__name__),
+                            "attempts": getattr(llm_exc, "attempts", 1),
+                            "latency_ms": getattr(llm_exc, "latency_ms", None),
+                            "error": f"{type(llm_exc).__name__}: {str(llm_exc)[:200]}",
+                        },
                     )
                     tier_to_use = "fast"
                     state.active_tier = "fast"
@@ -619,6 +653,9 @@ class SolverLoop:
                 data={
                     "global_step": state.global_step,
                     "chap_epoch": state.chap_epoch,
+                    "attempts": resp.attempts,
+                    "latency_ms": resp.latency_ms,
+                    "reasoning_effort": resp.reasoning_effort_sent,
                     "tool_calls": [tc.name for tc in resp.tool_calls],
                 },
             )

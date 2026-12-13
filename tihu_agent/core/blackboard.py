@@ -113,7 +113,7 @@ class Blackboard(BaseModel):
     ) -> bool:
         """Create or update an attack surface node. Returns True if newly added or status changed."""
         existing = self.attack_surface.get(node_id)
-        changed = existing is None or existing.status != status or (notes and existing.notes != notes)
+        status_changed = existing is None or existing.status != status
         self.attack_surface[node_id] = TargetNode(
             node_id=node_id,
             surface_type=surface_type,
@@ -122,9 +122,9 @@ class Blackboard(BaseModel):
             notes=notes[:400],
             updated_at=datetime.now(timezone.utc),
         )
-        if changed and status in ("probing", "exploited"):
+        if status_changed and status in ("probing", "exploited"):
             self.last_progress_step = max(self.last_progress_step, step)
-        return changed
+        return status_changed
 
     def add_hypothesis(
         self,
@@ -232,4 +232,7 @@ class Blackboard(BaseModel):
             for art in self.discovered_artifacts[-10:]:
                 lines.append(f"- {art}")
 
-        return "\n".join(lines)
+        rendered = "\n".join(lines)
+        if len(rendered) > 6000:
+            rendered = rendered[:5940] + "\n... [BLACKBOARD_SNAPSHOT_TRIMMED]"
+        return rendered

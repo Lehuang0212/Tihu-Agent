@@ -11,6 +11,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # Prefer Alibaba Cloud ECS internal VPC mirror (mirrors.cloud.aliyuncs.com) when reachable,
 # otherwise fall back to public mirrors.aliyun.com; disable HTTP pipelining to avoid APT stalls.
 RUN bash -c ' \
+    set -euo pipefail; \
     MIRROR="mirrors.aliyun.com"; \
     if timeout 2 bash -c "</dev/tcp/mirrors.cloud.aliyuncs.com/80" 2>/dev/null; then \
         MIRROR="mirrors.cloud.aliyuncs.com"; \
@@ -64,7 +65,9 @@ RUN pip install --no-cache-dir --no-deps --no-build-isolation . \
     && mkdir -p /app/workspace_data/checkpoints \
                 /app/workspace_data/evolution_db/custom_scripts \
                 /app/workspace_data/logs \
-    && chown -R tihu:tihu /app
+    && chown -R root:root /app/config /app/tihu_agent /app/pyproject.toml /app/README.md \
+    && chmod -R a-w /app/config /app/tihu_agent /app/pyproject.toml /app/README.md \
+    && chown -R tihu:tihu /app/workspace_data
 
 USER tihu
 

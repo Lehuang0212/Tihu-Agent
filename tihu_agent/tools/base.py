@@ -71,6 +71,21 @@ async def terminate_process_tree(proc: asyncio.subprocess.Process) -> None:
         pass
 
 
+_SENSITIVE_ENV_KEYS = frozenset(
+    {
+        "TIHU_LLM__API_KEY",
+        "TIHU_LLM__FAST_API_KEY",
+        "TIHU_LLM__PRO_API_KEY",
+        "OPENAI_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "BENCHMARK_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+    }
+)
+_MAX_SUBPROCESS_CAPTURE_BYTES = 4 * 1024 * 1024
+
+
 async def run_subprocess_safe(
     cmd: str | list[str],
     *,
@@ -81,9 +96,9 @@ async def run_subprocess_safe(
     log_dir: Path | None = None,
     tool_name: str = "subprocess",
 ) -> ToolResult:
-    """Execute a subprocess with clamped hard timeout, process-group kill, and truncation."""
+    """Execute a subprocess with clamped hard timeout, sanitized env, process-group kill, and truncation."""
     timeout = max(0.1, min(float(timeout_sec), MAX_TOOL_TIMEOUT_SEC))
-    merged_env = os.environ.copy()
+    merged_env = {k: v for k, v in os.environ.items() if k not in _SENSITIVE_ENV_KEYS}
     if env:
         merged_env.update({str(k): str(v) for k, v in env.items()})
 
@@ -122,8 +137,8 @@ async def run_subprocess_safe(
                 pass
         raise
 
-    stdout = strip_ansi(stdout_b.decode("utf-8", errors="replace"))
-    stderr = strip_ansi(stderr_b.decode("utf-8", errors="replace"))
+    stdout = strip_ansi(stdout_b[:_MAX_SUBPROCESS_CAPTURE_BYTES].decode("utf-8", errors="replace"))
+    stderr = strip_ansi(stderr_b[:_MAX_SUBPROCESS_CAPTURE_BYTES].decode("utf-8", errors="replace"))
     combined = f"exit_code={proc.returncode}\n"
     if stdout:
         combined += f"[stdout]\n{stdout}\n"

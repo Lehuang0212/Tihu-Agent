@@ -79,7 +79,7 @@ class ChapHandoffManager:
         dead_ends: list[str] = []
         next_priorities: list[str] = []
 
-        # Deterministic extraction from recent assistant/tool messages as baseline
+        # Deterministic extraction from recent assistant/tool messages as baseline (preserving multi-line content)
         tool_snippets: list[str] = []
         for msg in recent_messages[2:]:
             role = msg.get("role")
@@ -87,7 +87,19 @@ class ChapHandoffManager:
             if not content:
                 continue
             if role == "tool":
-                tool_snippets.append(content.splitlines()[0][:180])
+                cleaned_lines = [
+                    ln.strip()
+                    for ln in content.splitlines()
+                    if ln.strip()
+                    and not ln.strip().startswith("[Runtime Status:")
+                    and not ln.strip().startswith("[Subagent step ")
+                    and not ln.strip().startswith("[Human Guidance]:")
+                ]
+                joined = " | ".join(cleaned_lines)
+                if len(joined) > 280:
+                    joined = f"{joined[:140]} ... {joined[-130:]}"
+                if joined:
+                    tool_snippets.append(joined)
             elif role == "assistant" and not msg.get("tool_calls"):
                 next_priorities.append(content[:200])
 
@@ -135,7 +147,11 @@ class ChapHandoffManager:
                 summary_text = ""
 
         for fact in new_facts:
-            blackboard.add_fact(fact, evidence=f"CHAP epoch {epoch}", step=current_step)
+            blackboard.add_fact(
+                fact,
+                evidence=f"CHAP model summary (epoch {epoch}, unverified)",
+                step=current_step,
+            )
         for dead in dead_ends:
             blackboard.rule_out(dead, reason=f"Ruled out in CHAP epoch {epoch}", step=current_step)
 
@@ -143,7 +159,7 @@ class ChapHandoffManager:
             active_hyps = [h.statement for h in blackboard.active_hypotheses if h.status == "active"][:3]
             if not next_priorities:
                 next_priorities = active_hyps or ["Continue probing untested attack surface nodes."]
-            recent_obs = "; ".join(tool_snippets[-4:]) or "No tool outputs recorded."
+            recent_obs = "; ".join(tool_snippets[-6:]) or "No tool outputs recorded."
             summary_text = (
                 f"CHAP Epoch {epoch} closed ({reason}) at global step {current_step}. "
                 f"Verified facts: {len(blackboard.verified_facts)}, "

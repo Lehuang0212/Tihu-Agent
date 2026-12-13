@@ -21,7 +21,8 @@ from tihu_agent.tools.base import (
 def _python_fallback_file_info(path: Path) -> str:
     """Lightweight cross-platform header inspection when `file` CLI is unavailable."""
     size = path.stat().st_size
-    head = path.read_bytes()[:64]
+    with path.open("rb") as fh:
+        head = fh.read(64)
     kind = "unknown data"
     if head.startswith(b"\x7fELF") and len(head) >= 20:
         bits = "64-bit" if head[4] == 2 else "32-bit"
@@ -43,7 +44,8 @@ def _python_fallback_file_info(path: Path) -> str:
 
 def _python_fallback_strings(path: Path, min_len: int, filter_pattern: str) -> str:
     """Pure-Python printable ASCII string extraction fallback when `strings` is missing."""
-    data = path.read_bytes()
+    with path.open("rb") as fh:
+        data = fh.read(16 * 1024 * 1024)
     pattern = re.compile(rf"[\x20-\x7e]{{{max(2, min_len)},}}".encode("ascii"))
     extracted = [m.group(0).decode("ascii", errors="ignore") for m in pattern.finditer(data)]
     if filter_pattern:
