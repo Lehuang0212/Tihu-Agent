@@ -6,6 +6,8 @@ FROM --platform=linux/amd64 python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
+    PWNLIB_NOTERM=1 \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     TIHU_WORKSPACE_DIR=/app/workspace_data
 
 # Prefer Alibaba Cloud ECS internal VPC mirror (mirrors.cloud.aliyuncs.com) when reachable,
@@ -22,13 +24,19 @@ RUN bash -c ' \
             sed -i "s|deb.debian.org|$MIRROR|g; s|security.debian.org|$MIRROR|g" "$f"; \
         fi; \
     done; \
-    apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 -o Acquire::http::Timeout=15 update \
-    && apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 -o Acquire::http::Timeout=15 install -y --no-install-recommends \
+    printf "Acquire::http::Pipeline-Depth \"0\";\nAcquire::Retries \"3\";\nAcquire::http::Timeout \"15\";\n" > /etc/apt/apt.conf.d/99tihu-retries; \
+    apt-get update \
+    && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
         wget \
         file \
         binutils \
+        gdb \
+        strace \
+        ltrace \
+        sqlite3 \
+        openssh-client \
         netcat-openbsd \
         iproute2 \
         dnsutils \
@@ -54,7 +62,14 @@ RUN pip install --no-cache-dir \
     "tenacity>=8.2.3" \
     "pyjwt>=2.8.0" \
     "pycryptodome>=3.20.0" \
-    "beautifulsoup4>=4.12.0"
+    "beautifulsoup4>=4.12.0" \
+    "pwntools>=4.12.0" \
+    "z3-solver>=4.13.0" \
+    "playwright>=1.48.0" \
+    && (python -m playwright install chromium --only-shell || python -m playwright install chromium) \
+    && python -m playwright install-deps chromium \
+    && chmod -R a+rX /ms-playwright \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY pyproject.toml README.md ./
 COPY config/ ./config/

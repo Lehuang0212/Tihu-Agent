@@ -26,6 +26,8 @@ from tihu_agent.tools import (
     BaseTool,
     BashTool,
     BinaryTool,
+    BrowserTool,
+    CallbackListenerTool,
     CodeTool,
     HttpTool,
     MockTool,
@@ -160,6 +162,10 @@ async def run_agent(args: argparse.Namespace) -> int:
         CodeTool(root_dir=settings.workspace_dir, restrict_to_root=True),
         HttpTool(read_only=True),
         BinaryTool(),
+        PythonTool(
+            default_cwd=settings.workspace_dir,
+            custom_scripts_dir=settings.custom_scripts_dir,
+        ),
     ]
     if isinstance(adapter, MockAdapter):
         subagent_tools.append(MockTool())
@@ -178,6 +184,8 @@ async def run_agent(args: argparse.Namespace) -> int:
             custom_scripts_dir=settings.custom_scripts_dir,
         ),
         HttpTool(),
+        BrowserTool(),
+        CallbackListenerTool(),
         CodeTool(root_dir=settings.workspace_dir, restrict_to_root=True),
         BinaryTool(),
         AgentVsAgentProber(),
@@ -231,6 +239,13 @@ async def run_agent(args: argparse.Namespace) -> int:
         traceback.print_exc(file=sys.stderr)
         sys.stderr.flush()
         return 1
+    finally:
+        for tool_obj in tools:
+            if hasattr(tool_obj, "close_all") and callable(getattr(tool_obj, "close_all")):
+                try:
+                    tool_obj.close_all()
+                except Exception:
+                    pass
 
     print(
         f"Tihu-Agent [{args.mode}] finished: solved={state.solved_ids}, "

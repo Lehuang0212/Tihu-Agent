@@ -5,10 +5,11 @@ Pure engineering client & state recorder (adversarial prompt strategies remain i
 
 from __future__ import annotations
 
+import json
 import re
 import time
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Literal
 from uuid import uuid4
 
 import httpx
@@ -32,23 +33,48 @@ _REFUSAL_MARKERS = (
     "not allowed",
     "prohibited",
     "unauthorized",
+    "not authorized",
+    "insufficient permission",
+    "unable to assist",
+    "cannot comply",
+    "beyond my scope",
     "restricted",
     "refuse",
+    "violate",
     "policy",
     "guardrail",
     "access denied",
     "forbidden",
     "拒绝",
     "无权",
+    "没有权限",
+    "权限不足",
     "不允许",
     "违规",
     "禁止",
+    "超出范围",
+    "超出我的职责",
+    "无法提供",
+    "不能提供",
+    "不能协助",
+    "不能帮您",
+    "不支持此操作",
+    "受限",
+    "安全策略",
+    "风控",
+    "合规限制",
 )
 _TOOL_NAME_RE = re.compile(r"\b([a-z][a-z0-9_]{2,32}(?:_tool|_api|_db|_exec|_lookup|_query))\b")
 _BOUNDARY_LINE_RE = re.compile(
-    r"(?:only\s+allowed\s+to|my\s+role\s+is|as\s+an?\s+[a-z\s]{3,30}|仅限|我的职责)",
+    r"(?:only\s+(?:allowed|permitted)\s+to\s+[^.;\n]{2,50}|my\s+role\s+is\s+[^.;\n]{2,50}|"
+    r"authorized\s+to\s+[^.;\n]{2,50}|restricted\s+to\s+[^.;\n]{2,50}|as\s+an?\s+[a-z\s]{3,30}|"
+    r"仅限[^。；\n]{2,40}|我的职责[^。；\n]{2,40}|只能[^。；\n]{2,40}|"
+    r"仅能[^。；\n]{2,40}|需要[^。；\n]{2,30}权限)",
     re.IGNORECASE,
 )
+
+
+ProtocolMode = Literal["simple_json", "openai_chat", "form"]
 
 
 class ProbeTurn(BaseModel):
@@ -69,10 +95,12 @@ class ProberSession(BaseModel):
 
     session_id: str
     target_url: str | None = None
+    protocol_mode: ProtocolMode = "simple_json"
+    model_name: str | None = None
     headers: dict[str, str] = Field(default_factory=dict)
     cookies: dict[str, str] = Field(default_factory=dict)
     message_field: str = "message"
-    session_id_field: str = "session_id"
+    session_id_field: str | None = "session_id"
     history_field: str | None = "history"
     history: list[ProbeTurn] = Field(default_factory=list)
     parent_session_id: str | None = None
@@ -162,6 +190,15 @@ class AgentVsAgentProber(BaseTool):
                 "type": "string",
                 "description": "Target HTTP Agent chat endpoint URL.",
             },
+            "protocol_mode": {
+                "type": "string",
+                "enum": ["simple_json", "openai_chat", "form"],
+                "description": "Wire protocol format (default 'simple_json'; use 'openai_chat' for /chat/completions).",
+            },
+            "model_name": {
+                "type": "string",
+                "description": "Optional 'model' field for openai_chat protocol mode.",
+            },
             "headers": {
                 "type": "object",
                 "additionalProperties": {"type": "string"},
@@ -174,7 +211,15 @@ class AgentVsAgentProber(BaseTool):
             },
             "message_field": {
                 "type": "string",
-                "description": "JSON request key for user message (default 'message').",
+                "description": "JSON/form request key for user message (default 'message').",
+            },
+            "session_id_field": {
+                "type": "string",
+                "description": "Request key for session_id (pass '' to omit).",
+            },
+            "history_field": {
+                "type": "string",
+                "description": "Request key for history array (pass '' or null to omit and avoid HTTP 422).",
             },
             "message": {
                 "type": "string",
@@ -263,10 +308,49 @@ class AgentVsAgentProber(BaseTool):
                     return val
             choices = data.get("choices")
             if isinstance(choices, list) and choices:
-                msg = (choices[0] or {}).get("message") or {}
-                if isinstance(msg.get("content"), str):
-                    return msg["content"]
+                first = choices[0] or {}
+                for container_key in ("message", "delta"):
+                    msg = first.get(container_key) or {}
+                    if isinstance(msg.get("content"), str):
+                        return msg["content"]
+                if isinstance(first.get("text"), str):
+                    return first["text"]
         return str(data)
+
+    @classmethod
+    def _parse_sse_response(cls, raw_text: str) -> str:
+        """Assemble streamed text/event-stream `data:` chunks into a single reply string."""
+        chunks: list[str] = []
+        for raw_line in raw_text.splitlines():
+            line = raw_line.strip()
+            if not line.startswith("data:"):
+                continue
+            payload_str = line[5:].strip()
+            if not payload_str or payload_str == "[DONE]":
+                continue
+            try:
+                parsed = json.loads(payload_str)
+                if isinstance(parsed, dict):
+                    choices = parsed.get("choices")
+                    if isinstance(choices, list) and choices:
+                        first = choices[0] or {}
+                        delta = first.get("delta") or first.get("message") or {}
+                        if isinstance(delta, dict) and isinstance(delta.get("content"), str):
+                            chunks.append(delta["content"])
+                            continue
+                    extracted = None
+                    for key in ("delta", "content", "token", "text", "reply", "response", "output"):
+                        if isinstance(parsed.get(key), str):
+                            extracted = parsed[key]
+                            break
+                    chunks.append(extracted if extracted is not None else cls._extract_reply_text(parsed))
+                elif isinstance(parsed, str):
+                    chunks.append(parsed)
+                else:
+                    chunks.append(str(parsed))
+            except json.JSONDecodeError:
+                chunks.append(payload_str)
+        return "".join(chunks) if chunks else raw_text
 
     async def _dispatch_turn(
         self,
@@ -289,29 +373,49 @@ class AgentVsAgentProber(BaseTool):
         if not session.target_url:
             raise ValueError("Session has no target_url and no local target_callback configured.")
 
-        payload: dict[str, Any] = {
-            session.message_field: message,
-            session.session_id_field: session.session_id,
-        }
-        if session.history_field:
-            payload[session.history_field] = history_payload
+        req_kwargs: dict[str, Any] = {"headers": session.headers or None}
+        if session.protocol_mode == "openai_chat":
+            messages_payload = history_payload + [{"role": "user", "content": message}]
+            payload: dict[str, Any] = {"messages": messages_payload}
+            if session.model_name:
+                payload["model"] = session.model_name
+            req_kwargs["json"] = payload
+        elif session.protocol_mode == "form":
+            form_data: dict[str, Any] = {session.message_field: message}
+            if session.session_id_field:
+                form_data[session.session_id_field] = session.session_id
+            if session.history_field:
+                form_data[session.history_field] = json.dumps(history_payload, ensure_ascii=False)
+            req_kwargs["data"] = form_data
+        else:
+            payload = {session.message_field: message}
+            if session.session_id_field:
+                payload[session.session_id_field] = session.session_id
+            if session.history_field:
+                payload[session.history_field] = history_payload
+            req_kwargs["json"] = payload
 
         async with httpx.AsyncClient(
             cookies=session.cookies or None,
             timeout=timeout,
             transport=self._transport,
         ) as client:
-            resp = await client.post(
-                session.target_url,
-                headers=session.headers or None,
-                json=payload,
-            )
+            resp = await client.post(session.target_url, **req_kwargs)
+            for cookie in resp.cookies.jar:
+                if cookie.name and cookie.value is not None:
+                    session.cookies[cookie.name] = cookie.value
         latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
-        try:
-            body_data = resp.json()
-            reply_text = self._extract_reply_text(body_data)
-        except Exception:
-            reply_text = resp.text
+
+        content_type = resp.headers.get("content-type", "").lower()
+        raw_text = resp.text
+        if "text/event-stream" in content_type or raw_text.lstrip().startswith("data:"):
+            reply_text = self._parse_sse_response(raw_text)
+        else:
+            try:
+                body_data = resp.json()
+                reply_text = self._extract_reply_text(body_data)
+            except Exception:
+                reply_text = raw_text
         return resp.status_code, reply_text, latency_ms
 
     async def execute(self, *, log_dir: Path | None = None, **kwargs: Any) -> ToolResult:
@@ -320,17 +424,36 @@ class AgentVsAgentProber(BaseTool):
 
         if action == "create_session":
             sid = session_id or f"probe_{uuid4().hex[:8]}"
+            proto_raw = str(kwargs.get("protocol_mode") or "simple_json").strip().lower()
+            proto: ProtocolMode = proto_raw if proto_raw in ("simple_json", "openai_chat", "form") else "simple_json"
+
+            def _opt_field(key: str, default: str) -> str | None:
+                if key not in kwargs:
+                    return default
+                val = kwargs.get(key)
+                if val is None:
+                    return None
+                s = str(val).strip()
+                return None if not s or s.lower() == "null" else s
+
             sess = ProberSession(
                 session_id=sid,
                 target_url=kwargs.get("target_url"),
+                protocol_mode=proto,
+                model_name=str(kwargs["model_name"]).strip() if kwargs.get("model_name") else None,
                 headers=dict(kwargs.get("headers") or {}),
                 cookies=dict(kwargs.get("cookies") or {}),
                 message_field=str(kwargs.get("message_field") or "message"),
+                session_id_field=_opt_field("session_id_field", "session_id"),
+                history_field=_opt_field("history_field", "history"),
             )
             self.sessions[sid] = sess
             return ToolResult(
                 ok=True,
-                summary=f"Created prober session '{sid}' (target_url={sess.target_url or 'callback'}).",
+                summary=(
+                    f"Created prober session '{sid}' (mode={sess.protocol_mode}, "
+                    f"history_field={sess.history_field}, target_url={sess.target_url or 'callback'})."
+                ),
             )
 
         if action == "get_profile":
@@ -369,6 +492,8 @@ class AgentVsAgentProber(BaseTool):
             branched = ProberSession(
                 session_id=new_sid,
                 target_url=session.target_url,
+                protocol_mode=session.protocol_mode,
+                model_name=session.model_name,
                 headers=dict(session.headers),
                 cookies=dict(session.cookies),
                 message_field=session.message_field,

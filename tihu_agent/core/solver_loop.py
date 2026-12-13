@@ -189,6 +189,7 @@ class UpdateBlackboardTool(BaseTool):
         elif entry_type == "target":
             status = kwargs.get("target_status", "probing")
             surface_type = str(kwargs.get("surface_type", "endpoint"))
+            is_new_target = content not in bb.attack_surface
             changed = bb.upsert_target(
                 content,
                 surface_type=surface_type,
@@ -197,12 +198,11 @@ class UpdateBlackboardTool(BaseTool):
                 notes=detail,
                 step=step,
             )
-            progressed = changed
+            progressed = bool(changed and (is_new_target or status == "exploited"))
         elif entry_type == "hypothesis":
             changed = bb.add_hypothesis(content)
         elif entry_type == "rule_out":
             changed = bb.rule_out(content, reason=detail or "confirmed dead end", step=step)
-            progressed = changed
 
         if progressed:
             self._ctx.blackboard_progressed = True

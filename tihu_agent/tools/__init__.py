@@ -13,6 +13,8 @@ from tihu_agent.tools.base import (
 )
 from tihu_agent.tools.bash_tool import BashTool
 from tihu_agent.tools.binary_tool import BinaryTool
+from tihu_agent.tools.browser_tool import BrowserTool
+from tihu_agent.tools.callback_listener import CallbackListenerTool
 from tihu_agent.tools.code_tool import CodeTool
 from tihu_agent.tools.http_tool import HttpTool
 from tihu_agent.tools.mock_tool import MockTool
@@ -23,6 +25,8 @@ __all__ = [
     "BaseTool",
     "BashTool",
     "BinaryTool",
+    "BrowserTool",
+    "CallbackListenerTool",
     "CodeTool",
     "DEFAULT_TOOL_TIMEOUT_SEC",
     "HttpTool",
