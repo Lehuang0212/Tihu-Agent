@@ -23,6 +23,7 @@ class TestChapAndCheckpoint(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             ws = Path(tmpdir)
             settings = Settings(workspace_dir=ws)
+            settings.budget.solver_mode = "react"
             settings.budget.chap_step_threshold = 2
             settings.budget.scouting_step_budget = 3
             settings.ensure_directories()
@@ -208,6 +209,7 @@ class TestChapAndCheckpoint(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             ws = Path(tmpdir)
             settings = Settings(workspace_dir=ws)
+            settings.budget.solver_mode = "react"
             settings.budget.scouting_step_budget = 1
             settings.ensure_directories()
 
@@ -282,6 +284,7 @@ class TestChapAndCheckpoint(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             ws = Path(tmpdir)
             settings = Settings(workspace_dir=ws)
+            settings.budget.solver_mode = "react"
             settings.budget.start_with_fast = False
             settings.budget.stagnant_escalate_threshold = 2
             settings.budget.challenge_max_steps = 4

@@ -168,6 +168,7 @@ class TestV03Architecture(unittest.IsolatedAsyncioTestCase):
     async def test_fast_first_and_pro_cooldown_prevents_pro_monopoly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             settings = self._make_settings(Path(tmp))
+            settings.budget.solver_mode = "react"
             # Verify defaults: start_with_fast=True, stagnant_escalate_threshold=3, pro_max_consecutive_turns=2
             self.assertTrue(settings.budget.start_with_fast)
             self.assertEqual(settings.budget.stagnant_escalate_threshold, 3)

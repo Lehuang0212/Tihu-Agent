@@ -106,6 +106,20 @@ class EvidenceStore:
                         payload_json TEXT NOT NULL,
                         updated_at TEXT NOT NULL
                     );
+
+                    CREATE TABLE IF NOT EXISTS strategy_patterns (
+                        card_id TEXT PRIMARY KEY,
+                        challenge_id TEXT NOT NULL,
+                        domain TEXT NOT NULL,
+                        corpus_version TEXT NOT NULL,
+                        solved INTEGER NOT NULL,
+                        signal_pattern TEXT NOT NULL,
+                        verification_method TEXT NOT NULL,
+                        boundary_pattern TEXT NOT NULL,
+                        outcome TEXT NOT NULL,
+                        payload_json TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    );
                     """
                 )
             finally:
@@ -437,5 +451,77 @@ class EvidenceStore:
                         (scope_key,),
                     ).fetchall()
                 return [UsageReceipt.model_validate_json(r["payload_json"]) for r in rows]
+            finally:
+                conn.close()
+
+    def save_strategy_pattern(
+        self,
+        *,
+        card_id: str,
+        challenge_id: str,
+        domain: str,
+        corpus_version: str,
+        solved: bool,
+        signal_pattern: str,
+        verification_method: str,
+        boundary_pattern: str,
+        outcome: str,
+        payload_json: str,
+        created_at: str | None = None,
+    ) -> None:
+        now = created_at or datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                conn.execute(
+                    """
+                    INSERT INTO strategy_patterns (
+                        card_id, challenge_id, domain, corpus_version, solved,
+                        signal_pattern, verification_method, boundary_pattern,
+                        outcome, payload_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(card_id) DO UPDATE SET
+                        signal_pattern=excluded.signal_pattern,
+                        verification_method=excluded.verification_method,
+                        boundary_pattern=excluded.boundary_pattern,
+                        outcome=excluded.outcome,
+                        payload_json=excluded.payload_json
+                    """,
+                    (
+                        card_id,
+                        challenge_id,
+                        domain,
+                        corpus_version,
+                        1 if solved else 0,
+                        signal_pattern[:300],
+                        verification_method[:300],
+                        boundary_pattern[:300],
+                        outcome[:60],
+                        payload_json,
+                        now,
+                    ),
+                )
+                conn.execute("COMMIT;")
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+            finally:
+                conn.close()
+
+    def load_strategy_patterns(self, *, domain: str | None = None) -> list[str]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                if domain is None:
+                    rows = conn.execute(
+                        "SELECT payload_json FROM strategy_patterns ORDER BY created_at DESC"
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT payload_json FROM strategy_patterns WHERE domain = ? ORDER BY created_at DESC",
+                        (domain,),
+                    ).fetchall()
+                return [str(r["payload_json"]) for r in rows]
             finally:
                 conn.close()

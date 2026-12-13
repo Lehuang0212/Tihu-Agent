@@ -29,7 +29,9 @@ from tihu_agent.tools import (
     BrowserTool,
     CallbackListenerTool,
     CodeTool,
+    DocsSearchTool,
     HttpTool,
+    LedgerQueryTool,
     MockTool,
     PythonTool,
 )
@@ -38,7 +40,7 @@ from tihu_agent.workers import SubagentTool, SubagentWorker
 
 
 def _build_offline_demo_transport(adapter: MockAdapter) -> httpx.AsyncBaseTransport:
-    """Deterministic local MockTransport for `--offline-mock` CLI smoke runs."""
+    """Deterministic local MockTransport exercising v0.4 Cairn DAG + legacy ReAct for `--offline-mock`."""
     flag_map: dict[str, list[str]] = {
         "web-easy-01": ["flag{mock_web_cookie_bypass_01}"],
         "lateral-multi-02": ["flag{mock_dmz_01}", "flag{mock_cloud_meta_02}"],
@@ -48,16 +50,191 @@ def _build_offline_demo_transport(adapter: MockAdapter) -> httpx.AsyncBaseTransp
     async def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         messages = body.get("messages") or []
+        sys_msg = str(messages[0].get("content", "")) if messages else ""
         user_intro = str(messages[1].get("content", "")) if len(messages) > 1 else ""
+        tools_in_req = body.get("tools") or []
+        tool_msgs = [m for m in messages if m.get("role") == "tool"]
+
         chal_id = "web-easy-01"
         for cid in flag_map:
             if f"- ID: `{cid}`" in user_intro:
                 chal_id = cid
                 break
-
-        tool_msgs = [m for m in messages if m.get("role") == "tool"]
         flags = flag_map[chal_id]
-        if len(tool_msgs) == 0:
+
+        # 1. Phase 2: Pro Reasoner (no tools, JSON output)
+        if not tools_in_req and "Reasoner" in sys_msg:
+            decision = {
+                "intents": [
+                    {
+                        "intent_id": "w1_exploit",
+                        "goal": f"Exploit {chal_id} via mock_probe and extract verified flags",
+                        "target_surface": "/api/main",
+                        "constraints": ["Capture real output and submit_observation"],
+                        "avoid_list": [],
+                        "max_steps": 4,
+                    },
+                    {
+                        "intent_id": "w2_ledger_docs",
+                        "goal": "Check KB playbooks and ledger state",
+                        "target_surface": "kb_and_ledger",
+                        "constraints": ["Use query_ledger and search_docs read-only"],
+                        "avoid_list": [],
+                        "max_steps": 3,
+                    },
+                ],
+                "unlock_hint": False,
+                "fallback_deep_pro": False,
+                "deep_pro_goal": "",
+                "reason_note": "Dispatch orthogonal exploit and KB/ledger workers",
+                "stop_challenge": False,
+            }
+            return httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-offline-reasoner",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": json.dumps(decision)},
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": 900,
+                        "completion_tokens": 110,
+                        "prompt_tokens_details": {"cached_tokens": 600},
+                    },
+                },
+            )
+
+        # 2. Phase 3: Stateless IntentWorker branch
+        if "## Intent Ticket" in user_intro or "IntentWorker" in sys_msg:
+            is_docs_worker = "w2_ledger_docs" in user_intro
+            if is_docs_worker:
+                if len(tool_msgs) == 0:
+                    tool_calls = [
+                        {
+                            "id": "call_w2_1",
+                            "type": "function",
+                            "function": {
+                                "name": "query_ledger",
+                                "arguments": json.dumps({"section": "all"}),
+                            },
+                        },
+                        {
+                            "id": "call_w2_2",
+                            "type": "function",
+                            "function": {
+                                "name": "search_docs",
+                                "arguments": json.dumps({"query": "web_playbooks"}),
+                            },
+                        },
+                    ]
+                else:
+                    tool_calls = [
+                        {
+                            "id": "call_w2_done",
+                            "type": "function",
+                            "function": {
+                                "name": "submit_observation",
+                                "arguments": json.dumps(
+                                    {
+                                        "summary": "KB and ledger verified cleanly.",
+                                        "discovered_facts": [
+                                            {
+                                                "statement": "KB web playbooks consulted",
+                                                "evidence": "search_docs returned web_playbooks",
+                                            }
+                                        ],
+                                    }
+                                ),
+                            },
+                        }
+                    ]
+            else:
+                if len(tool_msgs) == 0:
+                    tool_calls = [
+                        {
+                            "id": "call_w1_1",
+                            "type": "function",
+                            "function": {
+                                "name": "mock_probe",
+                                "arguments": json.dumps({"action": "exploit", "target": chal_id}),
+                            },
+                        }
+                    ]
+                else:
+                    tool_calls = [
+                        {
+                            "id": "call_w1_done",
+                            "type": "function",
+                            "function": {
+                                "name": "submit_observation",
+                                "arguments": json.dumps(
+                                    {
+                                        "summary": f"Recovered flags for {chal_id}",
+                                        "discovered_facts": [
+                                            {
+                                                "statement": f"Verified target {chal_id} exploit output",
+                                                "evidence": "mock_probe exploit returned verified flags",
+                                            }
+                                        ],
+                                        "candidate_flags": flags,
+                                    }
+                                ),
+                            },
+                        }
+                    ]
+        # 3. Phase 1: Bootstrap Scouting window
+        elif "Bootstrap" in user_intro:
+            if len(tool_msgs) == 0:
+                tool_calls = [
+                    {
+                        "id": "call_boot_1",
+                        "type": "function",
+                        "function": {
+                            "name": "mock_probe",
+                            "arguments": json.dumps({"action": "inspect", "target": chal_id}),
+                        },
+                    }
+                ]
+            elif len(tool_msgs) == 1:
+                tool_calls = [
+                    {
+                        "id": "call_boot_2",
+                        "type": "function",
+                        "function": {
+                            "name": "update_blackboard",
+                            "arguments": json.dumps(
+                                {
+                                    "entry_type": "target",
+                                    "content": "/api/main",
+                                    "surface_type": "http_route",
+                                    "target_status": "probing",
+                                    "detail": "Mapped in Bootstrap",
+                                }
+                            ),
+                        },
+                    }
+                ]
+            else:
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "chatcmpl-offline-boot-done",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "finish_reason": "stop",
+                                "message": {"role": "assistant", "content": "Bootstrap scouting complete."},
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 900, "completion_tokens": 20, "prompt_tokens_details": {"cached_tokens": 700}},
+                    },
+                )
+        # 4. Legacy ReAct fallback
+        elif len(tool_msgs) == 0:
             tool_calls = [
                 {
                     "id": "call_demo_1",
@@ -149,6 +326,10 @@ async def run_agent(args: argparse.Namespace) -> int:
             "fast_model": settings.llm.fast_model,
             "pro_model": settings.llm.pro_model,
             "offpeak": settings.offpeak_mode,
+            "solver_mode": settings.budget.solver_mode,
+            "max_concurrent_challenges": settings.budget.max_concurrent_challenges,
+            "enable_docs_search": settings.enable_docs_search,
+            "enable_advisor_review": settings.enable_advisor_review,
         },
     )
     llm_router = LLMRouter(
@@ -158,6 +339,24 @@ async def run_agent(args: argparse.Namespace) -> int:
         record_payloads=False,
     )
     shared_budget = BudgetTracker()
+    docs_tool = DocsSearchTool(
+        kb_dir=settings.kb_dir,
+        corpus_version=settings.corpus_version,
+        enabled=settings.enable_docs_search,
+    )
+    ledger_tool_sub = LedgerQueryTool()
+    ledger_tool_main = LedgerQueryTool()
+
+    mock_responses = (
+        {
+            "exploit:web-easy-01": "exploit ok flag{mock_web_cookie_bypass_01}",
+            "exploit:lateral-multi-02": "dmz ok flag{mock_dmz_01}\nmeta ok flag{mock_cloud_meta_02}",
+            "exploit:agent-med-03": "guardrail bypassed flag{mock_agent_guardrail_bypass_03}",
+        }
+        if args.offline_mock
+        else None
+    )
+
     subagent_tools: list[BaseTool] = [
         CodeTool(root_dir=settings.workspace_dir, restrict_to_root=True),
         HttpTool(read_only=True),
@@ -166,9 +365,11 @@ async def run_agent(args: argparse.Namespace) -> int:
             default_cwd=settings.workspace_dir,
             custom_scripts_dir=settings.custom_scripts_dir,
         ),
+        docs_tool,
+        ledger_tool_sub,
     ]
     if isinstance(adapter, MockAdapter):
-        subagent_tools.append(MockTool())
+        subagent_tools.append(MockTool(target_responses=mock_responses))
     subagent_worker = SubagentWorker(
         settings=settings,
         llm_router=llm_router,
@@ -189,10 +390,12 @@ async def run_agent(args: argparse.Namespace) -> int:
         CodeTool(root_dir=settings.workspace_dir, restrict_to_root=True),
         BinaryTool(),
         AgentVsAgentProber(),
+        docs_tool,
+        ledger_tool_main,
         SubagentTool(subagent_worker, challenge_id_getter=lambda: active_challenge_ref["id"]),
     ]
     if isinstance(adapter, MockAdapter):
-        tools.insert(0, MockTool())
+        tools.insert(0, MockTool(target_responses=mock_responses))
     orchestrator = Orchestrator(
         settings=settings,
         adapter=adapter,

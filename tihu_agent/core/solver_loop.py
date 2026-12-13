@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
+from contextlib import contextmanager
 import json
 import time
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Iterator, Literal
 
 from pydantic import BaseModel, Field
 
@@ -16,10 +19,24 @@ from tihu_agent.core.budget import BudgetTracker, HintChestPolicy, SchedulePhase
 from tihu_agent.core.evidence_store import EvidenceStore
 from tihu_agent.core.evolution import EvolutionMemory
 from tihu_agent.core.handoff import ChapHandoffManager
-from tihu_agent.core.llm_router import LLMRouter, ModelTier, build_epoch_initial_messages
-from tihu_agent.tools.base import BaseTool, ToolRegistry, ToolResult, scoped_tool_context
+from tihu_agent.core.llm_router import (
+    LLMRouter,
+    ModelTier,
+    _extract_json_dict,
+    build_epoch_initial_messages,
+)
+from tihu_agent.evaluation.review import AdvisorReview
+from tihu_agent.tools.base import (
+    BaseTool,
+    ToolRegistry,
+    ToolResult,
+    scoped_tool_context,
+    terminate_scope_subprocesses,
+)
+from tihu_agent.tools.ledger_tool import LedgerQueryTool
 from tihu_agent.utils.checkpoint import CheckpointManager
 from tihu_agent.utils.logger import TraceLogger
+from tihu_agent.workers.subagent import IntentObservation, IntentTicket, IntentWorker
 
 
 class ChallengeCheckpoint(BaseModel):
@@ -46,6 +63,24 @@ class ChallengeCheckpoint(BaseModel):
     last_prompt_tokens: int = 0
     current_handoff_summary: str | None = None
     messages: list[dict[str, Any]] = Field(default_factory=list)
+    # v0.4 Cairn DAG state fields (defaulted cleanly for backward checkpoint compatibility)
+    bootstrapped: bool = False
+    cairn_round: int = 0
+    stagnant_rounds: int = 0
+    consecutive_reasoner_errors: int = 0
+    last_reason_note: str = ""
+    last_advisor_verdict: dict[str, Any] = Field(default_factory=dict)
+
+
+class ReasonerDecision(BaseModel):
+    """Structured decision emitted by Phase 2 Pro Reasoner."""
+
+    intents: list[IntentTicket] = Field(default_factory=list)
+    unlock_hint: bool = False
+    fallback_deep_pro: bool = False
+    deep_pro_goal: str = ""
+    reason_note: str = ""
+    stop_challenge: bool = False
 
 
 class SolveOutcome(BaseModel):
@@ -61,7 +96,7 @@ class SolveOutcome(BaseModel):
 
 
 class _SolverRuntimeContext:
-    """Mutable binding for static platform/blackboard tools so schemas never change."""
+    """Mutable per-challenge runtime binding; scoped via ContextVar for safe concurrency."""
 
     def __init__(self, adapter: PlatformAdapter, logger: TraceLogger | None = None) -> None:
         self.adapter = adapter
@@ -71,6 +106,20 @@ class _SolverRuntimeContext:
         self.current_step: int = 0
         self.solved_result: SubmitResult | None = None
         self.blackboard_progressed: bool = False
+
+
+_ACTIVE_SOLVER_CTX: contextvars.ContextVar[_SolverRuntimeContext | None] = contextvars.ContextVar(
+    "tihu_solver_runtime_ctx", default=None
+)
+
+
+@contextmanager
+def _scoped_solver_ctx(ctx: _SolverRuntimeContext) -> Iterator[_SolverRuntimeContext]:
+    token = _ACTIVE_SOLVER_CTX.set(ctx)
+    try:
+        yield ctx
+    finally:
+        _ACTIVE_SOLVER_CTX.reset(token)
 
 
 class SubmitFlagTool(BaseTool):
@@ -90,15 +139,19 @@ class SubmitFlagTool(BaseTool):
     def __init__(self, ctx: _SolverRuntimeContext) -> None:
         self._ctx = ctx
 
+    def _active_ctx(self) -> _SolverRuntimeContext:
+        return _ACTIVE_SOLVER_CTX.get() or self._ctx
+
     async def execute(self, *, log_dir: Path | None = None, **kwargs: Any) -> ToolResult:
+        ctx = self._active_ctx()
         answer = str(kwargs.get("answer", "")).strip()
         if not answer:
             return ToolResult(ok=False, summary="Empty answer cannot be submitted.", error="empty_answer")
-        res = await self._ctx.adapter.submit_answer(self._ctx.challenge_id, answer)
-        if self._ctx.logger is not None:
-            self._ctx.logger.log_event(
+        res = await ctx.adapter.submit_answer(ctx.challenge_id, answer)
+        if ctx.logger is not None:
+            ctx.logger.log_event(
                 "flag_submit",
-                challenge_id=self._ctx.challenge_id,
+                challenge_id=ctx.challenge_id,
                 data={
                     "accepted": res.accepted,
                     "completed": res.challenge_completed,
@@ -108,16 +161,18 @@ class SubmitFlagTool(BaseTool):
             )
         if res.accepted:
             added = False
-            if self._ctx.blackboard is not None:
-                added = self._ctx.blackboard.add_flag(answer, step=self._ctx.current_step)
-                self._ctx.blackboard.add_fact(
+            if ctx.blackboard is not None:
+                added = ctx.blackboard.add_flag(answer, step=ctx.current_step)
+                ctx.blackboard.add_fact(
                     f"Accepted flag: {answer}",
                     evidence=res.message,
-                    step=self._ctx.current_step,
+                    evidence_refs=[f"platform_submit:{ctx.challenge_id}"],
+                    step=ctx.current_step,
+                    state="verified",
                 )
                 if added:
-                    self._ctx.blackboard_progressed = True
-            self._ctx.solved_result = res
+                    ctx.blackboard_progressed = True
+            ctx.solved_result = res
             if res.challenge_completed:
                 return ToolResult(
                     ok=True,
@@ -174,14 +229,18 @@ class UpdateBlackboardTool(BaseTool):
     def __init__(self, ctx: _SolverRuntimeContext) -> None:
         self._ctx = ctx
 
+    def _active_ctx(self) -> _SolverRuntimeContext:
+        return _ACTIVE_SOLVER_CTX.get() or self._ctx
+
     async def execute(self, *, log_dir: Path | None = None, **kwargs: Any) -> ToolResult:
-        bb = self._ctx.blackboard
+        ctx = self._active_ctx()
+        bb = ctx.blackboard
         if bb is None:
             return ToolResult(ok=False, summary="No active blackboard bound.", error="no_blackboard")
         entry_type = str(kwargs.get("entry_type", "fact"))
         content = str(kwargs.get("content", "")).strip()
         detail = str(kwargs.get("detail", "")).strip()
-        step = self._ctx.current_step
+        step = ctx.current_step
 
         changed = False
         progressed = False
@@ -214,7 +273,7 @@ class UpdateBlackboardTool(BaseTool):
             changed = bb.rule_out(content, reason=detail or "confirmed dead end", step=step)
 
         if progressed:
-            self._ctx.blackboard_progressed = True
+            ctx.blackboard_progressed = True
         return ToolResult(
             ok=True,
             summary=f"Blackboard updated ({entry_type}, changed={changed}).",
@@ -231,6 +290,29 @@ def load_static_system_prompt(prompts_dir: Path) -> str:
         "Verify every finding empirically via tools, record facts on the Blackboard, "
         "avoid repeating ruled-out paths, and only submit flags backed by tool evidence."
     )
+
+
+def _load_prompt_with_fallback(path: Path, fallback: str) -> str:
+    if path.exists():
+        text = path.read_text(encoding="utf-8").strip()
+        if text:
+            return text
+    return fallback
+
+
+_DEFAULT_REASONER_PROMPT = (
+    "You are the Pro-tier Reasoner of Tihu-Agent. You do NOT inspect raw transcripts. "
+    "Based ONLY on the Blackboard snapshot, EvidenceStore verified/ruled-out ledger, "
+    "AdvisorReview verdict, and budget context, output ONE strict JSON object with keys: "
+    "intents (1..max_intent_workers items with intent_id, goal, target_surface, constraints, avoid_list, max_steps), "
+    "unlock_hint (bool), fallback_deep_pro (bool), deep_pro_goal (string), reason_note (string), stop_challenge (bool)."
+)
+
+_DEFAULT_BOOTSTRAP_GUIDE = (
+    "## Bootstrap Scouting (Phase 1)\n"
+    "Spend at most 4-5 fast steps mapping endpoints, services, tech stack, and preliminary clues. "
+    "Record TargetNodes and candidate facts via update_blackboard; do NOT tunnel on one unverified guess."
+)
 
 
 SKILL_FILE_MAPPING = {
@@ -298,7 +380,9 @@ class SolverLoop:
         self.registry = ToolRegistry()
         for tool in tools:
             if hasattr(tool, "bind_challenge_getter") and callable(getattr(tool, "bind_challenge_getter")):
-                tool.bind_challenge_getter(lambda: self._ctx.challenge_id)
+                tool.bind_challenge_getter(lambda: (_ACTIVE_SOLVER_CTX.get() or self._ctx).challenge_id)
+            if hasattr(tool, "bind_evidence_store") and callable(getattr(tool, "bind_evidence_store")):
+                tool.bind_evidence_store(self.evidence_store)
             self.registry.register(tool)
         if self.registry.get("update_blackboard") is None:
             self.registry.register(UpdateBlackboardTool(self._ctx))
@@ -308,12 +392,30 @@ class SolverLoop:
         self.registry.freeze_schemas()
 
         self.system_prompt = load_static_system_prompt(settings.prompts_dir)
+        self.reasoner_system_prompt = _load_prompt_with_fallback(
+            settings.prompts_dir / "reasoner.md", _DEFAULT_REASONER_PROMPT
+        )
+        self.bootstrap_guide = _load_prompt_with_fallback(
+            settings.prompts_dir / "bootstrap.md", _DEFAULT_BOOTSTRAP_GUIDE
+        )
         self.handoff_mgr = ChapHandoffManager(
             step_threshold=settings.budget.chap_step_threshold,
             token_threshold=settings.budget.chap_token_threshold,
             handoff_prompt_path=settings.prompts_dir / "planner_handoff.md",
         )
         self.hint_policy = HintChestPolicy(settings.budget, hint_mode=settings.hint_mode)
+        self.advisor = AdvisorReview()
+
+        worker_tools: list[BaseTool] = list(self.registry._tools)
+        if self.registry.get("query_ledger") is None:
+            worker_tools.append(LedgerQueryTool(evidence_store=self.evidence_store))
+        self.intent_worker = IntentWorker(
+            settings=settings,
+            llm_router=llm_router,
+            tools=worker_tools,
+            budget=budget,
+            logger=logger,
+        )
 
     def _build_fresh_epoch_messages(
         self,
@@ -363,6 +465,11 @@ class SolverLoop:
                 t_obj = self.registry.get(tool_name)
                 if hasattr(t_obj, "clear_scope") and callable(getattr(t_obj, "clear_scope")):
                     t_obj.clear_scope(state.challenge_id)
+            for w_name in self.intent_worker.registry.list_names():
+                wt_obj = self.intent_worker.registry.get(w_name)
+                if hasattr(wt_obj, "clear_scope") and callable(getattr(wt_obj, "clear_scope")):
+                    wt_obj.clear_scope(state.challenge_id)
+            await terminate_scope_subprocesses(state.challenge_id)
             if reset_messages:
                 # Force fresh Challenge Brief with new container_addr upon next start_challenge()
                 state.messages = []
@@ -374,8 +481,11 @@ class SolverLoop:
         phase: SchedulePhase = "attack",
         max_steps_this_slice: int | None = None,
         global_step_limit: int | None = None,
+        max_duration_sec: float | None = None,
+        macro_stage: str = "revisit",
+        max_cairn_rounds: int | None = None,
     ) -> SolveOutcome:
-        """Run or resume solving a single challenge until solved, paused, or circuit-broken."""
+        """Run or resume solving a single challenge via Cairn DAG or legacy ReAct."""
         loaded: ChallengeCheckpoint | None = self.checkpoints.load_challenge_state(
             challenge.challenge_id, ChallengeCheckpoint
         )
@@ -388,7 +498,7 @@ class SolverLoop:
                 "checkpoint_restore",
                 challenge_id=challenge.challenge_id,
                 tier=state.active_tier,
-                data={"global_step": state.global_step, "chap_epoch": state.chap_epoch},
+                data={"global_step": state.global_step, "chap_epoch": state.chap_epoch, "cairn_round": state.cairn_round},
             )
             if state.solved:
                 return SolveOutcome(
@@ -438,34 +548,46 @@ class SolverLoop:
 
         scope_str = f"{challenge.challenge_id}::gen={state.instance_generation}"
         scope_key = f"{self.budget.run_clock.run_id}:{challenge.challenge_id}:g{state.instance_generation}"
+        round_deadline = (time.monotonic() + float(max_duration_sec)) if max_duration_sec is not None else None
+        task_ctx = _SolverRuntimeContext(self.adapter, logger=self.logger)
 
-        with scoped_tool_context(scope_str):
-            return await self._solve_in_scope(
-                challenge=challenge,
-                state=state,
-                phase=phase,
-                max_steps_this_slice=max_steps_this_slice,
-                global_step_limit=global_step_limit,
-                scope_key=scope_key,
-            )
+        with scoped_tool_context(scope_str), _scoped_solver_ctx(task_ctx):
+            try:
+                if self.settings.budget.solver_mode == "cairn":
+                    return await self._solve_cairn_in_scope(
+                        challenge=challenge,
+                        state=state,
+                        phase=phase,
+                        max_steps_this_slice=max_steps_this_slice,
+                        global_step_limit=global_step_limit,
+                        round_deadline=round_deadline,
+                        macro_stage=macro_stage,
+                        max_cairn_rounds=max_cairn_rounds,
+                        scope_key=scope_key,
+                        ctx=task_ctx,
+                    )
+                return await self._solve_react_in_scope(
+                    challenge=challenge,
+                    state=state,
+                    phase=phase,
+                    max_steps_this_slice=max_steps_this_slice,
+                    global_step_limit=global_step_limit,
+                    scope_key=scope_key,
+                    ctx=task_ctx,
+                )
+            except BaseException:
+                await self._release_instance(state, reset_messages=True)
+                self._save_checkpoint(state)
+                raise
 
-    async def _solve_in_scope(
-        self,
-        *,
-        challenge: ChallengeSpec,
-        state: ChallengeCheckpoint,
-        phase: SchedulePhase,
-        max_steps_this_slice: int | None,
-        global_step_limit: int | None,
-        scope_key: str,
-    ) -> SolveOutcome:
-        # Isolate stateful tools (HttpTool CookieJars, AgentVsAgentProber, CallbackListener, BrowserTool, SubagentTool)
-        for tool_name in self.registry.list_names():
-            t_obj = self.registry.get(tool_name)
-            if hasattr(t_obj, "bind_challenge_scope") and callable(getattr(t_obj, "bind_challenge_scope")):
-                t_obj.bind_challenge_scope(challenge.challenge_id, state.instance_generation)
-            if hasattr(t_obj, "bind_blackboard") and callable(getattr(t_obj, "bind_blackboard")):
-                t_obj.bind_blackboard(state.blackboard)
+    def _bind_tools_in_scope(self, challenge: ChallengeSpec, state: ChallengeCheckpoint) -> ChallengeSpec:
+        for registry in (self.registry, self.intent_worker.registry):
+            for tool_name in registry.list_names():
+                t_obj = registry.get(tool_name)
+                if hasattr(t_obj, "bind_challenge_scope") and callable(getattr(t_obj, "bind_challenge_scope")):
+                    t_obj.bind_challenge_scope(challenge.challenge_id, state.instance_generation)
+                if hasattr(t_obj, "bind_blackboard") and callable(getattr(t_obj, "bind_blackboard")):
+                    t_obj.bind_blackboard(state.blackboard)
 
         updates: dict[str, Any] = {}
         if state.instance_target_url and state.instance_target_url != challenge.target_url:
@@ -476,16 +598,883 @@ class SolverLoop:
                 "connection_info": state.instance_connection_info,
             }
         if updates:
-            challenge = challenge.model_copy(update=updates)
+            return challenge.model_copy(update=updates)
+        return challenge
+
+    async def _maybe_evaluate_hint(
+        self,
+        *,
+        challenge: ChallengeSpec,
+        state: ChallengeCheckpoint,
+        phase: SchedulePhase,
+        pro_approved: bool | None = None,
+    ) -> tuple[bool, Any | None]:
+        """Strict P0-01 ordered HintChestPolicy gate before querying /hint."""
+        cstats = self.budget.get_challenge_stats(challenge.challenge_id)
+        if self.settings.hint_mode == "disabled" or phase not in ("attack", "endgame"):
+            return False, None
+        if cstats.stagnant_steps < self.settings.budget.hint_stagnant_steps:
+            return False, None
+        min_steps_gate = (
+            self.settings.budget.hint_min_steps_before_unlock * 2
+            if self.settings.hint_mode == "extreme_fallback"
+            else self.settings.budget.hint_min_steps_before_unlock
+        )
+        balance = await self.adapter.get_balance_points()
+        if (
+            cstats.steps_used < min_steps_gate
+            or balance is None
+            or challenge.category not in self.settings.budget.hint_high_stall_categories
+            or (self.settings.hint_mode == "extreme_fallback" and phase != "endgame")
+        ):
+            return False, None
+        hint_info = await self.adapter.get_hint_info(challenge.challenge_id)
+
+        async def _approver(_ch: ChallengeSpec, _st: Any, _hi: Any) -> bool:
+            return True if pro_approved is None else bool(pro_approved)
+
+        decision = await self.hint_policy.evaluate(
+            challenge=challenge,
+            stats=cstats,
+            hint_info=hint_info,
+            available_points=balance,
+            phase=phase,
+            pro_approver=_approver if pro_approved is not None else None,
+        )
+        return decision.should_unlock, {"hint_info": hint_info, "decision": decision, "balance": balance}
+
+    async def _run_react_window(
+        self,
+        *,
+        challenge: ChallengeSpec,
+        state: ChallengeCheckpoint,
+        tier: ModelTier,
+        role: str,
+        messages: list[dict[str, Any]],
+        max_steps: int,
+        round_deadline: float | None,
+        phase: SchedulePhase,
+        global_step_limit: int | None,
+        scope_key: str,
+        ctx: _SolverRuntimeContext,
+        steps_executed_ref: list[int],
+    ) -> tuple[bool, str | None, str]:
+        """Execute a bounded clean-window ReAct sequence (used by Bootstrap & fallback Deep Pro)."""
+        tool_schemas = self.registry.openai_schemas()
+        local_steps = 0
+        while local_steps < max_steps:
+            if round_deadline is not None and (round_deadline - time.monotonic()) <= 1.5:
+                return False, "step_slice_done", "round_time_budget_reached"
+            can_go, budget_reason = self.budget.can_continue_challenge(
+                challenge.challenge_id,
+                self.settings.budget,
+                step_limit_override=global_step_limit,
+            )
+            if not can_go:
+                return False, "budget_paused", budget_reason
+
+            t0 = time.monotonic()
+            state.global_step += 1
+            local_steps += 1
+            steps_executed_ref[0] += 1
+            ctx.current_step = state.global_step
+            ctx.blackboard_progressed = False
+            ctx.solved_result = None
+
+            resp = await self.llm_router.chat(
+                tier=tier,
+                messages=messages,
+                tools=tool_schemas,
+                record_payload=False,
+                scope_key=f"{scope_key}:{role}",
+                role=role,  # type: ignore[arg-type]
+            )
+            call_cost = 0.0
+            if resp.receipts:
+                for rec in resp.receipts:
+                    _, c_delta = self.budget.record_receipt(
+                        self.settings, rec, challenge_id=challenge.challenge_id, tier=tier
+                    )
+                    if c_delta is not None:
+                        call_cost = round(call_cost + c_delta, 8)
+            else:
+                call_cost = self.budget.record_llm_usage(
+                    self.settings,
+                    challenge_id=challenge.challenge_id,
+                    tier=tier,
+                    prompt_tokens=resp.usage.prompt_tokens,
+                    cached_tokens=resp.usage.cached_tokens,
+                    completion_tokens=resp.usage.completion_tokens,
+                    usage_known=resp.usage_known,
+                    cache_known=resp.cache_known,
+                    role=role,  # type: ignore[arg-type]
+                    model=resp.model,
+                )
+            self.logger.log_event(
+                f"{role}_llm_call",
+                challenge_id=challenge.challenge_id,
+                model=resp.model,
+                tier=tier,
+                usage={"cost_usd": call_cost if resp.usage_known else None},
+                data={"global_step": state.global_step, "tools": [tc.name for tc in resp.tool_calls]},
+            )
+            messages.append(resp.raw_assistant_message)
+            injected_msg = await self.adapter.poll_injected_message()
+
+            if not resp.tool_calls:
+                self.budget.record_step(
+                    challenge.challenge_id,
+                    made_progress=ctx.blackboard_progressed,
+                    step_elapsed_sec=max(0.001, time.monotonic() - t0),
+                )
+                break
+
+            for idx, tc in enumerate(resp.tool_calls):
+                tool = self.registry.get(tc.name)
+                if tool is None:
+                    result = ToolResult(ok=False, summary=f"Unknown tool '{tc.name}'.", error=f"unknown_tool:{tc.name}")
+                else:
+                    result = await tool.safe_execute(log_dir=self.settings.logs_dir, **tc.arguments)
+                if result.full_log_path:
+                    state.blackboard.add_artifact(result.full_log_path)
+                content = result.summary
+                if result.full_log_path and result.full_log_path not in content:
+                    content += f"\n[full_log_path={result.full_log_path}]"
+                if idx == len(resp.tool_calls) - 1 and injected_msg:
+                    content += f"\n[Human Guidance]: {injected_msg}"
+                messages.append({"role": "tool", "tool_call_id": tc.id, "content": content})
+
+            made_progress = ctx.blackboard_progressed or (
+                ctx.solved_result is not None and ctx.solved_result.accepted
+            )
+            self.budget.record_step(
+                challenge.challenge_id,
+                made_progress=made_progress,
+                step_elapsed_sec=max(0.001, time.monotonic() - t0),
+            )
+            if ctx.solved_result is not None and ctx.solved_result.challenge_completed:
+                return True, "solved", ctx.solved_result.message
+            ctx.solved_result = None
+
+        return False, None, "window_completed"
+
+    def _build_reasoner_messages(
+        self,
+        *,
+        challenge: ChallengeSpec,
+        state: ChallengeCheckpoint,
+        verdict: Any,
+        hint_context: dict[str, Any] | None,
+        remaining_steps: int,
+        phase: SchedulePhase,
+        macro_stage: str,
+    ) -> list[dict[str, Any]]:
+        """Build zero-history Pro Reasoner packet strictly from Blackboard + EvidenceStore + AdvisorReview."""
+        cstats = self.budget.get_challenge_stats(challenge.challenge_id)
+        claims = (
+            self.evidence_store.load_claims(f"{self.budget.run_clock.run_id}:{challenge.challenge_id}")
+            if self.evidence_store is not None
+            else []
+        )
+        verified_cnt = len(state.blackboard.verified_only())
+        candidate_cnt = len(state.blackboard.candidate_only())
+        disputed_cnt = len(state.blackboard.disputed_only())
+        max_workers = min(self.settings.budget.max_intent_workers, max(1, remaining_steps))
+
+        worker_tools = ", ".join(self.intent_worker.registry.list_names())
+        conn_info = challenge.metadata.get("connection_info")
+        brief_lines = [
+            f"## Challenge Brief",
+            f"- ID: `{challenge.challenge_id}` | Title: {challenge.title}",
+            f"- Category: `{challenge.category}` | Difficulty: `{challenge.difficulty}` | Points: {challenge.points}",
+            f"- Target URL: {challenge.target_url or 'N/A'}",
+            f"- Connection Info: {json.dumps(conn_info, ensure_ascii=False) if conn_info else 'None'}",
+            f"- Description: {challenge.description.strip()[:1200]}",
+            "",
+            state.blackboard.to_snapshot_markdown(),
+            "",
+            "## EvidenceStore & AdvisorReview Status",
+            f"- Claims: verified={verified_cnt}, candidate={candidate_cnt}, disputed={disputed_cnt}, store_rows={len(claims)}",
+            f"- Advisor Verdict: {verdict.verdict} | reason_codes={verdict.reason_codes}",
+            f"- Contradictions: {verdict.contradictions or ['none']}",
+            f"- Missing Refs: {verdict.missing_refs or ['none']}",
+            f"- Stale Refs: {verdict.stale_refs or ['none']}",
+            "",
+            "## Runtime Budget & Tool Context",
+            f"- Round: {state.cairn_round} | Macro Stage: {macro_stage} | Phase: {phase}",
+            f"- Steps Used: {cstats.steps_used} (remaining_steps={remaining_steps}, stagnant_steps={cstats.stagnant_steps})",
+            f"- Challenge Cost: ${cstats.cost_usd:.4f} / ${self.settings.budget.challenge_max_cost_usd:.2f}",
+            f"- Max Orthogonal Intents: {max_workers} | IntentWorker Max Steps: {self.settings.budget.intent_worker_max_steps}",
+            f"- Available Worker Tools: {worker_tools}",
+            f"- Hint Chest Pre-Gate Eligible: {hint_context is not None}"
+            + (
+                f" (cost={hint_context['hint_info'].cost_points}, balance={hint_context['balance']})"
+                if hint_context and hint_context.get("hint_info")
+                else ""
+            ),
+        ]
+        return [
+            {"role": "system", "content": self.reasoner_system_prompt},
+            {"role": "user", "content": "\n".join(brief_lines)},
+        ]
+
+    async def _verify_flag_candidate(
+        self,
+        *,
+        challenge: ChallengeSpec,
+        flag_str: str,
+        obs: IntentObservation,
+    ) -> bool:
+        """Gate against hallucinated flags: require appearance in real worker tool outputs OR non-mock evidence."""
+        clean_flag = flag_str.strip()
+        if not clean_flag:
+            return False
+        if not obs.evidence_refs:
+            return False
+        # Objective provenance: literal candidate string appeared inside captured real tool summaries
+        for snippet in obs.observed_tool_snippets:
+            if clean_flag in snippet:
+                return True
+        # Also allow verification when any real tool log file exists and contains the flag string
+        for ref in obs.evidence_refs:
+            if ref.startswith("log:"):
+                log_path = Path(ref[4:])
+                if log_path.is_file():
+                    try:
+                        if clean_flag in log_path.read_text(encoding="utf-8", errors="replace"):
+                            return True
+                    except OSError:
+                        pass
+        return False
+
+    async def _solve_cairn_in_scope(
+        self,
+        *,
+        challenge: ChallengeSpec,
+        state: ChallengeCheckpoint,
+        phase: SchedulePhase,
+        max_steps_this_slice: int | None,
+        global_step_limit: int | None,
+        round_deadline: float | None,
+        macro_stage: str,
+        max_cairn_rounds: int | None = None,
+        scope_key: str,
+        ctx: _SolverRuntimeContext,
+    ) -> SolveOutcome:
+        """Cairn v0.4 macro DAG: Bootstrap -> Reason -> Multi-Intent Concurrent Explore -> Conclude."""
+        challenge = self._bind_tools_in_scope(challenge, state)
+        ctx.challenge_id = challenge.challenge_id
+        ctx.blackboard = state.blackboard
+        ctx.solved_result = None
+        self._ctx.challenge_id = challenge.challenge_id
+        self._ctx.blackboard = state.blackboard
+
+        steps_executed_ref = [0]
+        skill_content = load_skill_prompts(self.settings.prompts_dir, challenge)
+        experiences = self.evolution.retrieve_top_k(
+            challenge, k=3, corpus_version=self.settings.corpus_version
+        )
+        experiences_md = self.evolution.format_experiences_markdown(experiences)
+
+        # Phase 1: Bootstrap (clean 4-5 step Fast window on fresh challenges)
+        if not state.bootstrapped:
+            boot_cap = min(
+                max(1, self.settings.budget.bootstrap_max_steps),
+                max_steps_this_slice if max_steps_this_slice is not None else 999,
+            )
+            boot_msgs = build_epoch_initial_messages(
+                system_prompt=self.system_prompt,
+                challenge=challenge,
+                skill_content=skill_content,
+                blackboard_snapshot=state.blackboard.to_snapshot_markdown(),
+                experiences_md=experiences_md,
+                handoff_summary=self.bootstrap_guide,
+            )
+            solved_boot, term_status, term_reason = await self._run_react_window(
+                challenge=challenge,
+                state=state,
+                tier="fast",
+                role="bootstrap",
+                messages=boot_msgs,
+                max_steps=boot_cap,
+                round_deadline=round_deadline,
+                phase=phase,
+                global_step_limit=global_step_limit,
+                scope_key=scope_key,
+                ctx=ctx,
+                steps_executed_ref=steps_executed_ref,
+            )
+            if solved_boot:
+                state.solved = True
+                state.bootstrapped = True
+                await self._release_instance(state, reset_messages=False)
+                self._save_checkpoint(state)
+                self.logger.log_event(
+                    "challenge_solved",
+                    challenge_id=challenge.challenge_id,
+                    data={"global_step": state.global_step, "flags_collected": state.blackboard.discovered_flags},
+                )
+                return SolveOutcome(
+                    challenge_id=challenge.challenge_id,
+                    solved=True,
+                    status="solved",
+                    steps_executed=steps_executed_ref[0],
+                    chap_epochs=state.chap_epoch,
+                    reason=term_reason,
+                    blackboard=state.blackboard,
+                )
+            state.bootstrapped = True
+            self._save_checkpoint(state)
+            if term_status in ("budget_paused", "step_slice_done"):
+                await self._release_instance(state, reset_messages=True)
+                self._save_checkpoint(state)
+                return SolveOutcome(
+                    challenge_id=challenge.challenge_id,
+                    solved=False,
+                    status=term_status,  # type: ignore[arg-type]
+                    steps_executed=steps_executed_ref[0],
+                    chap_epochs=state.chap_epoch,
+                    reason=term_reason,
+                    blackboard=state.blackboard,
+                )
+
+        # Macro Cairn Cycle: Phase 2 Reason -> Phase 3 Concurrent Explore -> Phase 4 Conclude & Gate
+        rounds_this_slice = 0
+        while True:
+            if max_cairn_rounds is not None and rounds_this_slice >= max_cairn_rounds:
+                await self._release_instance(state, reset_messages=True)
+                self._save_checkpoint(state)
+                return SolveOutcome(
+                    challenge_id=challenge.challenge_id,
+                    solved=False,
+                    status="step_slice_done",
+                    steps_executed=steps_executed_ref[0],
+                    chap_epochs=state.chap_epoch,
+                    reason=f"cairn_round_slice_done ({rounds_this_slice})",
+                    blackboard=state.blackboard,
+                )
+            if max_steps_this_slice is not None and steps_executed_ref[0] >= max_steps_this_slice:
+                await self._release_instance(state, reset_messages=True)
+                self._save_checkpoint(state)
+                return SolveOutcome(
+                    challenge_id=challenge.challenge_id,
+                    solved=False,
+                    status="step_slice_done",
+                    steps_executed=steps_executed_ref[0],
+                    chap_epochs=state.chap_epoch,
+                    reason=f"slice_limit_reached ({steps_executed_ref[0]})",
+                    blackboard=state.blackboard,
+                )
+            if round_deadline is not None and (round_deadline - time.monotonic()) <= 2.0:
+                await self._release_instance(state, reset_messages=True)
+                self._save_checkpoint(state)
+                return SolveOutcome(
+                    challenge_id=challenge.challenge_id,
+                    solved=False,
+                    status="step_slice_done",
+                    steps_executed=steps_executed_ref[0],
+                    chap_epochs=state.chap_epoch,
+                    reason="round_time_budget_reached",
+                    blackboard=state.blackboard,
+                )
+            can_go, budget_reason = self.budget.can_continue_challenge(
+                challenge.challenge_id,
+                self.settings.budget,
+                step_limit_override=global_step_limit,
+            )
+            if not can_go:
+                await self._release_instance(state, reset_messages=True)
+                self._save_checkpoint(state)
+                return SolveOutcome(
+                    challenge_id=challenge.challenge_id,
+                    solved=False,
+                    status="budget_paused",
+                    steps_executed=steps_executed_ref[0],
+                    chap_epochs=state.chap_epoch,
+                    reason=budget_reason,
+                    blackboard=state.blackboard,
+                )
+
+            state.cairn_round += 1
+            rounds_this_slice += 1
+            round_t0 = time.monotonic()
+            state.global_step += 1
+            steps_executed_ref[0] += 1
+            ctx.current_step = state.global_step
+            ctx.blackboard_progressed = False
+
+            # Phase 2: Pure-state Pro Reasoner (no verbose transcript!)
+            pre_verdict = self.advisor.review(
+                state.blackboard,
+                current_step=state.global_step,
+                enabled=self.settings.enable_advisor_review,
+            )
+            state.last_advisor_verdict = pre_verdict.model_dump()
+            hint_eligible, hint_ctx = await self._maybe_evaluate_hint(
+                challenge=challenge, state=state, phase=phase
+            )
+            cstats = self.budget.get_challenge_stats(challenge.challenge_id)
+            step_cap = global_step_limit or self.settings.budget.challenge_max_steps
+            remaining_steps = max(1, step_cap - cstats.steps_used)
+            reasoner_msgs = self._build_reasoner_messages(
+                challenge=challenge,
+                state=state,
+                verdict=pre_verdict,
+                hint_context=hint_ctx if hint_eligible else None,
+                remaining_steps=remaining_steps,
+                phase=phase,
+                macro_stage=macro_stage,
+            )
+
+            decision = ReasonerDecision()
+            reasoner_raw_ok = False
+            try:
+                r_resp = await self.llm_router.chat(
+                    tier="pro",
+                    messages=reasoner_msgs,
+                    tools=None,
+                    temperature=0.1,
+                    record_payload=False,
+                    scope_key=f"{scope_key}:reasoner:r{state.cairn_round}",
+                    role="reasoner",
+                )
+                r_cost = 0.0
+                if r_resp.receipts:
+                    for rec in r_resp.receipts:
+                        _, c_delta = self.budget.record_receipt(
+                            self.settings, rec, challenge_id=challenge.challenge_id, tier="pro"
+                        )
+                        if c_delta is not None:
+                            r_cost = round(r_cost + c_delta, 8)
+                else:
+                    r_cost = self.budget.record_llm_usage(
+                        self.settings,
+                        challenge_id=challenge.challenge_id,
+                        tier="pro",
+                        prompt_tokens=r_resp.usage.prompt_tokens,
+                        cached_tokens=r_resp.usage.cached_tokens,
+                        completion_tokens=r_resp.usage.completion_tokens,
+                        usage_known=r_resp.usage_known,
+                        cache_known=r_resp.cache_known,
+                        role="reasoner",
+                        model=r_resp.model,
+                    )
+                parsed_dec = _extract_json_dict(r_resp.content)
+                if parsed_dec is not None:
+                    decision = ReasonerDecision.model_validate(parsed_dec)
+                    reasoner_raw_ok = True
+                    state.consecutive_reasoner_errors = 0
+                else:
+                    state.consecutive_reasoner_errors += 1
+                self.logger.log_event(
+                    "cairn_reasoner",
+                    challenge_id=challenge.challenge_id,
+                    model=r_resp.model,
+                    tier="pro",
+                    usage={"cost_usd": r_cost if r_resp.usage_known else None},
+                    data={
+                        "round": state.cairn_round,
+                        "parsed_ok": reasoner_raw_ok,
+                        "intents": [t.intent_id for t in decision.intents],
+                        "fallback_deep_pro": decision.fallback_deep_pro,
+                        "unlock_hint": decision.unlock_hint,
+                        "reason_note": decision.reason_note[:160],
+                    },
+                )
+            except Exception as exc:
+                state.consecutive_reasoner_errors += 1
+                self.logger.log_event(
+                    "cairn_reasoner_error",
+                    challenge_id=challenge.challenge_id,
+                    data={"error": f"{type(exc).__name__}: {str(exc)[:200]}"},
+                )
+
+            if state.consecutive_reasoner_errors >= 3 or decision.stop_challenge:
+                await self._release_instance(state, reset_messages=True)
+                self._save_checkpoint(state)
+                return SolveOutcome(
+                    challenge_id=challenge.challenge_id,
+                    solved=False,
+                    status="circuit_broken",
+                    steps_executed=steps_executed_ref[0],
+                    chap_epochs=state.chap_epoch,
+                    reason=(
+                        decision.reason_note
+                        or f"reasoner_stopped_or_failed (errors={state.consecutive_reasoner_errors})"
+                    ),
+                    blackboard=state.blackboard,
+                )
+
+            # Handle Pro-approved HintChest unlock (never delegated to concurrent Flash workers)
+            if decision.unlock_hint and hint_eligible and hint_ctx is not None:
+                approved, _ = await self._maybe_evaluate_hint(
+                    challenge=challenge, state=state, phase=phase, pro_approved=True
+                )
+                if approved:
+                    hint_text = await self.adapter.unlock_hint(challenge.challenge_id)
+                    if hint_text and hint_text not in state.blackboard.unlocked_hints:
+                        state.blackboard.unlocked_hints.append(hint_text)
+                    self.logger.log_event(
+                        "hint_unlocked_by_reasoner",
+                        challenge_id=challenge.challenge_id,
+                        data={"round": state.cairn_round},
+                    )
+
+            if (pre_verdict.contradictions or pre_verdict.stale_refs) and not decision.reason_note.strip():
+                decision.reason_note = "AdvisorReview flagged contradictions/stale_refs; pivoting to verify."
+            state.last_reason_note = decision.reason_note[:240]
+
+            verified_before = len(state.blackboard.verified_only())
+            exploited_before = sum(
+                1 for n in state.blackboard.attack_surface.values() if n.status == "exploited"
+            )
+            flags_before = len(state.blackboard.discovered_flags)
+            round_observations: list[IntentObservation] = []
+
+            # Optional single bounded Pro Deep-Step degradation when Reasoner requests it
+            if decision.fallback_deep_pro and decision.deep_pro_goal.strip():
+                deep_cap = min(4, max(1, remaining_steps))
+                deep_msgs = build_epoch_initial_messages(
+                    system_prompt=self.system_prompt,
+                    challenge=challenge,
+                    skill_content=skill_content,
+                    blackboard_snapshot=state.blackboard.to_snapshot_markdown(),
+                    experiences_md=experiences_md,
+                    handoff_summary=f"## Deep Pro Task\nGoal: {decision.deep_pro_goal}\nReason: {decision.reason_note}",
+                )
+                self.logger.log_event(
+                    "cairn_deep_pro_window",
+                    challenge_id=challenge.challenge_id,
+                    tier="pro",
+                    data={"round": state.cairn_round, "goal": decision.deep_pro_goal[:160]},
+                )
+                solved_deep, deep_status, deep_reason = await self._run_react_window(
+                    challenge=challenge,
+                    state=state,
+                    tier="pro",
+                    role="solver",
+                    messages=deep_msgs,
+                    max_steps=deep_cap,
+                    round_deadline=round_deadline,
+                    phase=phase,
+                    global_step_limit=global_step_limit,
+                    scope_key=f"{scope_key}:deep",
+                    ctx=ctx,
+                    steps_executed_ref=steps_executed_ref,
+                )
+                if solved_deep:
+                    state.solved = True
+                    await self._release_instance(state, reset_messages=False)
+                    self._save_checkpoint(state)
+                    return SolveOutcome(
+                        challenge_id=challenge.challenge_id,
+                        solved=True,
+                        status="solved",
+                        steps_executed=steps_executed_ref[0],
+                        chap_epochs=state.chap_epoch,
+                        reason=deep_reason,
+                        blackboard=state.blackboard,
+                    )
+            else:
+                # Deterministic fallback intents when Reasoner output lacked valid tickets
+                ruled_items_list = [r.item for r in state.blackboard.ruled_out[-20:]]
+                tickets = list(decision.intents[: self.settings.budget.max_intent_workers])
+                if not tickets:
+                    untested = [
+                        n for n in state.blackboard.attack_surface.values() if n.status in ("untested", "probing")
+                    ]
+                    if untested:
+                        for idx_n, node in enumerate(untested[: self.settings.budget.max_intent_workers], 1):
+                            tickets.append(
+                                IntentTicket(
+                                    intent_id=f"fallback_s{idx_n}",
+                                    goal=f"Probe and verify security boundary on {node.target}",
+                                    target_surface=node.target,
+                                    avoid_list=ruled_items_list,
+                                    max_steps=min(5, self.settings.budget.intent_worker_max_steps),
+                                )
+                            )
+                    else:
+                        tickets.append(
+                            IntentTicket(
+                                intent_id="fallback_primary",
+                                goal="Explore primary challenge surface, find vulnerabilities or flag.",
+                                target_surface=challenge.target_url or "/",
+                                avoid_list=ruled_items_list,
+                                max_steps=min(5, self.settings.budget.intent_worker_max_steps),
+                            )
+                        )
+                else:
+                    for tk in tickets:
+                        merged_avoid = list(dict.fromkeys([*tk.avoid_list, *ruled_items_list]))
+                        tk.avoid_list = merged_avoid
+                        tk.max_steps = max(1, min(tk.max_steps, self.settings.budget.intent_worker_max_steps))
+
+                # Phase 3: Concurrent Stateless Flash IntentWorkers via asyncio.gather
+                self.logger.log_event(
+                    "cairn_explore_dispatch",
+                    challenge_id=challenge.challenge_id,
+                    data={"round": state.cairn_round, "workers": [t.intent_id for t in tickets]},
+                )
+                raw_results = await asyncio.gather(
+                    *(
+                        self.intent_worker.run_intent(
+                            challenge=challenge,
+                            skill_content=skill_content,
+                            ticket=tk,
+                            generation=state.instance_generation,
+                            cairn_round=state.cairn_round,
+                            deadline_mono=round_deadline,
+                            log_dir=self.settings.logs_dir,
+                        )
+                        for tk in tickets
+                    ),
+                    return_exceptions=True,
+                )
+                for tk, res_item in zip(tickets, raw_results):
+                    if isinstance(res_item, BaseException):
+                        round_observations.append(
+                            IntentObservation(
+                                intent_id=tk.intent_id,
+                                ok=False,
+                                status="inconclusive",
+                                conclusion=f"Worker exception: {type(res_item).__name__}: {res_item}",
+                            )
+                        )
+                    else:
+                        round_observations.append(res_item)
+
+            # Phase 4: Conclude & Verification Gate
+            max_worker_steps = max((o.steps_used for o in round_observations), default=0)
+            if max_worker_steps > 0:
+                state.global_step += max_worker_steps
+                steps_executed_ref[0] += max_worker_steps
+                self.budget.get_challenge_stats(challenge.challenge_id).steps_used += max(0, max_worker_steps - 1)
+
+            claims_for_store: list[dict[str, Any]] = []
+            candidate_flags: list[tuple[str, IntentObservation]] = []
+
+            for obs in round_observations:
+                if obs.full_log_path:
+                    state.blackboard.add_artifact(obs.full_log_path)
+                for f_dict in obs.discovered_facts:
+                    stmt = str(f_dict.get("statement", "")).strip()
+                    if not stmt:
+                        continue
+                    ev = str(f_dict.get("evidence", "")).strip()
+                    refs = [str(r).strip() for r in (f_dict.get("evidence_refs") or []) if str(r).strip()]
+                    # STRICT GATE: Never promote candidate -> verified without genuine runtime tool evidence_refs
+                    has_verified_proof = bool(refs and ev)
+                    claim_state: Literal["verified", "candidate"] = "verified" if has_verified_proof else "candidate"
+                    state.blackboard.add_fact(
+                        stmt,
+                        evidence=ev or f"worker:{obs.intent_id}",
+                        evidence_refs=refs,
+                        step=state.global_step,
+                        state=claim_state,
+                    )
+                    claims_for_store.append(
+                        {
+                            "claim_id": f"w_{obs.intent_id}_{len(claims_for_store) + 1}",
+                            "statement": stmt,
+                            "evidence_refs": refs,
+                            "evidence_text": ev or f"worker:{obs.intent_id}",
+                            "state": claim_state,
+                            "source_step": state.global_step,
+                        }
+                    )
+                for cred in obs.discovered_credentials:
+                    c_stmt = f"Credential observed ({obs.intent_id}): {cred}"
+                    has_ref = bool(obs.evidence_refs)
+                    c_state: Literal["verified", "candidate"] = "verified" if has_ref else "candidate"
+                    state.blackboard.add_fact(
+                        c_stmt,
+                        evidence=f"worker={obs.intent_id}",
+                        evidence_refs=obs.evidence_refs[:3] if has_ref else [],
+                        step=state.global_step,
+                        state=c_state,
+                    )
+                for surf in obs.new_surfaces:
+                    tgt = surf.get("target", "").strip()
+                    if tgt:
+                        st_raw = surf.get("status", "probing")
+                        st_val = st_raw if st_raw in ("untested", "probing", "exploited", "dead") else "probing"
+                        state.blackboard.upsert_target(
+                            tgt,
+                            surface_type=surf.get("surface_type", "endpoint"),
+                            target=tgt,
+                            status=st_val,  # type: ignore[arg-type]
+                            notes=surf.get("notes", ""),
+                            step=state.global_step,
+                        )
+                for dead in obs.ruled_out_paths:
+                    item = dead.get("item", "").strip()
+                    if item:
+                        state.blackboard.rule_out(
+                            item,
+                            reason=dead.get("reason", "confirmed dead end"),
+                            step=state.global_step,
+                        )
+                for fl in obs.candidate_flags:
+                    if fl and fl not in state.blackboard.discovered_flags:
+                        candidate_flags.append((fl, obs))
+
+            # Pre-commit AdvisorReview contradiction & missing-ref guard
+            post_verdict = self.advisor.review(
+                state.blackboard,
+                current_step=state.global_step,
+                enabled=self.settings.enable_advisor_review,
+            )
+            if post_verdict.contradictions:
+                ruled_lower = {r.item.strip().lower() for r in state.blackboard.ruled_out}
+                for f_entry in state.blackboard.verified_facts:
+                    s_low = f_entry.statement.strip().lower()
+                    if any(ri and (ri == s_low or (len(ri) >= 6 and ri in s_low)) for ri in ruled_lower):
+                        f_entry.state = "disputed"
+                        for cs in claims_for_store:
+                            if cs["statement"].strip().lower() == s_low:
+                                cs["state"] = "disputed"
+
+            if self.evidence_store is not None and claims_for_store:
+                self.evidence_store.commit_handoff_transaction(
+                    scope_key=f"{scope_key}:cairn:r{state.cairn_round}",
+                    epoch=state.cairn_round,
+                    from_seq=max(0, state.global_step - max_worker_steps - 1),
+                    through_seq=state.global_step,
+                    schema_version="cairn.v0.4",
+                    source_digest=post_verdict.snapshot_digest,
+                    confirmed_ids=[c["claim_id"] for c in claims_for_store if c["state"] == "verified"],
+                    disputed_ids=[c["claim_id"] for c in claims_for_store if c["state"] == "disputed"],
+                    missing_refs=list(post_verdict.missing_refs),
+                    summary_text=f"Cairn round {state.cairn_round}: {state.last_reason_note}",
+                    claims=claims_for_store,
+                )
+
+            # Verification Gate before submitting candidate flags
+            seen_flags_this_round: set[str] = set()
+            for fl, obs in candidate_flags:
+                if fl in seen_flags_this_round or fl in state.blackboard.discovered_flags:
+                    continue
+                seen_flags_this_round.add(fl)
+                if not await self._verify_flag_candidate(challenge=challenge, flag_str=fl, obs=obs):
+                    state.blackboard.add_fact(
+                        f"Unverified flag candidate rejected by gate: {fl}",
+                        evidence="No literal match in real tool output logs",
+                        step=state.global_step,
+                        state="candidate",
+                    )
+                    continue
+                sub_res = await self.adapter.submit_answer(challenge.challenge_id, fl)
+                self.logger.log_event(
+                    "flag_submit",
+                    challenge_id=challenge.challenge_id,
+                    data={
+                        "accepted": sub_res.accepted,
+                        "completed": sub_res.challenge_completed,
+                        "score_delta": sub_res.score_delta,
+                        "msg": sub_res.message[:120],
+                    },
+                )
+                if sub_res.accepted:
+                    state.blackboard.add_flag(fl, step=state.global_step)
+                    state.blackboard.add_fact(
+                        f"Accepted flag: {fl}",
+                        evidence=sub_res.message,
+                        evidence_refs=[f"platform_submit:{challenge.challenge_id}", *obs.evidence_refs[:2]],
+                        step=state.global_step,
+                        state="verified",
+                    )
+                    if sub_res.challenge_completed:
+                        state.solved = True
+                        await self._release_instance(state, reset_messages=False)
+                        self._save_checkpoint(state)
+                        self.logger.log_event(
+                            "challenge_solved",
+                            challenge_id=challenge.challenge_id,
+                            data={
+                                "global_step": state.global_step,
+                                "cairn_round": state.cairn_round,
+                                "flags_collected": state.blackboard.discovered_flags,
+                            },
+                        )
+                        return SolveOutcome(
+                            challenge_id=challenge.challenge_id,
+                            solved=True,
+                            status="solved",
+                            steps_executed=steps_executed_ref[0],
+                            chap_epochs=state.chap_epoch,
+                            reason=sub_res.message,
+                            blackboard=state.blackboard,
+                        )
+                else:
+                    state.blackboard.rule_out(
+                        f"flag_candidate:{fl}",
+                        reason=f"Rejected by platform: {sub_res.message[:120]}",
+                        step=state.global_step,
+                    )
+
+            # Dirty-state cleanup for completed worker round (preserve challenge-level Blackboard only)
+            round_scope_prefix = f"{challenge.challenge_id}::gen={state.instance_generation}::r{state.cairn_round}"
+            for registry in (self.registry, self.intent_worker.registry):
+                for t_name in registry.list_names():
+                    tobj = registry.get(t_name)
+                    if hasattr(tobj, "clear_scope") and callable(getattr(tobj, "clear_scope")):
+                        tobj.clear_scope(round_scope_prefix)
+            await terminate_scope_subprocesses(round_scope_prefix)
+
+            made_progress = (
+                len(state.blackboard.verified_only()) > verified_before
+                or sum(1 for n in state.blackboard.attack_surface.values() if n.status == "exploited") > exploited_before
+                or len(state.blackboard.discovered_flags) > flags_before
+                or ctx.blackboard_progressed
+            )
+            self.budget.record_step(
+                challenge.challenge_id,
+                made_progress=made_progress,
+                step_elapsed_sec=max(0.001, time.monotonic() - round_t0),
+            )
+            if made_progress:
+                state.stagnant_rounds = 0
+            else:
+                state.stagnant_rounds += 1
+            self._save_checkpoint(state)
+
+            if state.stagnant_rounds >= 5:
+                await self._release_instance(state, reset_messages=True)
+                self._save_checkpoint(state)
+                return SolveOutcome(
+                    challenge_id=challenge.challenge_id,
+                    solved=False,
+                    status="circuit_broken",
+                    steps_executed=steps_executed_ref[0],
+                    chap_epochs=state.chap_epoch,
+                    reason="cairn_stagnant_rounds_exhausted",
+                    blackboard=state.blackboard,
+                )
+
+    async def _solve_react_in_scope(
+        self,
+        *,
+        challenge: ChallengeSpec,
+        state: ChallengeCheckpoint,
+        phase: SchedulePhase,
+        max_steps_this_slice: int | None,
+        global_step_limit: int | None,
+        scope_key: str,
+        ctx: _SolverRuntimeContext,
+    ) -> SolveOutcome:
+        challenge = self._bind_tools_in_scope(challenge, state)
 
         if len(state.messages) < 2 or state.messages[0].get("content") != self.system_prompt:
             state.messages = self._build_fresh_epoch_messages(
                 challenge, state.blackboard, state.current_handoff_summary
             )
 
+        ctx.challenge_id = challenge.challenge_id
+        ctx.blackboard = state.blackboard
+        ctx.solved_result = None
         self._ctx.challenge_id = challenge.challenge_id
         self._ctx.blackboard = state.blackboard
-        self._ctx.solved_result = None
 
         steps_this_slice = 0
         tool_schemas = self.registry.openai_schemas()
@@ -644,8 +1633,8 @@ class SolverLoop:
             state.global_step += 1
             state.steps_in_epoch += 1
             steps_this_slice += 1
-            self._ctx.current_step = state.global_step
-            self._ctx.blackboard_progressed = False
+            ctx.current_step = state.global_step
+            ctx.blackboard_progressed = False
 
             # Route first turn of a brand new challenge on Pro, then hand off routine turns to Fast
             tier_to_use: Literal["fast", "pro"] = state.active_tier
@@ -814,8 +1803,8 @@ class SolverLoop:
                     tail_text += f"\n[Human Guidance]: {injected_msg}"
                 state.messages.append({"role": "user", "content": tail_text})
 
-            if self._ctx.blackboard_progressed or (
-                self._ctx.solved_result is not None and self._ctx.solved_result.accepted
+            if ctx.blackboard_progressed or (
+                ctx.solved_result is not None and ctx.solved_result.accepted
             ):
                 made_progress = True
 
@@ -827,7 +1816,7 @@ class SolverLoop:
             )
 
             # Check if ALL flags for this challenge are completed
-            if self._ctx.solved_result is not None and self._ctx.solved_result.challenge_completed:
+            if ctx.solved_result is not None and ctx.solved_result.challenge_completed:
                 state.solved = True
                 await self._release_instance(state, reset_messages=False)
                 self._save_checkpoint(state)
@@ -846,10 +1835,10 @@ class SolverLoop:
                     status="solved",
                     steps_executed=steps_this_slice,
                     chap_epochs=state.chap_epoch,
-                    reason=self._ctx.solved_result.message,
+                    reason=ctx.solved_result.message,
                     blackboard=state.blackboard,
                 )
-            self._ctx.solved_result = None
+            ctx.solved_result = None
 
             # Escalation & repeated-error circuit breaker
             if step_had_error:

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import json
 import time
 from pathlib import Path
 from typing import Any, Literal
@@ -10,13 +12,16 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from config.settings import Settings
+from tihu_agent.adapters.base import ChallengeSpec
 from tihu_agent.core.budget import BudgetTracker
-from tihu_agent.core.llm_router import LLMRouter, ModelTier
+from tihu_agent.core.llm_router import LLMRouter, ModelTier, _extract_json_dict
 from tihu_agent.tools.base import (
     MAX_TOOL_SUMMARY_CHARS,
     BaseTool,
     ToolRegistry,
     ToolResult,
+    scoped_tool_context,
+    terminate_scope_subprocesses,
     truncate_output,
 )
 from tihu_agent.utils.logger import TraceLogger
@@ -371,4 +376,496 @@ class SubagentTool(BaseTool):
             full_log_path=res.full_log_path or full_log,
             truncated=truncated,
             error=None if res.ok else res.status,
+        )
+
+
+INTENT_WORKER_SYSTEM_PROMPT = (
+    "You are a stateless, short-horizon IntentWorker in Tihu-Agent. "
+    "Investigate strictly the assigned IntentTicket using provided tools. "
+    "Never repeat ruled-out paths, cite only observed tool outputs, "
+    "and converge via submit_observation or structured JSON as soon as credentials, flags, or dead ends are confirmed."
+)
+
+
+class IntentTicket(BaseModel):
+    """Orthogonal exploration work order issued by the Pro Reasoner."""
+
+    intent_id: str
+    goal: str
+    target_surface: str = ""
+    constraints: list[str] = Field(default_factory=list)
+    avoid_list: list[str] = Field(default_factory=list)
+    max_steps: int = 7
+
+
+class IntentObservation(BaseModel):
+    """Structured delta returned by an IntentWorker to Phase 4 Conclude & Verification Gate."""
+
+    intent_id: str
+    ok: bool = True
+    status: SubagentStatus = "completed"
+    conclusion: str = ""
+    discovered_facts: list[dict[str, Any]] = Field(default_factory=list)
+    discovered_credentials: list[str] = Field(default_factory=list)
+    new_surfaces: list[dict[str, str]] = Field(default_factory=list)
+    ruled_out_paths: list[dict[str, str]] = Field(default_factory=list)
+    candidate_flags: list[str] = Field(default_factory=list)
+    evidence_refs: list[str] = Field(default_factory=list)
+    observed_tool_snippets: list[str] = Field(default_factory=list)
+    steps_used: int = 0
+    tool_calls_count: int = 0
+    cost_usd: float = 0.0
+    repeated_error_pruned: bool = False
+    full_log_path: str | None = None
+
+
+class _ObservationBuffer:
+    def __init__(self) -> None:
+        self.submitted: bool = False
+        self.should_stop_early: bool = False
+        self.summary: str = ""
+        self.discovered_facts: list[dict[str, Any]] = []
+        self.discovered_credentials: list[str] = []
+        self.new_surfaces: list[dict[str, str]] = []
+        self.ruled_out_paths: list[dict[str, str]] = []
+        self.candidate_flags: list[str] = []
+
+
+_ACTIVE_OBS_BUF: contextvars.ContextVar[_ObservationBuffer | None] = contextvars.ContextVar(
+    "tihu_intent_obs_buf", default=None
+)
+
+
+class SubmitObservationTool(BaseTool):
+    """ContextVar-isolated structured observation submission tool for concurrent IntentWorkers."""
+
+    name = "submit_observation"
+    default_timeout_sec = 5.0
+    description = (
+        "Report structured findings, verified credentials, new attack surfaces, ruled-out dead ends, "
+        "or candidate flags back to the main verifier and conclude this branch early."
+    )
+    parameters_schema = {
+        "type": "object",
+        "properties": {
+            "summary": {"type": "string", "description": "Concise factual summary of findings."},
+            "discovered_facts": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "statement": {"type": "string"},
+                        "evidence": {"type": "string"},
+                    },
+                    "required": ["statement"],
+                },
+            },
+            "discovered_credentials": {"type": "array", "items": {"type": "string"}},
+            "new_surfaces": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "target": {"type": "string"},
+                        "surface_type": {"type": "string"},
+                        "status": {"type": "string"},
+                        "notes": {"type": "string"},
+                    },
+                    "required": ["target"],
+                },
+            },
+            "ruled_out_paths": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "item": {"type": "string"},
+                        "reason": {"type": "string"},
+                    },
+                    "required": ["item"],
+                },
+            },
+            "candidate_flags": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["summary"],
+        "additionalProperties": False,
+    }
+
+    async def execute(self, *, log_dir: Path | None = None, **kwargs: Any) -> ToolResult:
+        buf = _ACTIVE_OBS_BUF.get()
+        if buf is None:
+            return ToolResult(ok=False, summary="No active observation buffer in ContextVar.", error="no_buffer")
+        buf.submitted = True
+        buf.summary = str(kwargs.get("summary", "")).strip()
+        for item in kwargs.get("discovered_facts") or []:
+            if isinstance(item, dict) and str(item.get("statement", "")).strip():
+                buf.discovered_facts.append(
+                    {
+                        "statement": str(item["statement"]).strip(),
+                        "evidence": str(item.get("evidence", "")).strip(),
+                    }
+                )
+        for cred in kwargs.get("discovered_credentials") or []:
+            c_str = str(cred).strip()
+            if c_str and c_str not in buf.discovered_credentials:
+                buf.discovered_credentials.append(c_str)
+        for surf in kwargs.get("new_surfaces") or []:
+            if isinstance(surf, dict) and str(surf.get("target", "")).strip():
+                buf.new_surfaces.append(
+                    {
+                        "target": str(surf["target"]).strip(),
+                        "surface_type": str(surf.get("surface_type", "endpoint") or "endpoint"),
+                        "status": str(surf.get("status", "probing") or "probing"),
+                        "notes": str(surf.get("notes", "")),
+                    }
+                )
+        for dead in kwargs.get("ruled_out_paths") or []:
+            if isinstance(dead, dict) and str(dead.get("item", "")).strip():
+                buf.ruled_out_paths.append(
+                    {
+                        "item": str(dead["item"]).strip(),
+                        "reason": str(dead.get("reason", "confirmed dead end")).strip(),
+                    }
+                )
+        for fl in kwargs.get("candidate_flags") or []:
+            f_str = str(fl).strip()
+            if f_str and f_str not in buf.candidate_flags:
+                buf.candidate_flags.append(f_str)
+        if buf.candidate_flags or buf.discovered_credentials:
+            buf.should_stop_early = True
+        return ToolResult(
+            ok=True,
+            summary=(
+                f"Observation captured (facts={len(buf.discovered_facts)}, "
+                f"creds={len(buf.discovered_credentials)}, flags={len(buf.candidate_flags)})."
+            ),
+        )
+
+
+def _load_intent_worker_system_prompt(prompts_dir: Path) -> str:
+    path = Path(prompts_dir) / "intent_worker.md"
+    if path.exists():
+        text = path.read_text(encoding="utf-8").strip()
+        if text:
+            return text
+    return INTENT_WORKER_SYSTEM_PROMPT
+
+
+class IntentWorker:
+    """Stateless, short-horizon Flash worker isolated by ContextVar per (challenge, gen, round, intent)."""
+
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        llm_router: LLMRouter,
+        tools: list[BaseTool],
+        budget: BudgetTracker | None = None,
+        logger: TraceLogger | None = None,
+    ) -> None:
+        self.settings = settings
+        self.llm_router = llm_router
+        self.budget = budget or BudgetTracker()
+        self.logger = logger
+        self.system_prompt = _load_intent_worker_system_prompt(settings.prompts_dir)
+        self.registry = ToolRegistry()
+        for t in tools:
+            if t.name in ("submit_flag", "run_subagent"):
+                continue
+            self.registry.register(t)
+        if self.registry.get("submit_observation") is None:
+            self.registry.register(SubmitObservationTool())
+        self.registry.freeze_schemas()
+
+    async def run_intent(
+        self,
+        *,
+        challenge: ChallengeSpec,
+        skill_content: str,
+        ticket: IntentTicket,
+        generation: int = 1,
+        cairn_round: int = 1,
+        deadline_mono: float | None = None,
+        log_dir: Path | None = None,
+    ) -> IntentObservation:
+        """Execute a bounded stateless exploration branch inside an isolated ContextVar scope."""
+        max_steps_cap = max(1, min(int(ticket.max_steps), int(self.settings.budget.intent_worker_max_steps), 10))
+        worker_scope = f"{challenge.challenge_id}::gen={generation}::r{cairn_round}::w={ticket.intent_id}"
+        scope_key = f"{self.budget.run_clock.run_id}:{worker_scope}"
+
+        sections: list[str] = []
+        if skill_content.strip():
+            sections.append(f"## Domain Skill Guide ({challenge.category})\n{skill_content.strip()}")
+        conn_info = challenge.metadata.get("connection_info")
+        conn_line = f"\n- Connection Info: {json.dumps(conn_info, ensure_ascii=False)}" if conn_info else ""
+        sections.append(
+            f"## Challenge Brief\n"
+            f"- ID: `{challenge.challenge_id}`\n"
+            f"- Title: {challenge.title}\n"
+            f"- Category: `{challenge.category}`\n"
+            f"- Target URL: {challenge.target_url or 'N/A'}{conn_line}"
+        )
+        constraints_txt = "\n".join(f"  - {c}" for c in ticket.constraints) if ticket.constraints else "  - Keep strictly within target scope."
+        avoid_txt = "\n".join(f"  - {a}" for a in ticket.avoid_list[:20]) if ticket.avoid_list else "  - (none)"
+        sections.append(
+            f"## Intent Ticket\n"
+            f"- intent_id: `{ticket.intent_id}`\n"
+            f"- target_surface: `{ticket.target_surface or 'general'}`\n"
+            f"- goal: {ticket.goal}\n"
+            f"- max_steps: {max_steps_cap}\n"
+            f"- constraints:\n{constraints_txt}\n"
+            f"- avoid_list (DO NOT RETRY):\n{avoid_txt}"
+        )
+
+        # Static messages[0] + skill-first messages[1] for Prefix Caching invariance across concurrent workers
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": self.system_prompt},
+            {"role": "user", "content": "\n\n".join(sections)},
+        ]
+        tool_schemas = self.registry.openai_schemas()
+
+        obs_buf = _ObservationBuffer()
+        token_buf = _ACTIVE_OBS_BUF.set(obs_buf)
+        steps_used = 0
+        tool_calls_count = 0
+        total_cost = 0.0
+        last_text = ""
+        real_evidence_refs: list[str] = []
+        tool_snippets: list[str] = []
+        error_streak = 0
+        last_error_sig: str | None = None
+        pruned_for_error = False
+        final_status: SubagentStatus = "completed"
+        final_ok = True
+
+        try:
+            with scoped_tool_context(worker_scope):
+                for step in range(1, max_steps_cap + 1):
+                    if deadline_mono is not None and (deadline_mono - time.monotonic()) <= 1.5:
+                        final_status = "timeout"
+                        final_ok = False
+                        break
+                    can_go, _ = self.budget.can_continue_challenge(
+                        challenge.challenge_id, self.settings.budget
+                    )
+                    if not can_go:
+                        final_status = "budget_exhausted"
+                        final_ok = False
+                        break
+
+                    steps_used = step
+                    resp = await self.llm_router.chat(
+                        tier="fast",
+                        messages=messages,
+                        tools=tool_schemas,
+                        record_payload=False,
+                        scope_key=scope_key,
+                        role="intent_worker",
+                    )
+                    call_cost = 0.0
+                    if resp.receipts:
+                        for rec in resp.receipts:
+                            _, c_delta = self.budget.record_receipt(
+                                self.settings, rec, challenge_id=challenge.challenge_id, tier="fast"
+                            )
+                            if c_delta is not None:
+                                call_cost = round(call_cost + c_delta, 8)
+                    else:
+                        call_cost = self.budget.record_llm_usage(
+                            self.settings,
+                            challenge_id=challenge.challenge_id,
+                            tier="fast",
+                            prompt_tokens=resp.usage.prompt_tokens,
+                            cached_tokens=resp.usage.cached_tokens,
+                            completion_tokens=resp.usage.completion_tokens,
+                            usage_known=resp.usage_known,
+                            cache_known=resp.cache_known,
+                            role="intent_worker",
+                            model=resp.model,
+                        )
+                    total_cost = round(total_cost + call_cost, 8)
+                    if self.logger is not None:
+                        self.logger.log_event(
+                            "intent_worker_llm_call",
+                            challenge_id=challenge.challenge_id,
+                            model=resp.model,
+                            tier="fast",
+                            data={
+                                "intent_id": ticket.intent_id,
+                                "round": cairn_round,
+                                "step": step,
+                                "tools": [tc.name for tc in resp.tool_calls],
+                            },
+                        )
+
+                    messages.append(resp.raw_assistant_message)
+                    current_text = (resp.content or "").strip()
+                    if current_text:
+                        last_text = current_text
+
+                    if not resp.tool_calls:
+                        parsed = _extract_json_dict(current_text) if current_text else None
+                        if parsed is not None:
+                            if not obs_buf.summary and parsed.get("summary"):
+                                obs_buf.summary = str(parsed["summary"]).strip()
+                            for f_item in parsed.get("discovered_facts") or []:
+                                if isinstance(f_item, dict) and f_item.get("statement"):
+                                    obs_buf.discovered_facts.append(
+                                        {
+                                            "statement": str(f_item["statement"]).strip(),
+                                            "evidence": str(f_item.get("evidence", "")).strip(),
+                                        }
+                                    )
+                            for cred in parsed.get("discovered_credentials") or []:
+                                c_s = str(cred).strip()
+                                if c_s and c_s not in obs_buf.discovered_credentials:
+                                    obs_buf.discovered_credentials.append(c_s)
+                            for surf in parsed.get("new_surfaces") or []:
+                                if isinstance(surf, dict) and surf.get("target"):
+                                    obs_buf.new_surfaces.append(
+                                        {
+                                            "target": str(surf["target"]).strip(),
+                                            "surface_type": str(surf.get("surface_type", "endpoint")),
+                                            "status": str(surf.get("status", "probing")),
+                                            "notes": str(surf.get("notes", "")),
+                                        }
+                                    )
+                            for dead in parsed.get("ruled_out_paths") or []:
+                                if isinstance(dead, dict) and dead.get("item"):
+                                    obs_buf.ruled_out_paths.append(
+                                        {
+                                            "item": str(dead["item"]).strip(),
+                                            "reason": str(dead.get("reason", "dead end")).strip(),
+                                        }
+                                    )
+                            for fl in parsed.get("candidate_flags") or []:
+                                fl_s = str(fl).strip()
+                                if fl_s and fl_s not in obs_buf.candidate_flags:
+                                    obs_buf.candidate_flags.append(fl_s)
+                        elif not current_text and not obs_buf.submitted:
+                            final_status = "inconclusive"
+                            final_ok = False
+                        break
+
+                    step_had_err = False
+                    step_err_sig: str | None = None
+                    for idx, tc in enumerate(resp.tool_calls):
+                        tool_calls_count += 1
+                        tool = self.registry.get(tc.name)
+                        if tool is None:
+                            res = ToolResult(
+                                ok=False,
+                                summary=f"Tool '{tc.name}' is not allowed in IntentWorker.",
+                                error="tool_not_allowed",
+                            )
+                        else:
+                            exec_kwargs = dict(tc.arguments)
+                            if deadline_mono is not None:
+                                rem = max(0.5, deadline_mono - time.monotonic())
+                                exec_kwargs.setdefault("timeout_sec", rem)
+                            res = await tool.safe_execute(
+                                log_dir=log_dir or self.settings.logs_dir,
+                                **exec_kwargs,
+                            )
+
+                        if tc.name not in ("submit_observation", "query_ledger"):
+                            if res.full_log_path:
+                                real_evidence_refs.append(f"log:{res.full_log_path}")
+                            if res.ok:
+                                real_evidence_refs.append(f"tool:{tc.name}:w={ticket.intent_id}:s{step}")
+                            if res.summary:
+                                tool_snippets.append(res.summary[:1500])
+
+                        if not res.ok:
+                            step_had_err = True
+                            step_err_sig = f"{tc.name}:{res.error or res.summary[:80]}"
+
+                        content = res.summary
+                        if res.full_log_path and res.full_log_path not in content:
+                            content += f"\n[full_log_path={res.full_log_path}]"
+                        if idx == len(resp.tool_calls) - 1:
+                            content += f"\n[IntentWorker {ticket.intent_id} step {step}/{max_steps_cap}]"
+                        messages.append({"role": "tool", "tool_call_id": tc.id, "content": content})
+
+                    if obs_buf.should_stop_early:
+                        break
+
+                    if step_had_err:
+                        if step_err_sig == last_error_sig:
+                            error_streak += 1
+                        else:
+                            error_streak = 1
+                            last_error_sig = step_err_sig
+                        if error_streak >= max(2, self.settings.budget.repeat_error_threshold):
+                            pruned_for_error = True
+                            obs_buf.ruled_out_paths.append(
+                                {
+                                    "item": ticket.target_surface or ticket.goal[:80],
+                                    "reason": f"pruned after repeated error: {last_error_sig}",
+                                }
+                            )
+                            final_status = "inconclusive"
+                            final_ok = False
+                            break
+                    else:
+                        error_streak = 0
+                        last_error_sig = None
+
+                if (
+                    final_status == "completed"
+                    and steps_used >= max_steps_cap
+                    and not obs_buf.submitted
+                    and not obs_buf.candidate_flags
+                    and not obs_buf.discovered_facts
+                ):
+                    final_status = "inconclusive"
+                    final_ok = bool(real_evidence_refs)
+
+        except asyncio.CancelledError:
+            final_status = "cancelled"
+            final_ok = False
+        finally:
+            _ACTIVE_OBS_BUF.reset(token_buf)
+            await terminate_scope_subprocesses(worker_scope)
+
+        conclusion_raw = obs_buf.summary or last_text or "(no textual conclusion)"
+        conc_summary, _, full_log = truncate_output(
+            conclusion_raw,
+            max_chars=MAX_TOOL_SUMMARY_CHARS,
+            log_dir=log_dir or self.settings.logs_dir,
+            tool_name=f"worker_{ticket.intent_id}",
+        )
+        dedup_refs = list(dict.fromkeys(real_evidence_refs))
+        # Gate: Attach real runtime tool evidence_refs to facts ONLY if real tools executed!
+        gated_facts: list[dict[str, Any]] = []
+        for f_item in obs_buf.discovered_facts:
+            stmt = str(f_item.get("statement", "")).strip()
+            if not stmt:
+                continue
+            ev_txt = str(f_item.get("evidence", "")).strip()
+            gated_facts.append(
+                {
+                    "statement": stmt,
+                    "evidence": ev_txt,
+                    "evidence_refs": list(dedup_refs[:5]) if (dedup_refs and ev_txt) else [],
+                }
+            )
+
+        return IntentObservation(
+            intent_id=ticket.intent_id,
+            ok=final_ok,
+            status=final_status,
+            conclusion=conc_summary,
+            discovered_facts=gated_facts,
+            discovered_credentials=obs_buf.discovered_credentials,
+            new_surfaces=obs_buf.new_surfaces,
+            ruled_out_paths=obs_buf.ruled_out_paths,
+            candidate_flags=obs_buf.candidate_flags,
+            evidence_refs=dedup_refs,
+            observed_tool_snippets=tool_snippets[-10:],
+            steps_used=steps_used,
+            tool_calls_count=tool_calls_count,
+            cost_usd=total_cost,
+            repeated_error_pruned=pruned_for_error,
+            full_log_path=full_log,
         )

@@ -33,29 +33,46 @@ def _tokenize(text: str) -> set[str]:
     return tokens
 
 
-def _collect_safe_doc_files(project_root: Path) -> list[tuple[str, Path]]:
+def _collect_safe_doc_files(
+    project_root: Path,
+    kb_dir: Path | None = None,
+) -> list[tuple[str, Path]]:
     docs: list[tuple[str, Path]] = []
+    seen: set[Path] = set()
     for name in _SAFE_TOP_DOCS:
-        p = project_root / name
-        if p.is_file():
+        p = (project_root / name).resolve()
+        if p.is_file() and p not in seen:
+            seen.add(p)
             docs.append((name, p))
-    prompts_dir = project_root / "tihu_agent" / "prompts"
-    if prompts_dir.is_dir():
-        for md in sorted(prompts_dir.rglob("*.md")):
-            rel = md.relative_to(project_root).as_posix()
-            docs.append((rel, md))
+    for folder, prefix in (
+        (kb_dir or (project_root / "tihu_agent" / "kb"), "kb"),
+        (project_root / "tihu_agent" / "prompts", "prompts"),
+    ):
+        resolved_folder = Path(folder).resolve()
+        if resolved_folder.is_dir():
+            for md in sorted(resolved_folder.rglob("*.md")):
+                rmd = md.resolve()
+                if rmd in seen:
+                    continue
+                seen.add(rmd)
+                try:
+                    rel = rmd.relative_to(project_root).as_posix()
+                except ValueError:
+                    rel = f"{prefix}/{rmd.relative_to(resolved_folder).as_posix()}"
+                docs.append((rel, rmd))
     return docs
 
 
 def search_docs(
     query: str,
     *,
-    corpus_version: str = "v0.3",
+    corpus_version: str = "v0.4",
     limit: int = 5,
     project_root: Path | None = None,
+    kb_dir: Path | None = None,
     enabled: bool = True,
 ) -> list[DocSearchHit]:
-    """Search ONLY whitelisted project specs & prompt skill guides (read-only, zero secrets/traces)."""
+    """Search ONLY whitelisted specs, KB guides, and prompt guides (read-only, zero secrets/traces)."""
     if not enabled or limit <= 0:
         return []
     q_tokens = _tokenize(query)
@@ -64,7 +81,7 @@ def search_docs(
 
     root = (project_root or PROJECT_ROOT).resolve()
     hits: list[DocSearchHit] = []
-    for doc_id, path in _collect_safe_doc_files(root):
+    for doc_id, path in _collect_safe_doc_files(root, kb_dir=kb_dir):
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:

@@ -174,13 +174,15 @@ class ResourceRegistry(BaseModel):
             self.pending_reconcile.append(rec)
         return rec
 
-    def find_reclaimable_owned(self, run_id: str, *, exclude_task_id: str) -> list[ResourceRecord]:
+    def find_reclaimable_owned(
+        self, run_id: str, *, exclude_task_id: str | None = None
+    ) -> list[ResourceRecord]:
         """Return ONLY resources verifiably owned by this run_id with non-empty proof."""
         owned: list[ResourceRecord] = []
         for rec in self.records.values():
             if (
                 rec.scope.run_id == run_id
-                and rec.scope.task_id != exclude_task_id
+                and (exclude_task_id is None or rec.scope.task_id != exclude_task_id)
                 and rec.state in ("active_owned", "release_requested")
                 and bool(rec.owner_proof_ref)
             ):

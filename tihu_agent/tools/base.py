@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 from uuid import uuid4
+import weakref
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -113,6 +114,47 @@ _SENSITIVE_ENV_KEYS = frozenset(
     }
 )
 _MAX_SUBPROCESS_CAPTURE_BYTES = 4 * 1024 * 1024
+MAX_CONCURRENT_SUBPROCESSES = 8
+_LOOP_SEMAPHORES: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    weakref.WeakKeyDictionary()
+)
+_ACTIVE_PROCS_BY_SCOPE: dict[str, set[asyncio.subprocess.Process]] = {}
+
+
+def _get_subprocess_semaphore(limit: int = MAX_CONCURRENT_SUBPROCESSES) -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _LOOP_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(max(1, int(limit)))
+        _LOOP_SEMAPHORES[loop] = sem
+    return sem
+
+
+def active_subprocess_count(scope_prefix: str | None = None) -> int:
+    """Return active subprocess count globally or matching a challenge/worker scope prefix."""
+    if scope_prefix is None:
+        return sum(len(procs) for procs in _ACTIVE_PROCS_BY_SCOPE.values())
+    pref = f"{scope_prefix}::"
+    return sum(
+        len(procs)
+        for s, procs in _ACTIVE_PROCS_BY_SCOPE.items()
+        if s == scope_prefix or s.startswith(pref)
+    )
+
+
+async def terminate_scope_subprocesses(scope_prefix: str) -> int:
+    """Terminate all active subprocess trees belonging to a challenge/worker scope."""
+    pref = f"{scope_prefix}::"
+    targets: list[asyncio.subprocess.Process] = []
+    for scope_key in list(_ACTIVE_PROCS_BY_SCOPE.keys()):
+        if scope_key == scope_prefix or scope_key.startswith(pref):
+            targets.extend(list(_ACTIVE_PROCS_BY_SCOPE.pop(scope_key, set())))
+    killed = 0
+    for proc in targets:
+        if proc.returncode is None:
+            await terminate_process_tree(proc)
+            killed += 1
+    return killed
 
 
 async def run_subprocess_safe(
@@ -125,7 +167,7 @@ async def run_subprocess_safe(
     log_dir: Path | None = None,
     tool_name: str = "subprocess",
 ) -> ToolResult:
-    """Execute a subprocess with clamped hard timeout, sanitized env, process-group kill, and truncation."""
+    """Execute a subprocess with clamped hard timeout, process pool cap, group kill, and truncation."""
     timeout = max(0.1, min(float(timeout_sec), MAX_TOOL_TIMEOUT_SEC))
     merged_env = {k: v for k, v in os.environ.items() if k not in _SENSITIVE_ENV_KEYS}
     if env:
@@ -142,29 +184,36 @@ async def run_subprocess_safe(
     else:
         spawn_kwargs["start_new_session"] = True
 
-    if shell:
-        proc = await asyncio.create_subprocess_shell(str(cmd), **spawn_kwargs)
-    else:
-        if isinstance(cmd, str):
-            raise ValueError("cmd must be a list[str] when shell=False")
-        proc = await asyncio.create_subprocess_exec(*cmd, **spawn_kwargs)
+    scope_key = get_active_tool_scope()
+    sem = _get_subprocess_semaphore()
+    async with sem:
+        if shell:
+            proc = await asyncio.create_subprocess_shell(str(cmd), **spawn_kwargs)
+        else:
+            if isinstance(cmd, str):
+                raise ValueError("cmd must be a list[str] when shell=False")
+            proc = await asyncio.create_subprocess_exec(*cmd, **spawn_kwargs)
 
-    try:
-        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except asyncio.TimeoutError:
-        await terminate_process_tree(proc)
-        return ToolResult(
-            ok=False,
-            summary=f"Command timed out after {timeout:.1f}s and process group was terminated.",
-            error="timeout",
-        )
-    except BaseException:
-        if proc.returncode is None:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-        raise
+        _ACTIVE_PROCS_BY_SCOPE.setdefault(scope_key, set()).add(proc)
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except asyncio.TimeoutError:
+            await terminate_process_tree(proc)
+            return ToolResult(
+                ok=False,
+                summary=f"Command timed out after {timeout:.1f}s and process group was terminated.",
+                error="timeout",
+            )
+        except BaseException:
+            if proc.returncode is None:
+                await terminate_process_tree(proc)
+            raise
+        finally:
+            procs = _ACTIVE_PROCS_BY_SCOPE.get(scope_key)
+            if procs is not None:
+                procs.discard(proc)
+                if not procs:
+                    _ACTIVE_PROCS_BY_SCOPE.pop(scope_key, None)
 
     stdout = strip_ansi(stdout_b[:_MAX_SUBPROCESS_CAPTURE_BYTES].decode("utf-8", errors="replace"))
     stderr = strip_ansi(stderr_b[:_MAX_SUBPROCESS_CAPTURE_BYTES].decode("utf-8", errors="replace"))

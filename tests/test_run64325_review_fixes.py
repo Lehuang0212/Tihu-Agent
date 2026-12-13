@@ -161,6 +161,7 @@ class TestRun64325ReviewFixes(unittest.IsolatedAsyncioTestCase):
     async def test_slice_pause_at_chap_boundary_does_not_overwrite_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             settings = self._make_settings(Path(tmp))
+            settings.budget.solver_mode = "react"
             settings.budget.chap_step_threshold = 1
             settings.budget.scouting_step_budget = 1
 
@@ -250,6 +251,7 @@ class TestRun64325ReviewFixes(unittest.IsolatedAsyncioTestCase):
     async def test_subagent_attribution_readonly_http_and_nonempty_statuses(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             settings = self._make_settings(Path(tmp))
+            settings.budget.solver_mode = "react"
             budget = BudgetTracker()
             logger = TraceLogger(settings.logs_dir)
 

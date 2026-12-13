@@ -42,6 +42,7 @@ RUN bash -c ' \
         dnsutils \
         procps \
         git \
+        ffuf \
     && rm -rf /var/lib/apt/lists/*; \
     pip config set global.index-url "http://${MIRROR}/pypi/simple/"; \
     pip config set global.trusted-host "$MIRROR" \
@@ -65,6 +66,7 @@ RUN pip install --no-cache-dir \
     "beautifulsoup4>=4.12.0" \
     "pwntools>=4.12.0" \
     "z3-solver>=4.13.0" \
+    "sqlmap>=1.8.0" \
     "playwright>=1.48.0" \
     && (python -m playwright install chromium --only-shell || python -m playwright install chromium) \
     && python -m playwright install-deps chromium \
@@ -74,14 +76,15 @@ RUN pip install --no-cache-dir \
 COPY pyproject.toml README.md ./
 COPY config/ ./config/
 COPY tihu_agent/ ./tihu_agent/
+COPY wordlists/ ./wordlists/
 
 RUN pip install --no-cache-dir --no-deps --no-build-isolation . \
     && useradd -m -u 10001 -s /bin/bash tihu \
     && mkdir -p /app/workspace_data/checkpoints \
                 /app/workspace_data/evolution_db/custom_scripts \
                 /app/workspace_data/logs \
-    && chown -R root:root /app/config /app/tihu_agent /app/pyproject.toml /app/README.md \
-    && chmod -R a-w /app/config /app/tihu_agent /app/pyproject.toml /app/README.md \
+    && chown -R root:root /app/config /app/tihu_agent /app/wordlists /app/pyproject.toml /app/README.md \
+    && chmod -R a-w /app/config /app/tihu_agent /app/wordlists /app/pyproject.toml /app/README.md \
     && chown -R tihu:tihu /app/workspace_data
 
 USER tihu

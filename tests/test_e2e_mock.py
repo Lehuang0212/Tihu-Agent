@@ -30,6 +30,7 @@ class TestEndToEndMock(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             ws = Path(tmpdir)
             settings = Settings(workspace_dir=ws)
+            settings.budget.solver_mode = "react"
             settings.budget.chap_step_threshold = 4
             settings.budget.repeat_error_threshold = 2
             settings.budget.scouting_step_budget = 2  # Force slice pause mid-challenge for restart test

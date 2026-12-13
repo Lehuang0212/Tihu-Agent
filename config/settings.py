@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import AliasChoices, BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -95,6 +95,16 @@ class BudgetConfig(BaseModel):
     pro_escalate_cooldown_steps: int = 4
     max_transient_retries: int = 3
 
+    # v0.4 Cairn DAG + controlled multi-slot + 3-stage wall-clock settings
+    solver_mode: Literal["cairn", "react"] = "cairn"
+    max_concurrent_challenges: int = 1
+    max_intent_workers: int = 3
+    bootstrap_max_steps: int = 5
+    intent_worker_max_steps: int = 7
+    coverage_round_sec: float = 420.0
+    revisit_round_escalate_sec: list[float] = Field(default_factory=lambda: [900.0, 1800.0])
+    closing_phase_ratio: float = 0.20
+
     hint_min_steps_before_unlock: int = 10
     hint_stagnant_steps: int = 4
     hint_min_reserve_points: int = 100
@@ -148,6 +158,7 @@ class Settings(BaseSettings):
 
     workspace_dir: Path = PROJECT_ROOT / "workspace_data"
     prompts_dir: Path = PROJECT_ROOT / "tihu_agent" / "prompts"
+    kb_dir: Path = PROJECT_ROOT / "tihu_agent" / "kb"
     models_yaml_path: Path = PROJECT_ROOT / "config" / "models.yaml"
 
     llm: LLMConfig = Field(default_factory=LLMConfig)
@@ -155,9 +166,21 @@ class Settings(BaseSettings):
     tools: ToolConfig = Field(default_factory=ToolConfig)
     tiers: dict[str, ModelTierConfig] = Field(default_factory=dict)
     offpeak_mode: bool = False
-    enable_docs_search: bool = False
-    enable_advisor_review: bool = False
-    corpus_version: str = "v0.3"
+    enable_docs_search: bool = True
+    enable_advisor_review: bool = True
+    corpus_version: str = "v0.4"
+    max_concurrent_challenges: int | None = Field(
+        default=None,
+        validation_alias=AliasChoices("TIHU_MAX_CONCURRENT_CHALLENGES", "MAX_CONCURRENT_CHALLENGES"),
+    )
+
+    @model_validator(mode="after")
+    def _sync_top_level_overrides(self) -> "Settings":
+        if self.max_concurrent_challenges is not None:
+            self.budget.max_concurrent_challenges = max(1, int(self.max_concurrent_challenges))
+        else:
+            self.budget.max_concurrent_challenges = max(1, int(self.budget.max_concurrent_challenges))
+        return self
 
     @property
     def checkpoints_dir(self) -> Path:

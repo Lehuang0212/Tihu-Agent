@@ -49,6 +49,7 @@ class _NoopTool(BaseTool):
 class TestAstraAuditFixes(unittest.IsolatedAsyncioTestCase):
     def _make_settings(self, tmp_dir: Path) -> Settings:
         settings = Settings(workspace_dir=tmp_dir, hint_mode="roi_policy")
+        settings.budget.solver_mode = "react"
         settings.llm.api_key = "test-key"
         settings.ensure_directories()
         return settings

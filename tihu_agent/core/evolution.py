@@ -16,6 +16,7 @@ from tihu_agent.core.blackboard import Blackboard
 
 if TYPE_CHECKING:
     from tihu_agent.core.budget import BudgetTracker
+    from tihu_agent.core.evidence_store import EvidenceStore
     from tihu_agent.core.llm_router import LLMRouter
     from tihu_agent.utils.logger import TraceLogger
 
@@ -26,6 +27,9 @@ class PostMortemPayload(BaseModel):
     target_signatures: list[str] = Field(default_factory=list)
     effective_tactics: list[str] = Field(default_factory=list)
     dead_ends: list[str] = Field(default_factory=list)
+    signal_pattern: str = ""
+    verification_method: str = ""
+    boundary_pattern: str = ""
 
 
 _GENERIC_STOPWORDS = frozenset(
@@ -86,8 +90,12 @@ class ExperienceCard(BaseModel):
     dead_ends: list[str] = Field(default_factory=list)
     reusable_script_paths: list[str] = Field(default_factory=list)
     solved: bool = False
-    corpus_version: str = "v0.3"
-    applicable_versions: list[str] = Field(default_factory=lambda: ["v0.3"])
+    signal_pattern: str = ""
+    verification_method: str = ""
+    boundary_pattern: str = ""
+    outcome: str = ""
+    corpus_version: str = "v0.4"
+    applicable_versions: list[str] = Field(default_factory=lambda: ["v0.3", "v0.4"])
     expires_at: datetime | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -95,34 +103,66 @@ class ExperienceCard(BaseModel):
 class EvolutionMemory:
     """Persists and retrieves reusable experience cards across challenges and restarts."""
 
-    def __init__(self, evolution_db_dir: Path, post_mortem_prompt_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        evolution_db_dir: Path,
+        post_mortem_prompt_path: Path | None = None,
+        evidence_store: EvidenceStore | None = None,
+    ) -> None:
         self.db_dir = Path(evolution_db_dir)
         self.db_dir.mkdir(parents=True, exist_ok=True)
         self.scripts_dir = self.db_dir / "custom_scripts"
         self.scripts_dir.mkdir(parents=True, exist_ok=True)
         self.experiences_path = self.db_dir / "experiences.jsonl"
         self.post_mortem_prompt_path = post_mortem_prompt_path
+        self.evidence_store = evidence_store
 
     def load_all(self) -> list[ExperienceCard]:
-        if not self.experiences_path.exists():
-            return []
-        cards: list[ExperienceCard] = []
-        with self.experiences_path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                stripped = line.strip()
-                if not stripped:
-                    continue
+        by_id: dict[str, ExperienceCard] = {}
+        order: list[str] = []
+        if self.experiences_path.exists():
+            with self.experiences_path.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        c = ExperienceCard.model_validate_json(stripped)
+                        if c.card_id not in by_id:
+                            order.append(c.card_id)
+                        by_id[c.card_id] = c
+                    except (ValidationError, ValueError):
+                        continue
+        if self.evidence_store is not None:
+            for raw_json in self.evidence_store.load_strategy_patterns():
                 try:
-                    cards.append(ExperienceCard.model_validate_json(stripped))
+                    c = ExperienceCard.model_validate_json(raw_json)
+                    if c.card_id not in by_id:
+                        order.append(c.card_id)
+                        by_id[c.card_id] = c
                 except (ValidationError, ValueError):
                     continue
-        return cards
+        return [by_id[cid] for cid in order]
 
     def append_card(self, card: ExperienceCard) -> ExperienceCard:
         line = card.model_dump_json()
         with self.experiences_path.open("a", encoding="utf-8") as fh:
             fh.write(line + "\n")
             fh.flush()
+        if self.evidence_store is not None:
+            self.evidence_store.save_strategy_pattern(
+                card_id=card.card_id,
+                challenge_id=card.challenge_id,
+                domain=card.domain,
+                corpus_version=card.corpus_version,
+                solved=card.solved,
+                signal_pattern=card.signal_pattern,
+                verification_method=card.verification_method,
+                boundary_pattern=card.boundary_pattern,
+                outcome=card.outcome or ("solved" if card.solved else "partial"),
+                payload_json=line,
+                created_at=card.created_at.isoformat(),
+            )
         return card
 
     async def distill_experience(
@@ -150,6 +190,11 @@ class EvolutionMemory:
         reusable = [
             p for p in blackboard.discovered_artifacts if "custom_scripts" in p or p.endswith(".py")
         ]
+
+        signal_pattern = "; ".join(signatures[:4])
+        verification_method = effective_tactics[0] if effective_tactics else ""
+        boundary_pattern = dead_ends[0] if dead_ends else ""
+        outcome_lbl = "solved" if solved else ("partial" if blackboard.discovered_flags else "stalled")
 
         # Optional Flash-tier distillation when llm_router is enabled and live
         if llm_router is not None and llm_router.supports_distillation:
@@ -211,6 +256,12 @@ class EvolutionMemory:
                         signatures = [
                             _sanitize_cross_challenge_text(s)[:80] for s in validated.target_signatures[:12]
                         ]
+                    if validated.signal_pattern:
+                        signal_pattern = _sanitize_cross_challenge_text(validated.signal_pattern)[:240]
+                    if validated.verification_method:
+                        verification_method = _sanitize_cross_challenge_text(validated.verification_method)[:240]
+                    if validated.boundary_pattern:
+                        boundary_pattern = _sanitize_cross_challenge_text(validated.boundary_pattern)[:240]
             except Exception:
                 # Deterministic blackboard extraction remains reliable fallback
                 pass
@@ -223,6 +274,10 @@ class EvolutionMemory:
             dead_ends=dead_ends,
             reusable_script_paths=reusable,
             solved=solved,
+            signal_pattern=signal_pattern,
+            verification_method=verification_method,
+            boundary_pattern=boundary_pattern,
+            outcome=outcome_lbl,
         )
         return self.append_card(card)
 
@@ -231,7 +286,7 @@ class EvolutionMemory:
         challenge: ChallengeSpec,
         k: int = 3,
         *,
-        corpus_version: str | None = "v0.3",
+        corpus_version: str | None = "v0.4",
         now: datetime | None = None,
     ) -> list[ExperienceCard]:
         """Retrieve Top-K relevant, non-expired, version-compatible experience cards."""

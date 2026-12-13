@@ -26,6 +26,7 @@ class TestCachePrefix(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             ws = Path(tmpdir)
             settings = Settings(workspace_dir=ws)
+            settings.budget.solver_mode = "react"
             settings.budget.chap_step_threshold = 3  # Trigger CHAP handoff after 3 steps
             settings.ensure_directories()
 
@@ -138,6 +139,7 @@ class TestCachePrefix(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             ws = Path(tmpdir)
             settings = Settings(workspace_dir=ws)
+            settings.budget.solver_mode = "react"
             settings.budget.start_with_fast = False
             settings.load_models_yaml()
             settings.ensure_directories()

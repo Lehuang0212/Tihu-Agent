@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 
 from config.settings import BudgetConfig, HintMode, Settings
 from tihu_agent.adapters.base import ChallengeSpec, HintInfo
-from tihu_agent.core.receipts import ReceiptLedger, RunClock, UsageReceipt
+from tihu_agent.core.receipts import ReceiptLedger, RunClock, UsageReceipt, UsageRole
 
 SchedulePhase = Literal["scouting", "attack", "endgame"]
 
@@ -152,7 +152,7 @@ class BudgetTracker(BaseModel):
         cache_known: bool = True,
         attempt_id: str | None = None,
         logical_call_id: str | None = None,
-        role: Literal["solver", "subagent", "chap", "post_mortem", "advisor"] = "solver",
+        role: UsageRole = "solver",
         model: str | None = None,
     ) -> float:
         aid = attempt_id or f"att_{uuid4().hex[:12]}"

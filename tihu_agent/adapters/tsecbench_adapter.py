@@ -87,6 +87,7 @@ class TSecBenchAdapter(PlatformAdapter):
         self.run_id = run_id
         self.resource_registry = resource_registry or ResourceRegistry()
         self._gen_counter: dict[str, int] = {}
+        self._in_flight_tasks: set[str] = set()
         self.last_request_url: str = ""
         self.last_status_code: int | None = None
         self.last_response_snippet: str = ""
@@ -351,6 +352,12 @@ class TSecBenchAdapter(PlatformAdapter):
             )
         return specs
 
+    def mark_in_flight(self, task_id: str, active: bool) -> None:
+        if active:
+            self._in_flight_tasks.add(task_id)
+        else:
+            self._in_flight_tasks.discard(task_id)
+
     async def start_challenge(self, challenge_id: str) -> ChallengeInstance:
         try:
             _, raw = await self._request(
@@ -359,11 +366,15 @@ class TSecBenchAdapter(PlatformAdapter):
                 params={"unique_code": challenge_id},
             )
         except TSecBenchAPIError as exc:
-            # Handle 409 invalid_state: ONLY reclaim resources strictly owned by THIS run_id!
+            # Handle 409 invalid_state: ONLY reclaim idle/paused resources owned by THIS run_id (never in-flight!)
             if exc.status_code == 409 and exc.code == "invalid_state":
-                owned_candidates = self.resource_registry.find_reclaimable_owned(
-                    self.run_id, exclude_task_id=challenge_id
-                )
+                owned_candidates = [
+                    rec
+                    for rec in self.resource_registry.find_reclaimable_owned(
+                        self.run_id, exclude_task_id=challenge_id
+                    )
+                    if rec.scope.task_id not in self._in_flight_tasks
+                ]
                 owned_by_task = {rec.scope.task_id: rec for rec in owned_candidates}
                 challenges = await self.list_challenges()
                 reclaimed = False
