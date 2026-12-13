@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import time
+import traceback
+
 from pydantic import BaseModel, Field
 
 from config.settings import Settings
 from tihu_agent.adapters.base import ChallengeSpec, PlatformAdapter
+from tihu_agent.adapters.tsecbench_adapter import TSecBenchAPIError
 from tihu_agent.core.budget import BudgetTracker, SchedulePhase
 from tihu_agent.core.evolution import EvolutionMemory
 from tihu_agent.core.llm_router import LLMRouter
@@ -102,7 +106,7 @@ class Orchestrator:
         return unsolved
 
     async def _maybe_distill(self, challenge: ChallengeSpec, outcome: SolveOutcome) -> None:
-        if outcome.solved or outcome.status in ("circuit_broken", "budget_paused", "step_slice_done"):
+        if outcome.solved or outcome.status in ("circuit_broken", "budget_paused"):
             if challenge.challenge_id not in self.state.distilled_ids or outcome.solved:
                 await self.evolution.distill_experience(
                     challenge=challenge,
@@ -120,12 +124,24 @@ class Orchestrator:
         cycle = 0
         while max_cycles is None or cycle < max_cycles:
             cycle += 1
+            cycle_t0 = time.monotonic()
+            prev_session_elapsed = self.state.budget.session_elapsed_sec
+
             can_global, global_reason = self.state.budget.can_continue_global(self.settings.budget)
             if not can_global:
                 self.logger.log_event("orchestrator_stop", data={"reason": global_reason})
                 break
 
-            challenges = await self.adapter.list_challenges()
+            try:
+                challenges = await self.adapter.list_challenges()
+            except TSecBenchAPIError as exc:
+                if exc.status_code in (404, 409):
+                    self.logger.log_event(
+                        "orchestrator_stop",
+                        data={"reason": f"platform_task_ended ({exc.status_code} {exc.code})"},
+                    )
+                    break
+                raise
             unsolved_count = sum(1 for c in challenges if not c.solved)
             if cycle == 1:
                 sample_keys = getattr(self.adapter, "last_sample_keys", None) or None
@@ -176,11 +192,51 @@ class Orchestrator:
                 if phase == "scouting"
                 else None
             )
-            outcome = await self.solver.solve_challenge(
-                target,
-                phase=phase,
-                max_steps_this_slice=slice_limit,
-            )
+            try:
+                outcome = await self.solver.solve_challenge(
+                    target,
+                    phase=phase,
+                    max_steps_this_slice=slice_limit,
+                )
+            except TSecBenchAPIError as exc:
+                if exc.status_code == 404 and exc.code == "task_not_found":
+                    self.logger.log_event(
+                        "orchestrator_stop",
+                        data={"reason": f"task_not_found: {exc.api_message}"},
+                    )
+                    break
+                self.logger.log_event(
+                    "challenge_error",
+                    challenge_id=target.challenge_id,
+                    data={"status": exc.status_code, "code": exc.code, "error": str(exc)[:240]},
+                )
+                try:
+                    await self.adapter.close_challenge(target.challenge_id)
+                except Exception:
+                    pass
+                if target.challenge_id not in self.state.stalled_ids:
+                    self.state.stalled_ids.append(target.challenge_id)
+                self.state.current_challenge_id = None
+                self.save_global_state()
+                continue
+            except Exception as exc:
+                self.logger.log_event(
+                    "challenge_error",
+                    challenge_id=target.challenge_id,
+                    data={
+                        "error": f"{type(exc).__name__}: {str(exc)[:240]}",
+                        "trace": traceback.format_exc()[-400:],
+                    },
+                )
+                try:
+                    await self.adapter.close_challenge(target.challenge_id)
+                except Exception:
+                    pass
+                if target.challenge_id not in self.state.stalled_ids:
+                    self.state.stalled_ids.append(target.challenge_id)
+                self.state.current_challenge_id = None
+                self.save_global_state()
+                continue
 
             if outcome.solved:
                 if target.challenge_id not in self.state.solved_ids:
@@ -199,6 +255,11 @@ class Orchestrator:
                 self.state.current_challenge_id = None
 
             await self._maybe_distill(target, outcome)
+            cycle_wall = time.monotonic() - cycle_t0
+            self.state.budget.session_elapsed_sec = max(
+                self.state.budget.session_elapsed_sec,
+                prev_session_elapsed + cycle_wall,
+            )
             self.save_global_state()
 
             # Check if only stalled challenges remain and we already tried them

@@ -64,6 +64,18 @@ def _build_mock_transport(state: _MockTSecBenchState) -> httpx.MockTransport:
                         "container_status": "stopped",
                         "container_addr": [],
                     },
+                    {
+                        "unique_code": "xben-001-24",
+                        "description": None,
+                        "difficulty": "medium",
+                        "level": 1,
+                        "total_score": 300,
+                        "flag_count": 1,
+                        "correct_flag_count": 0,
+                        "is_completed": False,
+                        "container_status": "stopped",
+                        "container_addr": [],
+                    },
                 ],
             )
 
@@ -166,13 +178,15 @@ class TestTSecBenchAdapter(unittest.IsolatedAsyncioTestCase):
         )
 
         chals = await adapter.list_challenges()
-        self.assertEqual(len(chals), 2)
+        self.assertEqual(len(chals), 3)
         self.assertEqual(chals[0].challenge_id, "web_sql_injection_01")
         self.assertEqual(chals[0].category, "web")
         self.assertEqual(chals[0].points, 100)
         self.assertEqual(chals[0].total_flags, 2)
         self.assertFalse(chals[0].solved)
         self.assertTrue(chals[1].solved)
+        self.assertEqual(chals[2].challenge_id, "xben-001-24")
+        self.assertEqual(chals[2].category, "web")
         self.assertIn("unique_code", adapter.last_sample_keys)
 
         inst = await adapter.start_challenge("web_sql_injection_01")

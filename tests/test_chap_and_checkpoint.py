@@ -278,6 +278,175 @@ class TestChapAndCheckpoint(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(seen_cids, ["c1", "c2"])
             self.assertEqual(set(state.scouted_ids), {"c1", "c2"})
 
+    async def test_stagnant_ok_tools_escalate_to_pro_and_exhausted_budget_skips_container_start(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            settings = Settings(workspace_dir=ws)
+            settings.budget.stagnant_escalate_threshold = 2
+            settings.budget.challenge_max_steps = 4
+            settings.ensure_directories()
+
+            adapter = MockAdapter(
+                challenges=[
+                    MockChallengeRecord(
+                        spec=ChallengeSpec(
+                            challenge_id="stag-01",
+                            title="Stagnation Escalation",
+                            description="Probes without blackboard progress escalate to Pro.",
+                            category="web",
+                            difficulty="medium",
+                            points=200,
+                        ),
+                        flag="flag{stag_ok}",
+                    )
+                ]
+            )
+
+            models_seen: list[str] = []
+
+            async def handler(request: httpx.Request) -> httpx.Response:
+                body = json.loads(request.content.decode("utf-8"))
+                models_seen.append(body["model"])
+                idx = len(models_seen)
+                # Steps 1..3 run mock_probe (ok=True, NO update_blackboard -> stagnant_steps rises!)
+                # Step 4 runs after escalation back on Pro -> submit flag
+                if idx <= 3:
+                    tc = {
+                        "id": f"c_{idx}",
+                        "type": "function",
+                        "function": {
+                            "name": "mock_probe",
+                            "arguments": json.dumps({"action": "probe", "target": f"/p{idx}"}),
+                        },
+                    }
+                else:
+                    tc = {
+                        "id": f"c_{idx}",
+                        "type": "function",
+                        "function": {
+                            "name": "submit_flag",
+                            "arguments": json.dumps({"answer": "flag{stag_ok}"}),
+                        },
+                    }
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": f"cmpl_{idx}",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "finish_reason": "tool_calls",
+                                "message": {"role": "assistant", "content": "", "tool_calls": [tc]},
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 200, "completion_tokens": 20},
+                    },
+                )
+
+            orch = Orchestrator(
+                settings=settings,
+                adapter=adapter,
+                llm_router=LLMRouter(settings, transport=httpx.MockTransport(handler)),
+                tools=[MockTool()],
+            )
+            challenges = await adapter.list_challenges()
+            outcome = await orch.solver.solve_challenge(challenges[0])
+            self.assertTrue(outcome.solved)
+            # Step 1: Pro -> Step 2: Fast (stagnant=1) -> Step 3: Fast (stagnant=2 -> escalate!) -> Step 4: Pro
+            self.assertEqual(
+                models_seen,
+                ["deepseek-v4-pro", "deepseek-flash", "deepseek-flash", "deepseek-v4-pro"],
+            )
+
+            # Pre-start budget check: exhausted challenge must NOT call start_challenge()
+            adapter.started_challenges.clear()
+            exhausted_chal = ChallengeSpec(
+                challenge_id="exhausted-02",
+                title="Exhausted",
+                description="Already out of steps",
+                category="web",
+            )
+            orch.state.budget.get_challenge_stats("exhausted-02").steps_used = 4
+            out2 = await orch.solver.solve_challenge(exhausted_chal)
+            self.assertEqual(out2.status, "budget_paused")
+            self.assertEqual(adapter.started_challenges, [])
+
+    async def test_orchestrator_isolates_single_challenge_error_and_continues(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            settings = Settings(workspace_dir=ws)
+            settings.ensure_directories()
+
+            adapter = MockAdapter(
+                challenges=[
+                    MockChallengeRecord(
+                        spec=ChallengeSpec(
+                            challenge_id="bad-chal-01",
+                            title="Broken Container",
+                            description="Fails on start",
+                            category="web",
+                            difficulty="easy",
+                            points=200,
+                        ),
+                        flag="flag{bad}",
+                    ),
+                    MockChallengeRecord(
+                        spec=ChallengeSpec(
+                            challenge_id="good-chal-02",
+                            title="Working Target",
+                            description="Succeeds cleanly",
+                            category="web",
+                            difficulty="easy",
+                            points=100,
+                        ),
+                        flag="flag{good}",
+                    ),
+                ]
+            )
+
+            orig_start = adapter.start_challenge
+
+            async def flaky_start(challenge_id: str):
+                if challenge_id == "bad-chal-01":
+                    raise RuntimeError("Simulated 503 container start failure")
+                return await orig_start(challenge_id)
+
+            adapter.start_challenge = flaky_start  # type: ignore[method-assign]
+
+            async def handler(request: httpx.Request) -> httpx.Response:
+                tc = {
+                    "id": "c_good",
+                    "type": "function",
+                    "function": {
+                        "name": "submit_flag",
+                        "arguments": json.dumps({"answer": "flag{good}"}),
+                    },
+                }
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "cmpl",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "finish_reason": "tool_calls",
+                                "message": {"role": "assistant", "content": "", "tool_calls": [tc]},
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 200, "completion_tokens": 10},
+                    },
+                )
+
+            orch = Orchestrator(
+                settings=settings,
+                adapter=adapter,
+                llm_router=LLMRouter(settings, transport=httpx.MockTransport(handler)),
+                tools=[MockTool()],
+            )
+            state = await orch.run(max_cycles=3)
+            self.assertIn("bad-chal-01", state.stalled_ids)
+            self.assertEqual(state.solved_ids, ["good-chal-02"])
+
 
 if __name__ == "__main__":
     unittest.main()

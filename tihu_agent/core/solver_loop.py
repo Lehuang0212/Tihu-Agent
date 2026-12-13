@@ -36,6 +36,7 @@ class ChallengeCheckpoint(BaseModel):
     active_tier: ModelTier = "pro"
     error_streak: int = 0
     pro_error_streak: int = 0
+    pro_turns_in_streak: int = 0
     last_error_signature: str | None = None
     last_prompt_tokens: int = 0
     current_handoff_summary: str | None = None
@@ -228,6 +229,9 @@ def load_skill_prompts(prompts_dir: Path, challenge: ChallengeSpec) -> str:
         if norm and norm != "unknown" and norm not in labels:
             labels.append(norm)
 
+    if not labels and challenge.target_url and challenge.target_url.startswith(("http://", "https://")):
+        labels.append("web")
+
     sections: list[str] = []
     seen_files: set[str] = set()
     for label in labels:
@@ -370,6 +374,23 @@ class SolverLoop:
                 active_tier="pro",
             )
 
+        # Check budget BEFORE starting container so exhausted challenges never spin up for 3-5s
+        can_go_initial, budget_reason_initial = self.budget.can_continue_challenge(
+            challenge.challenge_id,
+            self.settings.budget,
+            step_limit_override=global_step_limit,
+        )
+        if not can_go_initial:
+            return SolveOutcome(
+                challenge_id=challenge.challenge_id,
+                solved=False,
+                status="budget_paused",
+                steps_executed=0,
+                chap_epochs=state.chap_epoch,
+                reason=budget_reason_initial,
+                blackboard=state.blackboard,
+            )
+
         # Bind AgentVsAgentProber (if registered) to active Blackboard so defense profile persists
         for tool_name in self.registry.list_names():
             t_obj = self.registry.get(tool_name)
@@ -407,6 +428,8 @@ class SolverLoop:
 
         while True:
             if max_steps_this_slice is not None and steps_this_slice >= max_steps_this_slice:
+                state.error_streak = 0
+                state.pro_error_streak = 0
                 await self._release_instance(state, reset_messages=True)
                 self._save_checkpoint(state)
                 return SolveOutcome(
@@ -464,8 +487,10 @@ class SolverLoop:
                 state.steps_in_epoch = 0
                 state.last_prompt_tokens = 0
                 state.current_handoff_summary = report.summary_text
-                # After CHAP handoff, drop back to fast tier unless already stalled
-                state.active_tier = "fast"
+                # Keep pro if already escalated for stagnation, otherwise run fast
+                if cstats.stagnant_steps < self.settings.budget.stagnant_escalate_threshold:
+                    state.active_tier = "fast"
+                    state.pro_turns_in_streak = 0
                 state.messages = self._build_fresh_epoch_messages(
                     challenge, state.blackboard, state.current_handoff_summary
                 )
@@ -509,11 +534,30 @@ class SolverLoop:
 
             # Route first turn of a brand new challenge on Pro, then hand off routine turns to Fast
             tier_to_use: Literal["fast", "pro"] = state.active_tier
-            resp = await self.llm_router.chat(
-                tier=tier_to_use,
-                messages=state.messages,
-                tools=tool_schemas,
-            )
+            try:
+                resp = await self.llm_router.chat(
+                    tier=tier_to_use,
+                    messages=state.messages,
+                    tools=tool_schemas,
+                )
+            except Exception as llm_exc:
+                if tier_to_use == "pro":
+                    self.logger.log_event(
+                        "pro_fallback_to_fast",
+                        challenge_id=challenge.challenge_id,
+                        tier="fast",
+                        data={"error": f"{type(llm_exc).__name__}: {str(llm_exc)[:200]}"},
+                    )
+                    tier_to_use = "fast"
+                    state.active_tier = "fast"
+                    state.pro_turns_in_streak = 0
+                    resp = await self.llm_router.chat(
+                        tier="fast",
+                        messages=state.messages,
+                        tools=tool_schemas,
+                    )
+                else:
+                    raise
             state.last_prompt_tokens = resp.usage.prompt_tokens
             call_cost = self.budget.record_llm_usage(
                 self.settings,
@@ -583,9 +627,6 @@ class SolverLoop:
                     if not result.ok:
                         step_had_error = True
                         step_error_sig = f"{tc.name}:{result.error or result.summary[:80]}"
-                    else:
-                        if tc.name not in ("update_blackboard",):
-                            made_progress = True
 
                     tool_content = result.summary
                     if result.full_log_path:
@@ -619,7 +660,9 @@ class SolverLoop:
                     tail_text += f"\n[Human Guidance]: {injected_msg}"
                 state.messages.append({"role": "user", "content": tail_text})
 
-            if self._ctx.blackboard_progressed:
+            if self._ctx.blackboard_progressed or (
+                self._ctx.solved_result is not None and self._ctx.solved_result.accepted
+            ):
                 made_progress = True
 
             elapsed_step = max(0.001, time.monotonic() - t0)
@@ -668,9 +711,17 @@ class SolverLoop:
                 state.pro_error_streak = 0
                 state.last_error_signature = None
 
-            # De-escalate from initial Pro planning to Fast once initial turn succeeded
+            # Tier routing: Step 1 uses Pro for planning -> Fast for routine execution ->
+            # Escalate to Pro when stagnant or error-streaked -> Return to Fast once Pro makes real progress.
+            if tier_to_use == "pro":
+                state.pro_turns_in_streak += 1
+            else:
+                state.pro_turns_in_streak = 0
+
             if state.global_step == 1 and not step_had_error and state.active_tier == "pro":
                 state.active_tier = "fast"
+                state.pro_turns_in_streak = 0
+                cstats.stagnant_steps = 0
             elif (
                 state.active_tier == "fast"
                 and (
@@ -679,6 +730,7 @@ class SolverLoop:
                 )
             ):
                 state.active_tier = "pro"
+                state.pro_turns_in_streak = 0
                 self.logger.log_event(
                     "tier_escalate",
                     challenge_id=challenge.challenge_id,
@@ -688,11 +740,16 @@ class SolverLoop:
                         "stagnant_steps": cstats.stagnant_steps,
                     },
                 )
-            elif state.active_tier == "pro" and made_progress and not step_had_error:
+            elif state.active_tier == "pro" and (
+                (made_progress and not step_had_error)
+                or state.pro_turns_in_streak >= 3
+            ):
                 state.active_tier = "fast"
+                state.pro_turns_in_streak = 0
 
-            # Circuit break if Pro also hits repeat_error_threshold consecutive errors
-            if state.pro_error_streak >= self.settings.budget.repeat_error_threshold:
+            # Circuit break if Pro also hits repeat_error_threshold consecutive errors (min 3)
+            cb_threshold = max(3, self.settings.budget.repeat_error_threshold)
+            if state.pro_error_streak >= cb_threshold:
                 state.blackboard.rule_out(
                     state.last_error_signature or "repeated_pro_failure",
                     reason="Circuit breaker triggered after repeated Pro-tier errors.",

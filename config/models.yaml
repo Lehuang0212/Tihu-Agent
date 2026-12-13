@@ -6,7 +6,7 @@ default_tier: fast
 tiers:
   fast:
     model: "deepseek-flash"   # Official API ID -> DeepSeek-V4.1-Flash-1017
-    default_reasoning_effort: "low"
+    default_reasoning_effort: "medium"
     max_context_tokens: 1000000
     max_output_tokens: 384000
     pricing_per_1m:

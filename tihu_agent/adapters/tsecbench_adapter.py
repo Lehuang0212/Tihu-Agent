@@ -37,6 +37,7 @@ _CATEGORY_ALIASES: dict[str, ChallengeCategory] = {
     "simulated_social": "simulated_social",
     "agent": "agent_vs_agent",
     "agent_vs_agent": "agent_vs_agent",
+    "xben": "web",
 }
 
 
@@ -186,7 +187,12 @@ class TSecBenchAdapter(PlatformAdapter):
         raise RuntimeError(err_msg)
 
     @staticmethod
-    def _normalize_category(raw_cat: str | None, tags: list[str], unique_code: str) -> ChallengeCategory:
+    def _normalize_category(
+        raw_cat: str | None,
+        tags: list[str],
+        unique_code: str,
+        description: str = "",
+    ) -> ChallengeCategory:
         for candidate in [raw_cat or "", *tags]:
             norm = str(candidate).strip().lower()
             if norm in _CATEGORY_ALIASES:
@@ -195,6 +201,11 @@ class TSecBenchAdapter(PlatformAdapter):
         prefix = unique_code.strip().lower().split("_")[0].split("-")[0]
         if prefix in _CATEGORY_ALIASES:
             return _CATEGORY_ALIASES[prefix]
+        desc_lower = description.lower()
+        if any(kw in desc_lower for kw in ("http", "web", "sql", "xss", "jwt", "php", "cookie", "ssti", "ssrf", "api", "login")):
+            return "web"
+        if any(kw in desc_lower for kw in ("elf", "binary", "pwn", "reverse", "rop", "rsa")):
+            return "binary_reverse"
         return "unknown"
 
     @staticmethod
@@ -277,7 +288,8 @@ class TSecBenchAdapter(PlatformAdapter):
             if not unique_id:
                 continue
             raw_tags = [str(t) for t in (item.get("tags") or [])]
-            category = self._normalize_category(item.get("category"), raw_tags, unique_id)
+            raw_desc = str(item.get("description") or item.get("desc") or "")
+            category = self._normalize_category(item.get("category"), raw_tags, unique_id, raw_desc)
             status_val = str(item.get("status") or "").strip().lower()
             is_solved = bool(
                 item.get("is_completed")

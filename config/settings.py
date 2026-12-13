@@ -43,7 +43,7 @@ class LLMConfig(BaseModel):
     api_key: str = "sk-mock-key"
 
     fast_model: str = "deepseek-flash"
-    fast_reasoning_effort: Literal["low", "medium", "high", ""] | None = "low"
+    fast_reasoning_effort: Literal["low", "medium", "high", ""] | None = "medium"
     fast_base_url: str | None = None
     fast_api_key: str | None = None
 
@@ -52,7 +52,7 @@ class LLMConfig(BaseModel):
     pro_base_url: str | None = None
     pro_api_key: str | None = None
 
-    request_timeout_sec: float = 60.0
+    request_timeout_sec: float = 90.0
     max_retries: int = 3
     retry_backoff_sec: float = 1.0
 
@@ -81,15 +81,15 @@ class BudgetConfig(BaseModel):
     attack_phase_ratio: float = 0.55
     endgame_phase_ratio: float = 0.20
 
-    max_total_cost_usd: float = 20.0
-    challenge_max_cost_usd: float = 2.5
-    scouting_step_budget: int = 8
-    challenge_max_steps: int = 45
+    max_total_cost_usd: float = 25.0
+    challenge_max_cost_usd: float = 1.5
+    scouting_step_budget: int = 16
+    challenge_max_steps: int = 40
 
     chap_step_threshold: int = 12
     chap_token_threshold: int = 48000
-    repeat_error_threshold: int = 3
-    stagnant_escalate_threshold: int = 3
+    repeat_error_threshold: int = 2
+    stagnant_escalate_threshold: int = 2
 
     hint_min_steps_before_unlock: int = 10
     hint_stagnant_steps: int = 4
