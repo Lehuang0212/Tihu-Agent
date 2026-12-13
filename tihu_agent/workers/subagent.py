@@ -151,7 +151,7 @@ class SubagentWorker:
                         **tc.arguments,
                     )
                 content = res.summary
-                if res.full_log_path:
+                if res.full_log_path and res.full_log_path not in content:
                     content += f"\n[full_log_path={res.full_log_path}]"
                 if idx == len(resp.tool_calls) - 1:
                     content += f"\n[Subagent step {step}/{capped_steps}]"
@@ -187,6 +187,7 @@ class SubagentTool(BaseTool):
     """Tool wrapper allowing SolverLoop to delegate isolated verification/audit tasks."""
 
     name = "run_subagent"
+    default_timeout_sec = 120.0
     description = (
         "Delegate a focused, context-isolated audit or single-target verification sub-task "
         "to a lightweight worker and receive only its concise conclusion."

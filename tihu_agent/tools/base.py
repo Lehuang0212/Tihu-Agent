@@ -32,6 +32,7 @@ async def terminate_process_tree(proc: asyncio.subprocess.Process) -> None:
     if proc.returncode is not None:
         return
     if sys.platform == "win32":
+        killer: asyncio.subprocess.Process | None = None
         try:
             killer = await asyncio.create_subprocess_exec(
                 "taskkill",
@@ -42,8 +43,14 @@ async def terminate_process_tree(proc: asyncio.subprocess.Process) -> None:
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
-            await asyncio.wait_for(killer.wait(), timeout=5.0)
+            await asyncio.wait_for(killer.wait(), timeout=1.5)
         except Exception:
+            if killer is not None and killer.returncode is None:
+                try:
+                    killer.kill()
+                except ProcessLookupError:
+                    pass
+        if proc.returncode is None:
             try:
                 proc.kill()
             except ProcessLookupError:
@@ -107,6 +114,13 @@ async def run_subprocess_safe(
             summary=f"Command timed out after {timeout:.1f}s and process group was terminated.",
             error="timeout",
         )
+    except BaseException:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        raise
 
     stdout = strip_ansi(stdout_b.decode("utf-8", errors="replace"))
     stderr = strip_ansi(stderr_b.decode("utf-8", errors="replace"))
@@ -227,7 +241,7 @@ class BaseTool(ABC):
         try:
             result = await asyncio.wait_for(
                 self.execute(log_dir=log_dir, timeout_sec=clamped_timeout, **kwargs),
-                timeout=clamped_timeout + 1.0,
+                timeout=clamped_timeout + 8.0,
             )
         except asyncio.TimeoutError:
             return ToolResult(

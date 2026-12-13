@@ -141,7 +141,7 @@ class TSecBenchAdapter(PlatformAdapter):
                     if allow_404 and resp.status_code == 404:
                         return 404, None
 
-                    if resp.status_code in (429, 500, 502, 503, 504):
+                    if resp.status_code == 429 or (500 <= resp.status_code < 600):
                         print(
                             f"[tsecbench_http_retry] method={method} url={resp.url} "
                             f"status={resp.status_code} body={snippet}",
@@ -268,9 +268,36 @@ class TSecBenchAdapter(PlatformAdapter):
         if isinstance(raw, list):
             items = raw
         elif isinstance(raw, dict):
-            items = raw.get("challenges") or raw.get("data") or raw.get("items") or []
+            if "challenges" in raw:
+                items = raw["challenges"]
+            elif "data" in raw:
+                items = raw["data"]
+            elif "items" in raw:
+                items = raw["items"]
+            else:
+                raise TSecBenchAPIError(
+                    200,
+                    "invalid_payload",
+                    f"Unexpected list_challenges JSON keys: {sorted(raw.keys())}",
+                    self.last_request_url,
+                    self.last_response_snippet,
+                )
+            if not isinstance(items, list):
+                raise TSecBenchAPIError(
+                    200,
+                    "invalid_payload",
+                    "Challenge list field is not an array.",
+                    self.last_request_url,
+                    self.last_response_snippet,
+                )
         else:
-            items = []
+            raise TSecBenchAPIError(
+                200,
+                "invalid_payload",
+                f"Expected list or object from list_challenges, got {type(raw).__name__}",
+                self.last_request_url,
+                self.last_response_snippet,
+            )
 
         if items and isinstance(items[0], dict):
             self.last_sample_keys = sorted(str(k) for k in items[0].keys())

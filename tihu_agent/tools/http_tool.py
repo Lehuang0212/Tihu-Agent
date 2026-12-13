@@ -1,4 +1,4 @@
-"""Controlled HTTP client tool with Cookie, Header, Redirect, and timeout controls."""
+"""Controlled HTTP client tool with optional persistent CookieJar sessions and truncation."""
 
 from __future__ import annotations
 
@@ -18,12 +18,12 @@ from tihu_agent.tools.base import (
 
 
 class HttpTool(BaseTool):
-    """Controlled HTTP client supporting explicit redirects, cookies, headers, and truncation."""
+    """Controlled HTTP client supporting persistent cookie sessions, redirects, and truncation."""
 
     name = "http_client"
     description = (
         "Send a controlled HTTP/HTTPS request with explicit header, cookie, query, body, "
-        "and redirect control. Large responses are head/tail truncated and saved to log."
+        "redirect control, and optional persistent 'session_name' cookie jar across turns."
     )
     parameters_schema = {
         "type": "object",
@@ -34,6 +34,14 @@ class HttpTool(BaseTool):
                 "description": "HTTP method (default GET).",
             },
             "url": {"type": "string", "description": "Target HTTP/HTTPS URL."},
+            "session_name": {
+                "type": "string",
+                "description": "Optional persistent cookie-jar session name (e.g. 'default', 'admin') to keep login cookies across turns.",
+            },
+            "reset_session": {
+                "type": "boolean",
+                "description": "Clear stored cookies for 'session_name' before sending.",
+            },
             "headers": {
                 "type": "object",
                 "additionalProperties": {"type": "string"},
@@ -76,6 +84,10 @@ class HttpTool(BaseTool):
 
     def __init__(self, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
         self._transport = transport
+        self._session_jars: dict[str, httpx.Cookies] = {}
+
+    def clear_sessions(self) -> None:
+        self._session_jars.clear()
 
     async def execute(self, *, log_dir: Path | None = None, **kwargs: Any) -> ToolResult:
         url = str(kwargs.get("url", "")).strip()
@@ -86,7 +98,7 @@ class HttpTool(BaseTool):
 
         method = str(kwargs.get("method", "GET")).upper()
         headers = kwargs.get("headers") or None
-        cookies = kwargs.get("cookies") or None
+        explicit_cookies = kwargs.get("cookies") or {}
         params = kwargs.get("params") or None
         data = kwargs.get("data")
         json_body = kwargs.get("json_body")
@@ -95,9 +107,23 @@ class HttpTool(BaseTool):
         raw_timeout = float(kwargs.get("timeout_sec", DEFAULT_TOOL_TIMEOUT_SEC))
         timeout = max(0.1, min(raw_timeout, MAX_TOOL_TIMEOUT_SEC))
 
+        session_name = str(kwargs.get("session_name") or "").strip()
+        if session_name and kwargs.get("reset_session"):
+            self._session_jars.pop(session_name, None)
+
+        jar: httpx.Cookies | None = None
+        if session_name:
+            jar = self._session_jars.setdefault(session_name, httpx.Cookies())
+            for k, v in explicit_cookies.items():
+                jar.set(str(k), str(v))
+        elif explicit_cookies:
+            jar = httpx.Cookies()
+            for k, v in explicit_cookies.items():
+                jar.set(str(k), str(v))
+
         try:
             async with httpx.AsyncClient(
-                cookies=cookies,
+                cookies=jar,
                 follow_redirects=follow_redirects,
                 verify=verify_tls,
                 timeout=timeout,
@@ -113,6 +139,8 @@ class HttpTool(BaseTool):
                     req_kwargs["content"] = data if isinstance(data, (str, bytes)) else str(data)
 
                 resp = await client.request(method, url, **req_kwargs)
+                if session_name:
+                    self._session_jars[session_name] = client.cookies
         except httpx.TimeoutException:
             return ToolResult(
                 ok=False,
@@ -127,12 +155,14 @@ class HttpTool(BaseTool):
             )
 
         header_lines = "\n".join(f"  {k}: {v}" for k, v in resp.headers.items())
-        cookie_dict = dict(resp.cookies)
+        cookie_dict = dict(self._session_jars[session_name]) if session_name else dict(resp.cookies)
         body_text = resp.text
+        session_tag = f"Session: {session_name}\n" if session_name else ""
         formatted = (
             f"HTTP {resp.status_code} {resp.reason_phrase}\n"
             f"Final-URL: {resp.url}\n"
             f"Redirects: {len(resp.history)}\n"
+            f"{session_tag}"
             f"Headers:\n{header_lines}\n"
             f"Cookies: {cookie_dict}\n"
             f"Body ({len(body_text)} chars):\n{body_text}"

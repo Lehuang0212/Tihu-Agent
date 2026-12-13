@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
@@ -11,6 +12,15 @@ from typing import Any, TypeVar
 from pydantic import BaseModel
 
 TModel = TypeVar("TModel", bound=BaseModel)
+
+
+def _safe_challenge_filename_id(challenge_id: str) -> str:
+    """Sanitize challenge_id without collisions (e.g., 'a/b' vs 'a_b')."""
+    if all(ch.isalnum() or ch in ("-", "_") for ch in challenge_id):
+        return challenge_id
+    sanitized = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in challenge_id)
+    digest = hashlib.sha256(challenge_id.encode("utf-8")).hexdigest()[:8]
+    return f"{sanitized}__{digest}"
 
 
 def save_json_atomic(target_path: Path, payload: dict[str, Any] | BaseModel) -> Path:
@@ -58,8 +68,7 @@ class CheckpointManager:
         return self.checkpoints_dir / "global_state.json"
 
     def challenge_path(self, challenge_id: str) -> Path:
-        safe_id = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in challenge_id)
-        return self.checkpoints_dir / f"challenge_{safe_id}.json"
+        return self.checkpoints_dir / f"challenge_{_safe_challenge_filename_id(challenge_id)}.json"
 
     def save_global_state(self, state: dict[str, Any] | BaseModel) -> Path:
         return save_json_atomic(self.global_state_path, state)

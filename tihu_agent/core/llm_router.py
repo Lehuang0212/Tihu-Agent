@@ -118,10 +118,12 @@ class LLMRouter:
         *,
         transport: httpx.AsyncBaseTransport | None = None,
         supports_distillation: bool = False,
+        record_payloads: bool = True,
     ) -> None:
         self.settings = settings
         self._transport = transport
         self.supports_distillation = supports_distillation
+        self.record_payloads = record_payloads
         self.sent_payloads: list[dict[str, Any]] = []
 
     def _build_client(self, timeout_sec: float) -> httpx.AsyncClient:
@@ -202,8 +204,8 @@ class LLMRouter:
         if effort:
             payload["reasoning_effort"] = effort
 
-        if record_payload:
-            # Deep copy via JSON round-trip to snapshot exact wire payload
+        if record_payload and self.record_payloads:
+            # Deep copy via JSON round-trip to snapshot exact wire payload (disabled in daemon to avoid O(N^2) RAM)
             self.sent_payloads.append(json.loads(json.dumps(payload, ensure_ascii=False)))
 
         url = f"{base_url}/chat/completions"
@@ -276,8 +278,8 @@ class LLMRouter:
         blackboard_md: str,
         recent_messages: list[dict[str, Any]],
         template_path: Path | None = None,
-    ) -> dict[str, Any] | None:
-        """Ask Flash/Pro to compact recent epoch history into JSON for CHAP handoff."""
+    ) -> tuple[dict[str, Any] | None, LLMUsage, str]:
+        """Ask Flash to compact recent epoch history into JSON for CHAP handoff, returning usage."""
         prompt_tpl = (
             template_path.read_text(encoding="utf-8")
             if template_path and template_path.exists()
@@ -287,7 +289,17 @@ class LLMRouter:
             {k: v for k, v in m.items() if k != "reasoning_content"}
             for m in recent_messages[-12:]
         ]
-        compact_history = json.dumps(sanitized_recent, ensure_ascii=False)[:8000]
+        # Pack recent messages from newest to oldest within budget while preserving chronological order
+        packed_msgs: list[dict[str, Any]] = []
+        used_chars = 0
+        for item in reversed(sanitized_recent):
+            serialized = json.dumps(item, ensure_ascii=False)
+            if packed_msgs and used_chars + len(serialized) > 7800:
+                break
+            packed_msgs.append(item)
+            used_chars += len(serialized)
+        packed_msgs.reverse()
+        compact_history = json.dumps(packed_msgs, ensure_ascii=False)
         resp = await self.chat(
             tier="fast",
             messages=[
@@ -303,7 +315,11 @@ class LLMRouter:
             record_payload=False,
         )
         parsed = _extract_json_dict(resp.content)
-        return parsed if parsed is not None else {"summary_text": resp.content[:1000]}
+        return (
+            (parsed if parsed is not None else {"summary_text": resp.content[:1000]}),
+            resp.usage,
+            resp.model,
+        )
 
     async def summarize_post_mortem(
         self,
@@ -312,8 +328,8 @@ class LLMRouter:
         blackboard_md: str,
         solved: bool,
         template_path: Path | None = None,
-    ) -> dict[str, Any] | None:
-        """Use Flash tier to distill a structured post-mortem ExperienceCard."""
+    ) -> tuple[dict[str, Any] | None, LLMUsage, str]:
+        """Use Flash tier to distill a structured post-mortem ExperienceCard, returning usage."""
         prompt_tpl = (
             template_path.read_text(encoding="utf-8")
             if template_path and template_path.exists()
@@ -336,4 +352,4 @@ class LLMRouter:
             temperature=0.1,
             record_payload=False,
         )
-        return _extract_json_dict(resp.content)
+        return _extract_json_dict(resp.content), resp.usage, resp.model

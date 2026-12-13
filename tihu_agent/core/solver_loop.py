@@ -102,6 +102,7 @@ class SubmitFlagTool(BaseTool):
                 },
             )
         if res.accepted:
+            added = False
             if self._ctx.blackboard is not None:
                 added = self._ctx.blackboard.add_flag(answer, step=self._ctx.current_step)
                 self._ctx.blackboard.add_fact(
@@ -116,6 +117,11 @@ class SubmitFlagTool(BaseTool):
                 return ToolResult(
                     ok=True,
                     summary=f"CHALLENGE COMPLETED! {res.message} (score_delta={res.score_delta})",
+                )
+            if not added and "Duplicate" in res.message:
+                return ToolResult(
+                    ok=True,
+                    summary=f"Flag already recorded earlier ({res.message}). Continue hunting remaining flags.",
                 )
             return ToolResult(
                 ok=True,
@@ -173,8 +179,10 @@ class UpdateBlackboardTool(BaseTool):
         step = self._ctx.current_step
 
         changed = False
+        progressed = False
         if entry_type == "fact":
             changed = bb.add_fact(content, evidence=detail, step=step)
+            progressed = changed
         elif entry_type == "target":
             status = kwargs.get("target_status", "probing")
             surface_type = str(kwargs.get("surface_type", "endpoint"))
@@ -186,12 +194,14 @@ class UpdateBlackboardTool(BaseTool):
                 notes=detail,
                 step=step,
             )
+            progressed = changed
         elif entry_type == "hypothesis":
             changed = bb.add_hypothesis(content)
         elif entry_type == "rule_out":
             changed = bb.rule_out(content, reason=detail or "confirmed dead end", step=step)
+            progressed = changed
 
-        if changed:
+        if progressed:
             self._ctx.blackboard_progressed = True
         return ToolResult(
             ok=True,
@@ -346,8 +356,11 @@ class SolverLoop:
         loaded: ChallengeCheckpoint | None = self.checkpoints.load_challenge_state(
             challenge.challenge_id, ChallengeCheckpoint
         )
-        if loaded is not None:
+        if loaded is not None and loaded.challenge_id == challenge.challenge_id:
             state = loaded
+            cstats_restore = self.budget.get_challenge_stats(challenge.challenge_id)
+            if state.global_step > cstats_restore.steps_used:
+                cstats_restore.steps_used = state.global_step
             self.logger.log_event(
                 "checkpoint_restore",
                 challenge_id=challenge.challenge_id,
@@ -427,9 +440,21 @@ class SolverLoop:
         tool_schemas = self.registry.openai_schemas()
 
         while True:
+            cstats = self.budget.get_challenge_stats(challenge.challenge_id)
+
             if max_steps_this_slice is not None and steps_this_slice >= max_steps_this_slice:
                 state.error_streak = 0
                 state.pro_error_streak = 0
+                if len(state.messages) > 2:
+                    slice_report = await self.handoff_mgr.create_handoff(
+                        epoch=state.chap_epoch,
+                        reason="slice_pause_compaction",
+                        blackboard=state.blackboard,
+                        recent_messages=state.messages,
+                        current_step=state.global_step,
+                        llm_router=None,
+                    )
+                    state.current_handoff_summary = slice_report.summary_text
                 await self._release_instance(state, reset_messages=True)
                 self._save_checkpoint(state)
                 return SolveOutcome(
@@ -473,6 +498,8 @@ class SolverLoop:
                     recent_messages=state.messages,
                     current_step=state.global_step,
                     llm_router=self.llm_router,
+                    budget=self.budget,
+                    logger=self.logger,
                 )
                 self.logger.log_event(
                     "chap_handoff",
@@ -496,34 +523,45 @@ class SolverLoop:
                 )
                 self._save_checkpoint(state)
 
-            # Evaluate HintChestPolicy in attack/endgame when stalled (skipped if hint_mode == 'disabled')
-            cstats = self.budget.get_challenge_stats(challenge.challenge_id)
+            # Evaluate HintChestPolicy gates BEFORE querying get_hint_info() so disabled/ineligible
+            # paths make zero side-effectful HTTP requests to /hint.
             if (
                 self.settings.hint_mode != "disabled"
                 and phase in ("attack", "endgame")
                 and cstats.stagnant_steps >= self.settings.budget.hint_stagnant_steps
             ):
-                hint_info = await self.adapter.get_hint_info(challenge.challenge_id)
+                min_steps_gate = (
+                    self.settings.budget.hint_min_steps_before_unlock * 2
+                    if self.settings.hint_mode == "extreme_fallback"
+                    else self.settings.budget.hint_min_steps_before_unlock
+                )
                 balance = await self.adapter.get_balance_points()
-                decision = await self.hint_policy.evaluate(
-                    challenge=challenge,
-                    stats=cstats,
-                    hint_info=hint_info,
-                    available_points=balance,
-                    phase=phase,
-                )
-                self.logger.log_event(
-                    "hint_decision",
-                    challenge_id=challenge.challenge_id,
-                    data={"should_unlock": decision.should_unlock, "reason": decision.reason},
-                )
-                if decision.should_unlock:
-                    hint_text = await self.adapter.unlock_hint(challenge.challenge_id)
-                    if hint_text not in state.blackboard.unlocked_hints:
-                        state.blackboard.unlocked_hints.append(hint_text)
-                    state.messages.append(
-                        {"role": "user", "content": f"[Unlocked Platform Hint]: {hint_text}"}
+                if (
+                    cstats.steps_used >= min_steps_gate
+                    and balance is not None
+                    and challenge.category in self.settings.budget.hint_high_stall_categories
+                    and not (self.settings.hint_mode == "extreme_fallback" and phase != "endgame")
+                ):
+                    hint_info = await self.adapter.get_hint_info(challenge.challenge_id)
+                    decision = await self.hint_policy.evaluate(
+                        challenge=challenge,
+                        stats=cstats,
+                        hint_info=hint_info,
+                        available_points=balance,
+                        phase=phase,
                     )
+                    self.logger.log_event(
+                        "hint_decision",
+                        challenge_id=challenge.challenge_id,
+                        data={"should_unlock": decision.should_unlock, "reason": decision.reason},
+                    )
+                    if decision.should_unlock:
+                        hint_text = await self.adapter.unlock_hint(challenge.challenge_id)
+                        if hint_text not in state.blackboard.unlocked_hints:
+                            state.blackboard.unlocked_hints.append(hint_text)
+                        state.messages.append(
+                            {"role": "user", "content": f"[Unlocked Platform Hint]: {hint_text}"}
+                        )
 
             t0 = time.monotonic()
             state.global_step += 1
@@ -629,7 +667,7 @@ class SolverLoop:
                         step_error_sig = f"{tc.name}:{result.error or result.summary[:80]}"
 
                     tool_content = result.summary
-                    if result.full_log_path:
+                    if result.full_log_path and result.full_log_path not in tool_content:
                         tool_content += f"\n[full_log_path={result.full_log_path}]"
 
                     # Attach dynamic status footer ONLY to the last tool message of this turn

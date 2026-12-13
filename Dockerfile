@@ -40,7 +40,7 @@ RUN bash -c ' \
 
 WORKDIR /app
 
-# Cache Python build & third-party dependencies in a separate layer before copying app source
+# Cache Python build, third-party dependencies, and compact security helper libraries
 RUN pip install --no-cache-dir \
     "setuptools>=68.0" \
     "wheel" \
@@ -50,7 +50,10 @@ RUN pip install --no-cache-dir \
     "pydantic-settings>=2.3.0" \
     "pyyaml>=6.0.1" \
     "python-dotenv>=1.0.1" \
-    "tenacity>=8.2.3"
+    "tenacity>=8.2.3" \
+    "pyjwt>=2.8.0" \
+    "pycryptodome>=3.20.0" \
+    "beautifulsoup4>=4.12.0"
 
 COPY pyproject.toml README.md ./
 COPY config/ ./config/

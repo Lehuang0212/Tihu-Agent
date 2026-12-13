@@ -9,13 +9,23 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from tihu_agent.adapters.base import ChallengeSpec
 from tihu_agent.core.blackboard import Blackboard
 
 if TYPE_CHECKING:
+    from tihu_agent.core.budget import BudgetTracker
     from tihu_agent.core.llm_router import LLMRouter
+    from tihu_agent.utils.logger import TraceLogger
+
+
+class PostMortemPayload(BaseModel):
+    """Strict schema for Flash post-mortem distillation JSON."""
+
+    target_signatures: list[str] = Field(default_factory=list)
+    effective_tactics: list[str] = Field(default_factory=list)
+    dead_ends: list[str] = Field(default_factory=list)
 
 
 def _tokenize_keywords(text: str) -> set[str]:
@@ -54,8 +64,12 @@ class EvolutionMemory:
         with self.experiences_path.open("r", encoding="utf-8") as fh:
             for line in fh:
                 stripped = line.strip()
-                if stripped:
+                if not stripped:
+                    continue
+                try:
                     cards.append(ExperienceCard.model_validate_json(stripped))
+                except (ValidationError, ValueError):
+                    continue
         return cards
 
     def append_card(self, card: ExperienceCard) -> ExperienceCard:
@@ -72,6 +86,8 @@ class EvolutionMemory:
         blackboard: Blackboard,
         solved: bool,
         llm_router: LLMRouter | None = None,
+        budget: BudgetTracker | None = None,
+        logger: TraceLogger | None = None,
     ) -> ExperienceCard:
         """Distill a compact experience card when a challenge ends (solved or switched)."""
         signatures = sorted(
@@ -86,16 +102,40 @@ class EvolutionMemory:
         # Optional Flash-tier distillation when llm_router is enabled and live
         if llm_router is not None and llm_router.supports_distillation:
             try:
-                distilled = await llm_router.summarize_post_mortem(
+                distilled, usage, model_name = await llm_router.summarize_post_mortem(
                     challenge=challenge,
                     blackboard_md=blackboard.to_snapshot_markdown(),
                     solved=solved,
                     template_path=self.post_mortem_prompt_path,
                 )
-                if distilled:
-                    effective_tactics = distilled.get("effective_tactics") or effective_tactics
-                    dead_ends = distilled.get("dead_ends") or dead_ends
-                    signatures = distilled.get("target_signatures") or signatures
+                if budget is not None:
+                    cost = budget.record_llm_usage(
+                        llm_router.settings,
+                        challenge_id=challenge.challenge_id,
+                        tier="fast",
+                        prompt_tokens=usage.prompt_tokens,
+                        cached_tokens=usage.cached_tokens,
+                        completion_tokens=usage.completion_tokens,
+                    )
+                    if logger is not None:
+                        logger.log_event(
+                            "post_mortem_llm_call",
+                            challenge_id=challenge.challenge_id,
+                            model=model_name,
+                            tier="fast",
+                            usage={
+                                "prompt_tokens": usage.prompt_tokens,
+                                "cached_tokens": usage.cached_tokens,
+                                "completion_tokens": usage.completion_tokens,
+                                "cost_usd": cost,
+                            },
+                        )
+                if distilled is not None:
+                    validated = PostMortemPayload.model_validate(distilled)
+                    effective_tactics = [s[:200] for s in validated.effective_tactics[:8]]
+                    dead_ends = [s[:200] for s in validated.dead_ends[:8]]
+                    if validated.target_signatures:
+                        signatures = [s[:80] for s in validated.target_signatures[:12]]
             except Exception:
                 # Deterministic blackboard extraction remains reliable fallback
                 pass
@@ -112,7 +152,7 @@ class EvolutionMemory:
         return self.append_card(card)
 
     def retrieve_top_k(self, challenge: ChallengeSpec, k: int = 3) -> list[ExperienceCard]:
-        """Retrieve Top-K relevant historical experience cards by domain + signature overlap."""
+        """Retrieve Top-K relevant historical experience cards requiring actual keyword overlap."""
         cards = self.load_all()
         if not cards:
             return []
@@ -121,14 +161,18 @@ class EvolutionMemory:
         for card in cards:
             if card.challenge_id == challenge.challenge_id:
                 continue
-            score = 0.0
-            if card.domain == challenge.category:
-                score += 3.0
+            if not card.effective_tactics and not card.dead_ends:
+                continue
             card_tokens = {t.lower() for t in card.target_signatures} | _tokenize_keywords(
                 " ".join(card.effective_tactics)
             )
             overlap = len(query_tokens & card_tokens)
-            score += float(overlap)
+            # Require real token overlap when query has tokens so unrelated cards aren't injected
+            if query_tokens and overlap == 0:
+                continue
+            score = float(overlap)
+            if card.domain == challenge.category:
+                score += 2.0
             if card.solved:
                 score += 1.5
             if score > 0:

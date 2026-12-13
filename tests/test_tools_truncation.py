@@ -42,7 +42,7 @@ class TestToolsTruncation(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(len(full_path.read_text(encoding="utf-8")), 8000)
 
     async def test_bash_tool_truncates_large_stdout_and_kills_timed_out_process(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=(sys.platform == "win32")) as tmpdir:
             log_dir = Path(tmpdir)
             bash = BashTool(default_cwd=log_dir)
 
@@ -68,7 +68,7 @@ class TestToolsTruncation(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(res_timeout.error, "timeout")
 
     async def test_python_tool_execution_truncation_save_and_timeout(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=(sys.platform == "win32")) as tmpdir:
             ws = Path(tmpdir)
             log_dir = ws / "logs"
             scripts_dir = ws / "custom_scripts"

@@ -20,7 +20,7 @@ from tihu_agent.adapters import (
     PlatformAdapter,
     TSecBenchAdapter,
 )
-from tihu_agent.core import LLMRouter, Orchestrator
+from tihu_agent.core import BudgetTracker, LLMRouter, Orchestrator
 from tihu_agent.tools import (
     AgentVsAgentProber,
     BaseTool,
@@ -153,7 +153,9 @@ async def run_agent(args: argparse.Namespace) -> int:
         settings,
         transport=transport,
         supports_distillation=(not args.offline_mock),
+        record_payloads=False,
     )
+    shared_budget = BudgetTracker()
     subagent_tools: list[BaseTool] = [
         CodeTool(root_dir=settings.workspace_dir),
         HttpTool(),
@@ -165,6 +167,7 @@ async def run_agent(args: argparse.Namespace) -> int:
         settings=settings,
         llm_router=llm_router,
         tools=subagent_tools,
+        budget=shared_budget,
         logger=logger,
     )
     tools: list[BaseTool] = [
@@ -187,6 +190,7 @@ async def run_agent(args: argparse.Namespace) -> int:
         llm_router=llm_router,
         tools=tools,
         logger=logger,
+        budget=shared_budget,
     )
 
     loop = asyncio.get_running_loop()

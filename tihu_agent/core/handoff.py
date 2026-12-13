@@ -10,7 +10,18 @@ from pydantic import BaseModel, Field
 from tihu_agent.core.blackboard import Blackboard
 
 if TYPE_CHECKING:
+    from tihu_agent.core.budget import BudgetTracker
     from tihu_agent.core.llm_router import LLMRouter
+    from tihu_agent.utils.logger import TraceLogger
+
+
+class ChapCompactionPayload(BaseModel):
+    """Strict schema for CHAP compaction JSON returned by LLMRouter."""
+
+    summary_text: str = ""
+    new_facts: list[str] = Field(default_factory=list)
+    dead_ends: list[str] = Field(default_factory=list)
+    next_priorities: list[str] = Field(default_factory=list)
 
 
 class HandoffReport(BaseModel):
@@ -60,6 +71,8 @@ class ChapHandoffManager:
         recent_messages: list[dict[str, Any]],
         current_step: int,
         llm_router: LLMRouter | None = None,
+        budget: BudgetTracker | None = None,
+        logger: TraceLogger | None = None,
     ) -> HandoffReport:
         """Compact recent epoch messages into Blackboard updates and a clean HandoffReport."""
         new_facts: list[str] = []
@@ -78,20 +91,46 @@ class ChapHandoffManager:
             elif role == "assistant" and not msg.get("tool_calls"):
                 next_priorities.append(content[:200])
 
-        # Optional LLM compaction if router supports it
+        # Optional LLM compaction with strict Pydantic schema validation before mutating Blackboard
         summary_text = ""
         if llm_router is not None and llm_router.supports_distillation:
             try:
-                compacted = await llm_router.summarize_chap_handoff(
+                compacted, usage, model_name = await llm_router.summarize_chap_handoff(
                     blackboard_md=blackboard.to_snapshot_markdown(),
                     recent_messages=recent_messages[2:],
                     template_path=self.handoff_prompt_path,
                 )
-                if compacted:
-                    summary_text = str(compacted.get("summary_text") or "").strip()
-                    new_facts.extend(compacted.get("new_facts") or [])
-                    dead_ends.extend(compacted.get("dead_ends") or [])
-                    next_priorities = compacted.get("next_priorities") or next_priorities
+                if budget is not None:
+                    cost = budget.record_llm_usage(
+                        llm_router.settings,
+                        challenge_id=blackboard.challenge_id,
+                        tier="fast",
+                        prompt_tokens=usage.prompt_tokens,
+                        cached_tokens=usage.cached_tokens,
+                        completion_tokens=usage.completion_tokens,
+                    )
+                    if logger is not None:
+                        logger.log_event(
+                            "chap_llm_call",
+                            challenge_id=blackboard.challenge_id,
+                            model=model_name,
+                            tier="fast",
+                            usage={
+                                "prompt_tokens": usage.prompt_tokens,
+                                "cached_tokens": usage.cached_tokens,
+                                "completion_tokens": usage.completion_tokens,
+                                "cost_usd": cost,
+                            },
+                        )
+                if compacted is not None:
+                    validated = ChapCompactionPayload.model_validate(compacted)
+                    summary_text = validated.summary_text.strip()[:1200]
+                    new_facts.extend(s.strip()[:300] for s in validated.new_facts[:10] if s.strip())
+                    dead_ends.extend(s.strip()[:300] for s in validated.dead_ends[:10] if s.strip())
+                    if validated.next_priorities:
+                        next_priorities = [
+                            s.strip()[:300] for s in validated.next_priorities[:5] if s.strip()
+                        ]
             except Exception:
                 summary_text = ""
 
@@ -111,6 +150,9 @@ class ChapHandoffManager:
                 f"Ruled out: {len(blackboard.ruled_out)}. "
                 f"Recent observations: {recent_obs}"
             )
+
+        if next_priorities and "Next priorities:" not in summary_text:
+            summary_text += "\nNext priorities: " + "; ".join(next_priorities[:5])
 
         return HandoffReport(
             epoch=epoch,

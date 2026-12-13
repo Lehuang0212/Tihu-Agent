@@ -84,13 +84,19 @@ class TraceLogger:
         return record
 
     def read_events(self) -> list[dict[str, Any]]:
-        """Read all recorded JSONL events for inspection or verification."""
+        """Read all valid recorded JSONL events, skipping any truncated/corrupted lines."""
         if not self.trace_file.exists():
             return []
         events: list[dict[str, Any]] = []
         with self.trace_file.open("r", encoding="utf-8") as fh:
             for line in fh:
                 stripped = line.strip()
-                if stripped:
-                    events.append(json.loads(stripped))
+                if not stripped:
+                    continue
+                try:
+                    parsed = json.loads(stripped)
+                    if isinstance(parsed, dict):
+                        events.append(parsed)
+                except json.JSONDecodeError:
+                    continue
         return events
