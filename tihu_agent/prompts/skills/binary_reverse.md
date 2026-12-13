@@ -1,37 +1,28 @@
-# Binary & Reverse Skill Checklist
+# Binary & Reverse Skill Checklist（二进制/逆向/PWN 实战清单）
 
-You have an ELF/PE/Mach-O binary (or firmware/image). Static analysis first, scripted dynamic verification second, submit only proven flags.
+工具箱：`binary_inspect`（静态）、`bash_exec`（运行/gdb/strace/ltrace 批处理）、`python_exec`（pwntools/z3-solver/pycryptodome，脚本 `save_name`）。
 
-## Step 1 — Triage (binary_inspect overview)
-- Start with `binary_inspect action=overview` on the binary: file type, bits, architecture, plus checksec (NX/PIE/Canary/RELRO/ASLR hints). The protection profile decides your route:
-  - Canary present -> leak it first in PWN. PIE -> leak base. Partial RELRO -> GOT overwrite. Full RELRO -> __malloc_hook / FSOP / ROP alternative.
-- `binary_inspect action=file` for exact type; note if it is a script, archive, or firmware (then switch approach).
+## Step 1 三检（binary_inspect overview）
+- `overview` 看类型/架构/checksec（NX/PIE/Canary/RELRO）决定路线：
+  Canary → 先泄漏；PIE → 先泄漏基址；部分 RELRO → GOT 覆写；全 RELRO → `__malloc_hook`/FSOP/ROP。
+- 脚本（py/jar）/固件 → 转解包/源码流程。
 
-## Step 2 — Cheap Wins: strings & symbols
-- `binary_inspect action=strings` with `filter_pattern` targeting: `flag|win|puts|system|/bin/sh|password|correct|usage|error|key|secret`.
-- `binary_inspect action=nm` (or `extra_args=["-a"]`) for symbol tables — function names often reveal the check routine (`check`, `validate`, `verify`, `encrypt`, `decrypt`, `win`).
-- `binary_inspect action=readelf` (headers/sections) to locate .rodata, .plt/.got, and interesting section addresses.
+## Step 2 静态情报
+- `strings` 加 `filter_pattern`：`flag|win|puts|system|/bin/sh|password|correct|usage|error|key|secret`。
+- `nm` 找符号；`readelf` 看节（.rodata/.plt/.got）；`objdump` 反汇编，用 `extra_args`（`--start-address/--stop-address`）切片，或对 `full_log_path` 用 `code_inspect read_lines` 精读。
 
-## Step 3 — Disassembly & Algorithm Recovery
-- `binary_inspect action=objdump` (defaults to `-d -M intel`) to disassemble; use `extra_args=["-d","-M","intel","--start-address=...","--stop-address=..."]` for slices, or `extra_args=["-s","-j",".rodata"]` for data.
-- Locate the validation routine (strcmp/xor/compare loops). Recover the algorithm: read constants from disassembly, reimplement in `python_exec`, then invert or brute-force:
-  - XOR/rot ciphers -> derive key from .rodata constants.
-  - Comparison chains -> extract expected values byte-by-byte.
-  - Length checks and error strings pin down each stage.
-- If output is truncated, use `code_inspect action=read_lines` on the returned `full_log_path` to read specific address ranges — do not re-dump the whole binary repeatedly.
+## Step 3 逆向求解
+- 定位校验函数（cmp/strcmp/xor 循环），`python_exec` 复现算法：
+  - XOR/rot → 从 .rodata 常数推密钥；
+  - 逐段比较 → 逐段还原期望值；
+  - **约束式校验 → z3-solver**：把校验逻辑写成 SMT 约束直接求解输入。
+- 候选输入必须**跑真实二进制验证**（`bash_exec` 管道/argv 输入），打印成功才提交。
 
-## Step 4 — Dynamic Verification & PWN
-- Run the binary locally first: `bash_exec` with crafted input (echo/printf piped in), observe exact behavior/crash/leak.
-- For PWN: build the exploit in `python_exec` using `pwntools` if available (else plain `subprocess`/socket scripts):
-  - Leak canary/base via format string or output overflow; compute offsets with cyclic patterns (`pwn.cyclic`).
-  - ROP: hunt gadgets via `binary_inspect action=objdump` + `grep` in `python_exec` (`pop rdi; ret`, `syscall`, `ret`), or `ROPgadget` via `bash_exec` if installed.
-  - one_gadget / ret2libc / GOT overwrite depending on RELRO; keep the final payload in a `save_name` script.
-- Verify the exploit WORKS locally end-to-end (shell obtained / flag function called) before touching the remote or submitting.
+## Step 4 PWN（python_exec + pwntools）
+- 先本地：`bash_exec` 运行，`gdb -batch` 断点看寄存器/内存、`strace` 看系统调用。
+- 偏移用 cyclic；泄漏：fmt-string（`%n$p` 链）拿 canary/基址；gadget 用 objdump 输出 grep（`pop rdi`/`ret`/`syscall`）；按 RELRO 选 ret2libc/GOT 覆写；堆题再考虑 tcache poisoning。
+- exploit 存 `save_name`：本地打通 → 换远程 host/port 参数 → 收 Flag → `submit_flag`。
 
-## Step 5 — Remote & Flag
-- Remote: same `python_exec` exploit with target host/port args; capture the flag; `submit_flag` it.
-- If the binary is a reversing-only challenge, the flag is usually the recovered plaintext/key — verify by running the binary with it (it should print success) before submitting.
-
-## Step 6 — Bookkeeping & Isolation
-- Record constants, addresses, and algorithm findings as `fact`; failed routes (e.g. "no format string vulnerability in main") as `rule_out`.
-- Delegate deep single-function analysis or huge disassembly review to `run_subagent` to protect your context.
+## Step 5 记账与外判
+- 常数/地址/算法结论记 `fact`（带证据）；失败路线 `rule_out`（如 "main 无 fmt-string 漏洞"）。
+- 大段反汇编/单函数深析外包 `run_subagent`（含 binary_inspect + python_exec + code_inspect）。

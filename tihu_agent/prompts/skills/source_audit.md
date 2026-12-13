@@ -1,43 +1,41 @@
-# Source Audit Skill Checklist
+# Source Audit Skill Checklist（源码审计实战清单）
 
-You have source code (or attachments). Static analysis first, then empirical PoC. Never claim a bug exists until a script proves it.
+有源码先静态后实证：先用 `code_inspect` 建图，再用 `run_subagent` 外包大面排查，最后 `python_exec` 写 PoC 证明。没 PoC 不报洞。
 
-## Step 1 — Build the Map (code_inspect)
-- `code_inspect action=tree` on the project root (`max_depth` 3, then deeper on interesting dirs) to learn layout and stack (framework, language, config files, migrations, tests).
-- Identify framework & entrypoints from filenames and headers (Django/Flask/Spring/Gin/Express...).
+## Step 1 建图（code_inspect）
+- `code_inspect action=tree`（max_depth 3，热点目录加深）定技术栈与框架。
+- 先挖配置/密钥：`search` `SECRET|password|token|api_key|BEGIN RSA|PRIVATE KEY`。
 
-## Step 2 — Routes, Middleware & Auth Model
-- `code_inspect action=search` for route registration patterns, e.g.: `@app\.route|@router\.|router\.(get|post|put|delete)|app\.(get|post)|urlpatterns|routes\.`, `include_glob=*.py` or the relevant extension.
-- Search auth middleware & guards: `middleware|require_|login_required|is_authenticated|session|jwt|authorization|permission`.
-- Build the route -> auth requirement table. Routes with missing/weak guards are prime targets. Record routes as Blackboard `target` nodes (`surface_type=http_route`).
+## Step 2 路由与入口
+- `search`（regex=true）路由注册：`@app\.route|@router\.|app\.(get|post|put|delete)|router\.(get|post)|urlpatterns|Route\("`。
+- 建「路由→鉴权要求」表；缺守卫的路由登记 `target`（`http_route`）。
 
-## Step 3 — Hunt Dangerous Sinks
-- `code_inspect action=search` across the codebase for sink patterns (pick the language-appropriate ones):
-  - Command exec: `os\.system|subprocess|exec\(|eval\(|shell_exec|Runtime\.getRuntime|child_process`
-  - Deserialization: `pickle\.loads|yaml\.load|unserialize|ObjectInputStream|json\.loads.*object_hook`
-  - Template injection: `render_template_string|Template\(|ejs\.render|v-html`
-  - SQL: string-built queries `SELECT.*%s|\.format\(.*SELECT|execute\(.*\+|raw\(|f"SELECT`
-  - File/path: `file_get_contents|open\(|readFile|include\s*\(|require\s*\(` near user input
-  - SSRF: `requests\.(get|post)|urllib|http\.request|axios` fed by user-controlled URLs
-- Use `regex=true` with OR-alternations; keep `max_results` low (60) and narrow with `include_glob`.
+## Step 3 鉴权链审计
+- `search` 中间件/守卫：`middleware|login_required|is_authenticated|require_|jwt|session|authorization|permission`，`read_lines` 精读注册顺序。
+- 每路由三问：签名真的校验了吗？每个分支都查角色吗？默认放行还是默认拒绝？
 
-## Step 4 — Trace Dataflow to Confirmation
-- For each hit: `code_inspect action=read_lines` around the match (e.g. 60 lines before/after) to see whether input is truly user-controlled and unfiltered.
-- Ask for each candidate: Where does input enter? What validation/filtering happens? Does it reach the sink unsanitized?
-- Record confirmed candidates as `hypothesis`; record audited-but-safe code paths as `rule_out` to avoid re-reading them.
+## Step 4 Sink 与数据流
+- `search` 各语言危险 Sink：
+  - exec：`os\.system|subprocess|exec\(|eval\(|shell_exec|Runtime\.getRuntime|child_process`
+  - 反序列化：`pickle\.loads|yaml\.load|unserialize|ObjectInputStream`
+  - 模板：`render_template_string|Template\(|ejs\.render|v-html`
+  - SQL：`SELECT.*%s|execute\(.*\+|\.format\(.*SELECT|raw\(|f"SELECT`
+  - 文件：`open\(|readFile|file_get_contents|include\s*\(`（近用户输入处）
+  - SSRF：`requests\.(get|post)|urllib|http\.request|axios`（URL 受用户控）
+- 每个命中点 `read_lines` 前后 ±60 行确认「用户可控 + 未过滤」。
+- 确认可疑 → `hypothesis`；审完安全的路径 → `rule_out`（不重读）。
 
-## Step 5 — Delegate Bulk Work (run_subagent)
-Outsource wide scans so your context stays clean. Example tasks:
-- "List every HTTP route in <dir> with its auth requirements and handler file:line."
-- "Find every SQL query in <dir> built by string concatenation/format with user input; report file:line and input source."
-- "Analyze the auth flow in <file>: is the JWT signature verified? Is there a role check on each endpoint?"
-Use `tier=pro` for complex logic analysis, `max_steps` 6-8; read only the returned conclusion.
+## Step 5 外包大面排查（run_subagent）
+子代理只有：`code_inspect`、只读 `http_client`（仅 GET/HEAD/OPTIONS）、`binary_inspect`、`python_exec`，无 bash。任务模板：
+- "列出 <目录> 全部 HTTP 路由：handler 文件:行号 + 鉴权要求。"
+- "找出 <目录> 所有由字符串拼接/format 且含用户输入的 SQL：文件:行号 + 输入来源。"
+- "审计 <文件> 鉴权：JWT 验签是否真实执行？每个分支都有角色检查吗？"
+`context` 给精确路径；复杂逻辑 `tier=pro`、`max_steps` 6-8；只读结论。
 
-## Step 6 — Proof-by-Exploitation (python_exec)
-- Write a `python_exec` script that reproduces the bug locally: import the vulnerable function with crafted input, or start a minimal local copy of the app and fire the exploit request.
-- Confirm the observable effect (RCE echo, SQL dump, file read) — only then is the finding a fact.
-- Save good exploit scripts with `save_name` for cross-challenge reuse.
+## Step 6 实证（python_exec）
+- 本地复现：导入漏洞函数喂构造输入，或起最小副本打 exploit。
+- 观察到实际效果（RCE 回显/SQL 出数据/文件读取）才算数，才记 `fact`（带 `detail` 证据）。
 
-## Step 7 — Bookkeeping
-- `fact` for each verified vulnerability with evidence; `rule_out` for each tested-and-safe path (with reason) so later epochs don't re-audit it.
-- If the target is a real deployment, pivot to web/pentest flow with the routes+sinks from code as the precise attack map.
+## Step 7 记账
+- 每个验证过的洞 `fact` + `detail` 证据；安全路径 `rule_out` + 理由。
+- 源码结论即活体攻击地图：拿路由 + Sink 转 Web/内网渗透流程。
