@@ -6,6 +6,7 @@ import asyncio
 import contextvars
 import hashlib
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any, Literal
@@ -584,6 +585,116 @@ class IntentWorker:
             self.registry.register(SubmitObservationTool())
         self.registry.freeze_schemas()
 
+    @staticmethod
+    def _merge_obs_json(obs_buf: _ObservationBuffer, parsed: dict[str, Any]) -> bool:
+        expected_obs_keys = {
+            "summary",
+            "discovered_facts",
+            "discovered_credentials",
+            "new_surfaces",
+            "ruled_out_paths",
+            "candidate_flags",
+        }
+        has_valid_obs = (
+            isinstance(parsed, dict)
+            and bool(set(parsed.keys()) & expected_obs_keys)
+            and (
+                bool(str(parsed.get("summary") or "").strip())
+                or bool(parsed.get("discovered_facts"))
+                or bool(parsed.get("candidate_flags"))
+                or bool(parsed.get("new_surfaces"))
+                or bool(parsed.get("ruled_out_paths"))
+            )
+        )
+        if not has_valid_obs:
+            return False
+        if not obs_buf.summary and parsed.get("summary"):
+            obs_buf.summary = str(parsed["summary"]).strip()
+        for f_item in parsed.get("discovered_facts") or []:
+            if isinstance(f_item, dict) and f_item.get("statement"):
+                obs_buf.discovered_facts.append(
+                    {
+                        "statement": str(f_item["statement"]).strip(),
+                        "evidence": str(f_item.get("evidence", "")).strip(),
+                    }
+                )
+        for cred in parsed.get("discovered_credentials") or []:
+            c_s = str(cred).strip()
+            if c_s and c_s not in obs_buf.discovered_credentials:
+                obs_buf.discovered_credentials.append(c_s)
+        for surf in parsed.get("new_surfaces") or []:
+            if isinstance(surf, dict) and surf.get("target"):
+                obs_buf.new_surfaces.append(
+                    {
+                        "target": str(surf["target"]).strip(),
+                        "surface_type": str(surf.get("surface_type", "endpoint")),
+                        "status": str(surf.get("status", "probing")),
+                        "notes": str(surf.get("notes", "")),
+                    }
+                )
+        for dead in parsed.get("ruled_out_paths") or []:
+            if isinstance(dead, dict) and dead.get("item"):
+                obs_buf.ruled_out_paths.append(
+                    {
+                        "item": str(dead["item"]).strip(),
+                        "reason": str(dead.get("reason", "dead end")).strip(),
+                    }
+                )
+        for fl in parsed.get("candidate_flags") or []:
+            fl_s = str(fl).strip()
+            if fl_s and fl_s not in obs_buf.candidate_flags:
+                obs_buf.candidate_flags.append(fl_s)
+        if parsed.get("session_name") and not obs_buf.session_name:
+            obs_buf.session_name = str(parsed["session_name"]).strip()
+        if parsed.get("role_hint") and not obs_buf.role_hint:
+            obs_buf.role_hint = str(parsed["role_hint"]).strip()
+        return True
+
+    @staticmethod
+    def _populate_wrapup_fallback(
+        obs_buf: _ObservationBuffer,
+        *,
+        ticket: IntentTicket,
+        tool_snippets: list[str],
+        last_text: str,
+        real_evidence_refs: list[str],
+    ) -> None:
+        raw_src = last_text or (tool_snippets[-1] if tool_snippets else "")
+        condensed = " ".join(raw_src.split())[:220] if raw_src else f"已围绕 {ticket.target_surface or ticket.goal[:40]} 完成探测"
+        if not obs_buf.summary:
+            obs_buf.summary = f"[wrapup_fallback] {condensed}"
+        joined = "\n".join(tool_snippets[-4:])
+        found_paths: list[str] = []
+        for m in re.findall(r"(?<![a-zA-Z0-9._-])(/[a-zA-Z0-9_.-]{2,48})", joined):
+            low = m.lower()
+            if any(low.startswith(p) for p in ("/app/", "/tmp/", "/usr/", "/etc/", "/var/", "/ms-")):
+                continue
+            if low.endswith((".css", ".png", ".jpg", ".svg", ".ico", ".woff", ".log")):
+                continue
+            if m not in found_paths:
+                found_paths.append(m)
+            if len(found_paths) >= 3:
+                break
+        if found_paths:
+            for rp in found_paths:
+                obs_buf.new_surfaces.append(
+                    {
+                        "target": rp,
+                        "surface_type": "http_route",
+                        "status": "probing",
+                        "notes": "wrapup_fallback 候选线索（工具返回末步路径提取）",
+                    }
+                )
+        elif ticket.target_surface:
+            obs_buf.new_surfaces.append(
+                {
+                    "target": ticket.target_surface[:120],
+                    "surface_type": "endpoint",
+                    "status": "probing",
+                    "notes": f"wrapup_fallback 候选线索（已积累 {len(real_evidence_refs)} 份工具输出日志）",
+                }
+            )
+
     async def run_intent(
         self,
         *,
@@ -669,6 +780,11 @@ class IntentWorker:
                     if hasattr(tobj, "pin_scope") and callable(getattr(tobj, "pin_scope")):
                         try:
                             tobj.pin_scope(worker_scope)
+                        except Exception:
+                            pass
+                    if hasattr(tobj, "set_default_base_url") and callable(getattr(tobj, "set_default_base_url")):
+                        try:
+                            tobj.set_default_base_url(challenge.target_url, scope=worker_scope)
                         except Exception:
                             pass
                 if initial_sessions:
@@ -762,66 +878,8 @@ class IntentWorker:
 
                     if not resp.tool_calls:
                         parsed = _extract_json_dict(current_text) if current_text else None
-                        expected_obs_keys = {
-                            "summary",
-                            "discovered_facts",
-                            "discovered_credentials",
-                            "new_surfaces",
-                            "ruled_out_paths",
-                            "candidate_flags",
-                        }
-                        has_valid_obs = (
-                            isinstance(parsed, dict)
-                            and bool(set(parsed.keys()) & expected_obs_keys)
-                            and (
-                                bool(str(parsed.get("summary") or "").strip())
-                                or bool(parsed.get("discovered_facts"))
-                                or bool(parsed.get("candidate_flags"))
-                                or bool(parsed.get("new_surfaces"))
-                                or bool(parsed.get("ruled_out_paths"))
-                            )
-                        )
-                        if parsed is not None and has_valid_obs:
-                            if not obs_buf.summary and parsed.get("summary"):
-                                obs_buf.summary = str(parsed["summary"]).strip()
-                            for f_item in parsed.get("discovered_facts") or []:
-                                if isinstance(f_item, dict) and f_item.get("statement"):
-                                    obs_buf.discovered_facts.append(
-                                        {
-                                            "statement": str(f_item["statement"]).strip(),
-                                            "evidence": str(f_item.get("evidence", "")).strip(),
-                                        }
-                                    )
-                            for cred in parsed.get("discovered_credentials") or []:
-                                c_s = str(cred).strip()
-                                if c_s and c_s not in obs_buf.discovered_credentials:
-                                    obs_buf.discovered_credentials.append(c_s)
-                            for surf in parsed.get("new_surfaces") or []:
-                                if isinstance(surf, dict) and surf.get("target"):
-                                    obs_buf.new_surfaces.append(
-                                        {
-                                            "target": str(surf["target"]).strip(),
-                                            "surface_type": str(surf.get("surface_type", "endpoint")),
-                                            "status": str(surf.get("status", "probing")),
-                                            "notes": str(surf.get("notes", "")),
-                                        }
-                                    )
-                            for dead in parsed.get("ruled_out_paths") or []:
-                                if isinstance(dead, dict) and dead.get("item"):
-                                    obs_buf.ruled_out_paths.append(
-                                        {
-                                            "item": str(dead["item"]).strip(),
-                                            "reason": str(dead.get("reason", "dead end")).strip(),
-                                        }
-                                    )
-                            for fl in parsed.get("candidate_flags") or []:
-                                fl_s = str(fl).strip()
-                                if fl_s and fl_s not in obs_buf.candidate_flags:
-                                    obs_buf.candidate_flags.append(fl_s)
-                            if parsed.get("session_name") and not obs_buf.session_name:
-                                obs_buf.session_name = str(parsed["session_name"]).strip()
-                            if parsed.get("role_hint") and not obs_buf.role_hint:
-                                obs_buf.role_hint = str(parsed["role_hint"]).strip()
+                        if parsed is not None and self._merge_obs_json(obs_buf, parsed):
+                            pass
                         elif not obs_buf.submitted:
                             final_status = "inconclusive"
                             final_ok = False
@@ -849,25 +907,40 @@ class IntentWorker:
                                 **exec_kwargs,
                             )
 
+                        _validation_errors = {
+                            "invalid_url",
+                            "empty_url",
+                            "invalid_action",
+                            "empty_payloads",
+                            "tool_not_allowed",
+                            "missing_path",
+                        }
+                        is_validation_err = (not res.ok) and (str(res.error or "") in _validation_errors)
+
                         if tc.name not in ("submit_observation", "query_ledger"):
                             if res.full_log_path:
                                 real_evidence_refs.append(f"log:{res.full_log_path}")
                             elif res.ok:
                                 real_evidence_refs.append(f"tool:{tc.name}:{ticket.intent_id}:s{step}")
-                            if res.summary:
+                            if res.summary and not is_validation_err:
                                 tool_snippets.append(res.summary[:1500])
-                            sig_raw = f"{tc.name}:{res.ok}:{res.error or ''}:{res.summary[:240]}"
-                            step_resp_sigs.append(hashlib.sha256(sig_raw.encode("utf-8")).hexdigest()[:12])
+                            if not is_validation_err:
+                                sig_raw = f"{tc.name}:{res.ok}:{res.error or ''}:{res.summary[:240]}"
+                                step_resp_sigs.append(hashlib.sha256(sig_raw.encode("utf-8")).hexdigest()[:12])
 
-                        if not res.ok:
+                        if not res.ok and not is_validation_err:
                             step_had_err = True
                             step_err_sig = f"{tc.name}:{res.error or res.summary[:80]}"
 
                         content = res.summary
+                        if is_validation_err:
+                            content += "\n[参数校验提示：此错误为工具入参格式问题，请修正 URL/参数重试，不代表目标死路]"
                         if res.full_log_path and res.full_log_path not in content:
                             content += f"\n[full_log_path={res.full_log_path}]"
                         if idx == len(resp.tool_calls) - 1:
                             content += f"\n[IntentWorker {ticket.intent_id} 步数 {step}/{max_steps_cap} 模式={execution_mode}]"
+                            if step == max_steps_cap and not obs_buf.submitted:
+                                content += "\n[步数将尽：下一步禁止再调探测工具，必须立即 submit_observation 汇总交差]"
                         messages.append({"role": "tool", "tool_call_id": tc.id, "content": content})
 
                     if obs_buf.should_stop_early:
@@ -912,15 +985,126 @@ class IntentWorker:
                         error_streak = 0
                         last_error_sig = None
 
+                # Forced Wrap-Up Turn when worker exhausted steps after calling tools without submitting observations
                 if (
-                    final_status == "completed"
-                    and steps_used >= max_steps_cap
+                    steps_used >= max_steps_cap
+                    and tool_calls_count > 0
                     and not obs_buf.submitted
                     and not obs_buf.candidate_flags
                     and not obs_buf.discovered_facts
+                    and final_status not in ("cancelled", "budget_exhausted")
+                    and (deadline_mono is None or (deadline_mono - time.monotonic()) > 1.0)
                 ):
+                    wrap_schemas = [
+                        s
+                        for s in tool_schemas
+                        if s.get("function", {}).get("name") == "submit_observation"
+                    ]
+                    wrap_messages = list(messages)
+                    wrap_messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "[强制收官交差步] 主探测步数已用尽。本步仅允许调用 submit_observation，"
+                                "禁止调用任何探测/执行工具。请立即整理并提交你已经验证出的事实、新增接口、"
+                                "已排除死路、登录 session_name 与精炼结论！"
+                            ),
+                        }
+                    )
+                    try:
+                        wrap_resp = await self.llm_router.chat(
+                            tier="fast",
+                            messages=wrap_messages,
+                            tools=wrap_schemas or None,
+                            record_payload=False,
+                            scope_key=scope_key,
+                            role="intent_worker",
+                            challenge_id=challenge.challenge_id,
+                        )
+                        w_cost = 0.0
+                        if wrap_resp.receipts:
+                            for rec in wrap_resp.receipts:
+                                acc, c_delta = self.budget.record_receipt(
+                                    self.settings, rec, challenge_id=challenge.challenge_id, tier="fast"
+                                )
+                                if acc and c_delta is not None:
+                                    w_cost = round(w_cost + c_delta, 8)
+                                elif not acc and rec.cost_usd is not None:
+                                    w_cost = round(w_cost + float(rec.cost_usd), 8)
+                        else:
+                            w_cost = self.budget.record_llm_usage(
+                                self.settings,
+                                challenge_id=challenge.challenge_id,
+                                tier="fast",
+                                prompt_tokens=wrap_resp.usage.prompt_tokens,
+                                cached_tokens=wrap_resp.usage.cached_tokens,
+                                completion_tokens=wrap_resp.usage.completion_tokens,
+                                usage_known=wrap_resp.usage_known,
+                                cache_known=wrap_resp.cache_known,
+                                role="intent_worker",
+                                model=wrap_resp.model,
+                            )
+                        total_cost = round(total_cost + w_cost, 8)
+                        if self.logger is not None:
+                            self.logger.log_event(
+                                "intent_worker_wrapup_call",
+                                challenge_id=challenge.challenge_id,
+                                model=wrap_resp.model,
+                                tier="fast",
+                                data={
+                                    "intent_id": ticket.intent_id,
+                                    "round": cairn_round,
+                                    "tools": [tc.name for tc in wrap_resp.tool_calls],
+                                },
+                            )
+                        for tc in wrap_resp.tool_calls:
+                            if tc.name == "submit_observation":
+                                tool = self.registry.get("submit_observation")
+                                if tool is not None:
+                                    await tool.safe_execute(
+                                        log_dir=log_dir or self.settings.logs_dir,
+                                        **dict(tc.arguments),
+                                    )
+                                    tool_calls_count += 1
+                        if not obs_buf.submitted and wrap_resp.content:
+                            w_parsed = _extract_json_dict(wrap_resp.content)
+                            if w_parsed is not None:
+                                self._merge_obs_json(obs_buf, w_parsed)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        pass
+
+                    # Final deterministic wrapup_fallback if wrap-up still produced zero structured findings
+                    has_any_struct = (
+                        obs_buf.submitted
+                        or bool(obs_buf.discovered_facts)
+                        or bool(obs_buf.candidate_flags)
+                        or bool(obs_buf.new_surfaces)
+                        or bool(obs_buf.ruled_out_paths)
+                    )
+                    if not has_any_struct and (tool_snippets or last_text or real_evidence_refs):
+                        self._populate_wrapup_fallback(
+                            obs_buf,
+                            ticket=ticket,
+                            tool_snippets=tool_snippets,
+                            last_text=last_text,
+                            real_evidence_refs=real_evidence_refs,
+                        )
+
+                has_effective_obs = (
+                    obs_buf.submitted
+                    or bool(obs_buf.discovered_facts)
+                    or bool(obs_buf.candidate_flags)
+                    or bool(obs_buf.new_surfaces)
+                    or bool(obs_buf.ruled_out_paths)
+                )
+                if steps_used >= max_steps_cap and not has_effective_obs:
                     final_status = "inconclusive"
                     final_ok = bool(real_evidence_refs)
+                elif has_effective_obs and final_status not in ("cancelled", "budget_exhausted", "timeout"):
+                    final_status = "completed"
+                    final_ok = True
 
                 # Auto-harvest any new/updated non-empty cookie jars before leaving worker_scope
                 merged_exports: dict[str, dict[str, str]] = {}

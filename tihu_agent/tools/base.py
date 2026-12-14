@@ -17,6 +17,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import urlsplit
 from uuid import uuid4
 import weakref
 
@@ -30,6 +31,35 @@ _TOOL_SCOPE_VAR: contextvars.ContextVar[str] = contextvars.ContextVar(
 def get_active_tool_scope() -> str:
     """Return the coroutine-local active tool scope from ContextVar."""
     return _TOOL_SCOPE_VAR.get()
+
+
+def parent_challenge_scope(scope: str) -> str | None:
+    """Return parent `challenge_id::gen=N` scope from a worker sub-scope if applicable."""
+    parts = scope.split("::")
+    if len(parts) > 2:
+        return f"{parts[0]}::{parts[1]}"
+    return None
+
+
+def resolve_scoped_url(raw_url: str, default_base_url: str | None) -> str:
+    """Resolve a relative path or schemeless host:port against default_base_url when valid."""
+    clean = str(raw_url or "").strip()
+    if not clean or clean.startswith(("http://", "https://")) or not default_base_url:
+        return clean
+    base = str(default_base_url).strip()
+    bp = urlsplit(base if "://" in base else f"http://{base}")
+    if not bp.netloc:
+        return clean
+    scheme = bp.scheme or "http"
+    origin = f"{scheme}://{bp.netloc}".rstrip("/")
+    if re.match(
+        r"^(?:\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?|localhost(?::\d+)?|[a-zA-Z0-9.-]+:\d+)(?:[/?#].*)?$",
+        clean,
+    ):
+        return f"{scheme}://{clean}"
+    if clean.startswith(("?", "/")):
+        return f"{origin}{clean}"
+    return f"{origin}/{clean}"
 
 
 def set_active_tool_scope(scope: str) -> contextvars.Token[str]:

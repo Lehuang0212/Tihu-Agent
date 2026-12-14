@@ -44,7 +44,7 @@
 3. **`"execution_mode": "pro_takeover"`（Pro (high) 王牌接管，每题限 1 次、最多 9 步）——满足以下任一情形果断释放**：
    - 黑板已有 verified 事实，但 Flash 在 `deep_single` 下**连续 2 轮**啃不下来（代码也会按停滞≥2 轮 + 分值≥200 自动触发，可主动先行）；
    - 高推理密度硬题：Java OGNL/SpEL 沙箱逃逸、PHP POP 反序列化链、Nginx 路径解析差异、复杂并发逻辑、复杂 CTF 密码/逆向。
-   此时在 `intents` 写 **1 条高凝聚工单**（`goal` 详细、`target_surface` 精确到端点/函数/会话），`deep_pro_goal` 写清最终收割目标；Pro 会携带预扫地图、`auth_sessions`、`batch_probe` 全量武器亲自打穿全链并 `submit_flag`。**精打细算：每题只给 1 次，留到高难度题的关键节点用。**
+   此时在 `intents` 写 **1 条高凝聚工单**（`goal` 详细、`target_surface` 精确到端点/函数/会话），`deep_pro_goal` 写清最终收割目标；Pro 会携带预扫地图、`auth_sessions`、`batch_probe` 全量武器亲自打穿全链并 `submit_flag`。**精打细算：每题只给 1 次，至少先跑完 1 轮 Worker 摸清基本面并沉淀黑板，再派 `pro_takeover` 攻坚核心硬骨头；禁止把唯一接管浪费在简单登录或盲目扫目录上。**
 
 ## 工单书写规范
 - `goal`：一句话说清「测哪个面 → 要什么结果」；`target_surface` 给当前实例的精确端点/端口。

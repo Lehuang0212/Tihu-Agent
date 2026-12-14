@@ -660,6 +660,8 @@ class SolverLoop:
                                 pass
 
     def _bind_tools_in_scope(self, challenge: ChallengeSpec, state: ChallengeCheckpoint) -> ChallengeSpec:
+        scope_str = f"{challenge.challenge_id}::gen={state.instance_generation}"
+        active_url = state.instance_target_url or challenge.target_url
         for registry in (self.registry, self.intent_worker.registry):
             for tool_name in registry.list_names():
                 t_obj = registry.get(tool_name)
@@ -667,6 +669,8 @@ class SolverLoop:
                     t_obj.bind_challenge_scope(challenge.challenge_id, state.instance_generation)
                 if hasattr(t_obj, "bind_blackboard") and callable(getattr(t_obj, "bind_blackboard")):
                     t_obj.bind_blackboard(state.blackboard)
+                if hasattr(t_obj, "set_default_base_url") and callable(getattr(t_obj, "set_default_base_url")):
+                    t_obj.set_default_base_url(active_url, scope=scope_str)
 
         updates: dict[str, Any] = {}
         if state.instance_target_url and state.instance_target_url != challenge.target_url:
@@ -796,10 +800,13 @@ class SolverLoop:
         scope_key: str,
         ctx: _SolverRuntimeContext,
         steps_executed_ref: list[int],
+        force_wrapup_on_exhaust: bool = False,
     ) -> tuple[bool, str | None, str]:
-        """Execute a bounded clean-window ReAct sequence (used by Bootstrap & fallback Deep Pro)."""
+        """Execute a bounded clean-window ReAct sequence (used by Bootstrap, Deep Pro & Pro Takeover)."""
         tool_schemas = self.registry.openai_schemas()
         local_steps = 0
+        window_progressed = False
+        last_tool_snippet = ""
         while local_steps < max_steps:
             if round_deadline is not None and (round_deadline - time.monotonic()) <= 1.5:
                 return False, "step_slice_done", "round_time_budget_reached"
@@ -884,6 +891,8 @@ class SolverLoop:
                     result = await tool.safe_execute(log_dir=self.settings.logs_dir, **tc.arguments)
                 if result.full_log_path:
                     state.blackboard.add_artifact(result.full_log_path)
+                if tc.name not in ("update_blackboard", "submit_flag") and result.summary:
+                    last_tool_snippet = result.summary[:360]
                 content = result.summary
                 if result.full_log_path and result.full_log_path not in content:
                     content += f"\n[full_log_path={result.full_log_path}]"
@@ -891,6 +900,8 @@ class SolverLoop:
                     content += f"\n[Human Guidance]: {injected_msg}"
                 messages.append({"role": "tool", "tool_call_id": tc.id, "content": content})
 
+            if ctx.blackboard_progressed:
+                window_progressed = True
             made_progress = ctx.blackboard_progressed or (
                 ctx.solved_result is not None and ctx.solved_result.accepted
             )
@@ -903,7 +914,239 @@ class SolverLoop:
                 return True, "solved", ctx.solved_result.message
             ctx.solved_result = None
 
+        if force_wrapup_on_exhaust and not window_progressed:
+            can_go_w, _ = self.budget.can_continue_challenge(
+                challenge.challenge_id,
+                self.settings.budget,
+                step_limit_override=global_step_limit,
+            )
+            if can_go_w and (round_deadline is None or (round_deadline - time.monotonic()) > 1.0):
+                wrap_schemas = [
+                    s
+                    for s in tool_schemas
+                    if s.get("function", {}).get("name") == "update_blackboard"
+                ]
+                wrap_messages = list(messages)
+                wrap_messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "[强制收官沉淀] 本次窗口探测步数已耗尽，禁止再调探测/执行工具。"
+                            "请立即调用 update_blackboard（或输出包含 discovered_facts / new_surfaces / ruled_out_paths 的 JSON）"
+                            "把本轮查明的关键线索与排除死路写入黑板！"
+                        ),
+                    }
+                )
+                try:
+                    wrap_t0 = time.monotonic()
+                    wrap_resp = await self.llm_router.chat(
+                        tier=tier,
+                        messages=wrap_messages,
+                        tools=wrap_schemas or None,
+                        record_payload=False,
+                        scope_key=f"{scope_key}:{role}:wrapup",
+                        role=role,  # type: ignore[arg-type]
+                        challenge_id=challenge.challenge_id,
+                    )
+                    w_cost = 0.0
+                    if wrap_resp.receipts:
+                        for rec in wrap_resp.receipts:
+                            acc, c_delta = self.budget.record_receipt(
+                                self.settings, rec, challenge_id=challenge.challenge_id, tier=tier
+                            )
+                            if acc and c_delta is not None:
+                                w_cost = round(w_cost + c_delta, 8)
+                            elif not acc and rec.cost_usd is not None:
+                                w_cost = round(w_cost + float(rec.cost_usd), 8)
+                    else:
+                        w_cost = self.budget.record_llm_usage(
+                            self.settings,
+                            challenge_id=challenge.challenge_id,
+                            tier=tier,
+                            prompt_tokens=wrap_resp.usage.prompt_tokens,
+                            cached_tokens=wrap_resp.usage.cached_tokens,
+                            completion_tokens=wrap_resp.usage.completion_tokens,
+                            usage_known=wrap_resp.usage_known,
+                            cache_known=wrap_resp.cache_known,
+                            role=role,  # type: ignore[arg-type]
+                            model=wrap_resp.model,
+                        )
+                    self.logger.log_event(
+                        f"{role}_wrapup_call",
+                        challenge_id=challenge.challenge_id,
+                        model=wrap_resp.model,
+                        tier=tier,
+                        usage={"cost_usd": w_cost if wrap_resp.usage_known else None},
+                        data={"global_step": state.global_step, "tools": [tc.name for tc in wrap_resp.tool_calls]},
+                    )
+                    ctx.blackboard_progressed = False
+                    for tc in wrap_resp.tool_calls:
+                        if tc.name == "update_blackboard":
+                            bb_tool = self.registry.get("update_blackboard")
+                            if bb_tool is not None:
+                                await bb_tool.safe_execute(log_dir=self.settings.logs_dir, **tc.arguments)
+                    if not ctx.blackboard_progressed and wrap_resp.content:
+                        w_dec = _extract_json_dict(wrap_resp.content)
+                        if isinstance(w_dec, dict):
+                            for f_it in w_dec.get("discovered_facts") or []:
+                                if isinstance(f_it, dict) and f_it.get("statement"):
+                                    if state.blackboard.add_fact(
+                                        str(f_it["statement"]).strip(),
+                                        evidence=str(f_it.get("evidence", "wrapup_json")).strip(),
+                                        step=state.global_step,
+                                        state="candidate",
+                                    ):
+                                        ctx.blackboard_progressed = True
+                            for s_it in w_dec.get("new_surfaces") or []:
+                                if isinstance(s_it, dict) and s_it.get("target"):
+                                    tgt_s = str(s_it["target"]).strip()
+                                    state.blackboard.upsert_target(
+                                        tgt_s,
+                                        surface_type=str(s_it.get("surface_type", "http_route")),
+                                        target=tgt_s,
+                                        status="probing",
+                                        notes=str(s_it.get("notes", "wrapup"))[:200],
+                                        step=state.global_step,
+                                    )
+                                    ctx.blackboard_progressed = True
+                            for d_it in w_dec.get("ruled_out_paths") or []:
+                                if isinstance(d_it, dict) and d_it.get("item"):
+                                    if state.blackboard.rule_out(
+                                        str(d_it["item"]).strip(),
+                                        reason=str(d_it.get("reason", "pro_takeover wrapup")).strip(),
+                                        step=state.global_step,
+                                    ):
+                                        ctx.blackboard_progressed = True
+                    if not ctx.blackboard_progressed and last_tool_snippet:
+                        state.blackboard.add_fact(
+                            f"[{role} wrapup_fallback] 末步观测线索: {last_tool_snippet[:160]}",
+                            evidence="wrapup_fallback (unverified)",
+                            step=state.global_step,
+                            state="candidate",
+                        )
+                    self.budget.record_step(
+                        challenge.challenge_id,
+                        made_progress=ctx.blackboard_progressed,
+                        step_elapsed_sec=max(0.001, time.monotonic() - wrap_t0),
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    if last_tool_snippet:
+                        state.blackboard.add_fact(
+                            f"[{role} wrapup_fallback] 末步观测线索: {last_tool_snippet[:160]}",
+                            evidence="wrapup_fallback (unverified)",
+                            step=state.global_step,
+                            state="candidate",
+                        )
+
         return False, None, "window_completed"
+
+    def _ensure_clean_blackboard_snapshot(
+        self,
+        challenge: ChallengeSpec,
+        state: ChallengeCheckpoint,
+    ) -> str:
+        """Defensively strip/rewrite any lingering stale historical container IPs before rendering."""
+        known_olds = [u for u in [*state.known_target_urls, state.previous_target_url] if u]
+        stale_hosts = state.blackboard.find_stale_container_hosts(known_olds, challenge.target_url)
+        if stale_hosts and challenge.target_url:
+            rewrites = state.blackboard.retarget_endpoint(stale_hosts, challenge.target_url)
+            if rewrites > 0:
+                self.logger.log_event(
+                    "defensive_endpoint_retarget",
+                    challenge_id=challenge.challenge_id,
+                    data={"stale_hosts": stale_hosts[-4:], "new_url": challenge.target_url, "rewrites": rewrites},
+                )
+        snap = state.blackboard.to_snapshot_markdown()
+        if challenge.target_url:
+            return f"**当前活跃靶机基准 URL：{challenge.target_url}**\n\n{snap}"
+        return snap
+
+    @staticmethod
+    def _has_interactive_breakthrough(bb: Blackboard) -> bool:
+        if bb.discovered_flags:
+            return True
+        if any(s.cookies or s.headers for s in bb.auth_sessions.values()):
+            return True
+        if bb.candidate_only():
+            return True
+        if any(n.status == "exploited" for n in bb.attack_surface.values()):
+            return True
+        for f in bb.verified_only():
+            if not (f.evidence_refs and all("pre_recon" in r for r in f.evidence_refs)):
+                return True
+        return False
+
+    def _should_use_single_entry_fast_track(
+        self,
+        challenge: ChallengeSpec,
+        state: ChallengeCheckpoint,
+        verdict: Any,
+        hint_eligible: bool,
+    ) -> bool:
+        if not self.settings.budget.enable_fast_track_single_entry:
+            return False
+        if state.cairn_round != 1 or hint_eligible:
+            return False
+        if verdict.contradictions or verdict.stale_refs:
+            return False
+        active_nodes = [n for n in state.blackboard.attack_surface.values() if n.status != "dead"]
+        if not active_nodes:
+            return False
+        port_nodes = [n for n in active_nodes if n.surface_type in ("port", "service")]
+        if len(port_nodes) >= 2:
+            return False
+        form_nodes = [n for n in active_nodes if str(n.node_id).startswith("form:")]
+        dyn_routes = [
+            n
+            for n in active_nodes
+            if n.surface_type == "http_route"
+            and not str(n.node_id).startswith("form:")
+            and n.status in ("untested", "probing")
+            and str(n.node_id).rstrip("/") not in ("", "/robots.txt", "/sitemap.xml")
+            and str(n.target) != (challenge.target_url or "")
+        ]
+        if len(form_nodes) > 1 or len(dyn_routes) > 2:
+            return False
+        return True
+
+    def _build_fast_track_decision(
+        self,
+        challenge: ChallengeSpec,
+        state: ChallengeCheckpoint,
+        remaining_steps: int,
+    ) -> ReasonerDecision:
+        active_nodes = [n for n in state.blackboard.attack_surface.values() if n.status != "dead"]
+        form_nodes = [n for n in active_nodes if str(n.node_id).startswith("form:")]
+        primary = form_nodes[0] if form_nodes else active_nodes[0]
+        target_surface = primary.target or challenge.target_url or "/"
+        worker_steps = min(8, max(1, remaining_steps), int(self.settings.budget.intent_worker_max_steps))
+        constraints = [
+            "单口纵深快攻：优先使用 batch_probe fuzz_payloads 一次并发测 15~30 变体",
+            "如涉及 DOM/JS/Alert 验证优先 browser_inspect navigate 核实",
+            "仅请求当前活跃靶机 URL；拿到实证凭据/Flag 立即 submit_observation",
+        ]
+        if state.blackboard.auth_sessions:
+            sess_names = ", ".join(list(state.blackboard.auth_sessions.keys())[:3])
+            constraints.insert(0, f"auth_sessions 已有登录罐 [{sess_names}]，直接传 session_name 复用勿重登")
+        ticket = IntentTicket(
+            intent_id="ft_single_entry",
+            goal=f"围绕主入口 `{target_surface}` 完成单兵纵深验证与 Flag 实证提取",
+            target_surface=target_surface,
+            constraints=constraints,
+            avoid_list=[],
+            max_steps=worker_steps,
+        )
+        return ReasonerDecision(
+            execution_mode="deep_single",
+            intents=[ticket],
+            unlock_hint=False,
+            fallback_deep_pro=False,
+            deep_pro_goal="",
+            reason_note="v0.5.4 单入口首轮快通道：跳过首轮 Pro Reasoner，直接下发 deep_single Flash 纵深突破",
+            stop_challenge=False,
+        )
 
     def _build_reasoner_messages(
         self,
@@ -940,7 +1183,7 @@ class SolverLoop:
             f"- 连接信息: {json.dumps(conn_info, ensure_ascii=False) if conn_info else '无'}",
             f"- 题目描述: {challenge.description.strip()[:1200]}",
             "",
-            state.blackboard.to_snapshot_markdown(),
+            self._ensure_clean_blackboard_snapshot(challenge, state),
             "",
             "## EvidenceStore 与 AdvisorReview 审校状态",
             f"- 声明统计: 已验证={verified_cnt}, 待验证={candidate_cnt}, 争议={disputed_cnt}, 数据库行数={len(claims)}",
@@ -1185,7 +1428,7 @@ class SolverLoop:
                 system_prompt=self.system_prompt,
                 challenge=challenge,
                 skill_content=skill_content,
-                blackboard_snapshot=state.blackboard.to_snapshot_markdown(),
+                blackboard_snapshot=self._ensure_clean_blackboard_snapshot(challenge, state),
                 experiences_md=experiences_md,
                 handoff_summary=self.bootstrap_guide,
             )
@@ -1367,82 +1610,97 @@ class SolverLoop:
 
             decision = ReasonerDecision()
             reasoner_raw_ok = False
-            try:
-                r_resp = await self.llm_router.chat(
-                    tier="pro",
-                    messages=reasoner_msgs,
-                    tools=None,
-                    temperature=0.1,
-                    record_payload=False,
-                    scope_key=f"{scope_key}:reasoner:r{state.cairn_round}",
-                    role="reasoner",
-                    challenge_id=challenge.challenge_id,
-                )
-                r_cost = 0.0
-                if r_resp.receipts:
-                    for rec in r_resp.receipts:
-                        accepted, c_delta = self.budget.record_receipt(
-                            self.settings, rec, challenge_id=challenge.challenge_id, tier="pro"
-                        )
-                        if accepted and c_delta is not None:
-                            r_cost = round(r_cost + c_delta, 8)
-                        elif not accepted and rec.cost_usd is not None:
-                            r_cost = round(r_cost + float(rec.cost_usd), 8)
-                else:
-                    r_cost = self.budget.record_llm_usage(
-                        self.settings,
-                        challenge_id=challenge.challenge_id,
-                        tier="pro",
-                        prompt_tokens=r_resp.usage.prompt_tokens,
-                        cached_tokens=r_resp.usage.cached_tokens,
-                        completion_tokens=r_resp.usage.completion_tokens,
-                        usage_known=r_resp.usage_known,
-                        cache_known=r_resp.cache_known,
-                        role="reasoner",
-                        model=r_resp.model,
-                    )
-                parsed_dec = _extract_json_dict(r_resp.content)
-                has_core_decision = isinstance(parsed_dec, dict) and (
-                    "execution_mode" in parsed_dec
-                    or bool(parsed_dec.get("intents"))
-                    or bool(str(parsed_dec.get("deep_pro_goal") or "").strip())
-                    or bool(parsed_dec.get("stop_challenge"))
-                )
-                if has_core_decision:
-                    decision = ReasonerDecision.model_validate(parsed_dec)
-                    reasoner_raw_ok = True
-                    state.consecutive_reasoner_errors = 0
-                else:
-                    state.consecutive_reasoner_errors += 1
+            if self._should_use_single_entry_fast_track(challenge, state, pre_verdict, hint_eligible):
+                decision = self._build_fast_track_decision(challenge, state, remaining_steps)
+                reasoner_raw_ok = True
+                state.consecutive_reasoner_errors = 0
                 self.logger.log_event(
-                    "cairn_reasoner",
+                    "cairn_fast_track_dispatch",
                     challenge_id=challenge.challenge_id,
-                    model=r_resp.model,
-                    tier="pro",
-                    usage={
-                        "prompt_tokens": r_resp.usage.prompt_tokens if r_resp.input_known else None,
-                        "cached_tokens": r_resp.usage.cached_tokens if r_resp.cache_known else None,
-                        "completion_tokens": r_resp.usage.completion_tokens if r_resp.output_known else None,
-                        "usage_known": r_resp.usage_known,
-                        "cost_usd": r_cost if r_resp.usage_known else None,
-                    },
                     data={
                         "round": state.cairn_round,
                         "execution_mode": decision.execution_mode,
-                        "parsed_ok": reasoner_raw_ok,
-                        "intents": [t.intent_id for t in decision.intents],
-                        "fallback_deep_pro": decision.fallback_deep_pro,
-                        "unlock_hint": decision.unlock_hint,
-                        "reason_note": decision.reason_note[:160],
+                        "target_surface": decision.intents[0].target_surface if decision.intents else "",
+                        "max_steps": decision.intents[0].max_steps if decision.intents else 0,
                     },
                 )
-            except Exception as exc:
-                state.consecutive_reasoner_errors += 1
-                self.logger.log_event(
-                    "cairn_reasoner_error",
-                    challenge_id=challenge.challenge_id,
-                    data={"error": f"{type(exc).__name__}: {str(exc)[:200]}"},
-                )
+            else:
+                try:
+                    r_resp = await self.llm_router.chat(
+                        tier="pro",
+                        messages=reasoner_msgs,
+                        tools=None,
+                        temperature=0.1,
+                        record_payload=False,
+                        scope_key=f"{scope_key}:reasoner:r{state.cairn_round}",
+                        role="reasoner",
+                        challenge_id=challenge.challenge_id,
+                    )
+                    r_cost = 0.0
+                    if r_resp.receipts:
+                        for rec in r_resp.receipts:
+                            accepted, c_delta = self.budget.record_receipt(
+                                self.settings, rec, challenge_id=challenge.challenge_id, tier="pro"
+                            )
+                            if accepted and c_delta is not None:
+                                r_cost = round(r_cost + c_delta, 8)
+                            elif not accepted and rec.cost_usd is not None:
+                                r_cost = round(r_cost + float(rec.cost_usd), 8)
+                    else:
+                        r_cost = self.budget.record_llm_usage(
+                            self.settings,
+                            challenge_id=challenge.challenge_id,
+                            tier="pro",
+                            prompt_tokens=r_resp.usage.prompt_tokens,
+                            cached_tokens=r_resp.usage.cached_tokens,
+                            completion_tokens=r_resp.usage.completion_tokens,
+                            usage_known=r_resp.usage_known,
+                            cache_known=r_resp.cache_known,
+                            role="reasoner",
+                            model=r_resp.model,
+                        )
+                    parsed_dec = _extract_json_dict(r_resp.content)
+                    has_core_decision = isinstance(parsed_dec, dict) and (
+                        "execution_mode" in parsed_dec
+                        or bool(parsed_dec.get("intents"))
+                        or bool(str(parsed_dec.get("deep_pro_goal") or "").strip())
+                        or bool(parsed_dec.get("stop_challenge"))
+                    )
+                    if has_core_decision:
+                        decision = ReasonerDecision.model_validate(parsed_dec)
+                        reasoner_raw_ok = True
+                        state.consecutive_reasoner_errors = 0
+                    else:
+                        state.consecutive_reasoner_errors += 1
+                    self.logger.log_event(
+                        "cairn_reasoner",
+                        challenge_id=challenge.challenge_id,
+                        model=r_resp.model,
+                        tier="pro",
+                        usage={
+                            "prompt_tokens": r_resp.usage.prompt_tokens if r_resp.input_known else None,
+                            "cached_tokens": r_resp.usage.cached_tokens if r_resp.cache_known else None,
+                            "completion_tokens": r_resp.usage.completion_tokens if r_resp.output_known else None,
+                            "usage_known": r_resp.usage_known,
+                            "cost_usd": r_cost if r_resp.usage_known else None,
+                        },
+                        data={
+                            "round": state.cairn_round,
+                            "execution_mode": decision.execution_mode,
+                            "parsed_ok": reasoner_raw_ok,
+                            "intents": [t.intent_id for t in decision.intents],
+                            "fallback_deep_pro": decision.fallback_deep_pro,
+                            "unlock_hint": decision.unlock_hint,
+                            "reason_note": decision.reason_note[:160],
+                        },
+                    )
+                except Exception as exc:
+                    state.consecutive_reasoner_errors += 1
+                    self.logger.log_event(
+                        "cairn_reasoner_error",
+                        challenge_id=challenge.challenge_id,
+                        data={"error": f"{type(exc).__name__}: {str(exc)[:200]}"},
+                    )
 
             if state.consecutive_reasoner_errors >= 5 or decision.stop_challenge:
                 await self._release_instance(
@@ -1493,6 +1751,7 @@ class SolverLoop:
             can_takeover = state.pro_takeover_used < self.settings.budget.pro_takeover_max_per_challenge
             auto_pro_takeover = (
                 can_takeover
+                and state.cairn_round >= 2
                 and macro_stage in ("revisit", "closing")
                 and challenge.points >= self.settings.budget.pro_takeover_min_points
                 and len(state.blackboard.verified_only()) > 0
@@ -1520,12 +1779,14 @@ class SolverLoop:
                     system_prompt=self.system_prompt,
                     challenge=challenge,
                     skill_content=skill_content,
-                    blackboard_snapshot=state.blackboard.to_snapshot_markdown(),
+                    blackboard_snapshot=self._ensure_clean_blackboard_snapshot(challenge, state),
                     experiences_md=experiences_md,
                     handoff_summary=(
                         f"## Pro 王牌接管攻坚（pro_takeover | 第 {state.pro_takeover_used} 次）\n"
                         f"目标: {goal_txt}\n"
                         f"升级原因: {decision.reason_note or ('连续停滞自动升级' if auto_pro_takeover else 'Reasoner 主动接管')}\n"
+                        f"纪律要求: 若黑板 auth_sessions 已有登录罐，直接传对应 session_name 调用 http_client / batch_probe 开打，严禁消耗步数重新注册登录；"
+                        f"需要查看长日志时必须使用 code_inspect(action=\"read_lines\")，严禁使用 bash_exec cat 读取日志文件。\n"
                         f"可用能力: 黑板已附预扫地图与 auth_sessions 会话罐；可直接调 batch_probe / http_client / browser_inspect / python_exec / bash_exec / search_docs 实证并 submit_flag。"
                     ),
                 )
@@ -1553,6 +1814,7 @@ class SolverLoop:
                     scope_key=f"{scope_key}:pro_takeover",
                     ctx=ctx,
                     steps_executed_ref=steps_executed_ref,
+                    force_wrapup_on_exhaust=True,
                 )
                 self._harvest_auth_sessions_from_scope(
                     chal_scope, state, challenge.target_url, source_tag="pro_takeover"
@@ -1603,7 +1865,7 @@ class SolverLoop:
                     system_prompt=self.system_prompt,
                     challenge=challenge,
                     skill_content=skill_content,
-                    blackboard_snapshot=state.blackboard.to_snapshot_markdown(),
+                    blackboard_snapshot=self._ensure_clean_blackboard_snapshot(challenge, state),
                     experiences_md=experiences_md,
                     handoff_summary=f"## 深度 Pro 专项排障\n目标: {decision.deep_pro_goal}\n切换原因: {decision.reason_note}",
                 )
@@ -1981,7 +2243,14 @@ class SolverLoop:
                 state.stagnant_rounds += 1
             self._save_checkpoint(state)
 
-            if state.stagnant_rounds >= 5 and not last_round_promising:
+            zero_signal_now = (
+                not self._has_interactive_breakthrough(state.blackboard)
+                and len(state.blackboard.attack_surface) <= surfaces_before
+            )
+            stagnant_limit = (
+                self.settings.budget.zero_signal_stagnant_rounds if zero_signal_now else 5
+            )
+            if state.stagnant_rounds >= stagnant_limit and not last_round_promising:
                 await self._release_instance(
                     state, reset_messages=True, on_lifecycle_event=on_lifecycle_event
                 )
@@ -1992,7 +2261,11 @@ class SolverLoop:
                     status="circuit_broken",
                     steps_executed=steps_executed_ref[0],
                     chap_epochs=state.chap_epoch,
-                    reason="cairn_stagnant_rounds_exhausted",
+                    reason=(
+                        "cairn_zero_signal_stagnant_exhausted"
+                        if zero_signal_now
+                        else "cairn_stagnant_rounds_exhausted"
+                    ),
                     blackboard=state.blackboard,
                 )
 

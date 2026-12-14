@@ -109,6 +109,7 @@ class TestV053CoreAndPrompts(unittest.IsolatedAsyncioTestCase):
             cfg.budget.coverage_max_rounds_if_promising = 1
             cfg.budget.bootstrap_max_steps = 1
             cfg.budget.intent_worker_max_steps = 1
+            cfg.budget.zero_signal_stagnant_rounds = 10
             cfg.budget.challenge_max_steps = 40
             spec = ChallengeSpec(
                 challenge_id="c_rsn",
@@ -503,7 +504,7 @@ class TestV053ToolsAndProber(unittest.IsolatedAsyncioTestCase):
 
 class TestV053DocsAndKB(unittest.TestCase):
     def test_docs_index_synonyms_fence_state_top_ranks_and_kb_additions(self) -> None:
-        self.assertEqual(DocsSearchTool().corpus_version, "v0.5")
+        self.assertEqual(DocsSearchTool().corpus_version, "v0.5.4")
 
         # Race condition -> Top-1 in web_frameworks_and_parsers.md
         race_hits = search_docs("race condition")

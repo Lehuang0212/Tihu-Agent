@@ -14,6 +14,8 @@ from tihu_agent.tools.base import (
     BaseTool,
     ToolResult,
     get_active_tool_scope,
+    parent_challenge_scope,
+    resolve_scoped_url,
     set_active_tool_scope,
     truncate_output,
 )
@@ -77,9 +79,26 @@ class BrowserTool(BaseTool):
     def __init__(self) -> None:
         self._scoped_cookies: dict[str, dict[str, list[dict[str, Any]]]] = {"__default__": {}}
         self._last_url_by_scope: dict[str, dict[str, str]] = {"__default__": {}}
+        self._scoped_base_urls: dict[str, str] = {}
         self._pinned_scopes: dict[str, int] = {}
         self._scope_last_used: dict[str, int] = {"__default__": 0}
         self._lru_seq: int = 0
+
+    def set_default_base_url(self, base_url: str | None, scope: str | None = None) -> None:
+        target = scope or self._current_scope()
+        if base_url and str(base_url).strip():
+            self._scoped_base_urls[target] = str(base_url).strip()
+        else:
+            self._scoped_base_urls.pop(target, None)
+
+    def _get_default_base_url(self) -> str | None:
+        curr = self._current_scope()
+        if curr in self._scoped_base_urls:
+            return self._scoped_base_urls[curr]
+        parent = parent_challenge_scope(curr)
+        if parent and parent in self._scoped_base_urls:
+            return self._scoped_base_urls[parent]
+        return self._scoped_base_urls.get("__default__")
 
     @staticmethod
     def _current_scope() -> str:
@@ -128,6 +147,7 @@ class BrowserTool(BaseTool):
             lru_key = min(idle_candidates, key=lambda k: self._scope_last_used.get(k, 0))
             self._scoped_cookies.pop(lru_key, None)
             self._last_url_by_scope.pop(lru_key, None)
+            self._scoped_base_urls.pop(lru_key, None)
             self._scope_last_used.pop(lru_key, None)
 
     def bind_challenge_scope(self, challenge_id: str, generation: int = 0) -> None:
@@ -145,6 +165,7 @@ class BrowserTool(BaseTool):
             curr = self._current_scope()
             self._scoped_cookies[curr] = {}
             self._last_url_by_scope[curr] = {}
+            self._scoped_base_urls.pop(curr, None)
             self._pinned_scopes.pop(curr, None)
             self._scope_last_used.pop(curr, None)
             return
@@ -152,6 +173,7 @@ class BrowserTool(BaseTool):
         for key in [k for k in self._scoped_cookies if k == challenge_id or k.startswith(prefix)]:
             self._scoped_cookies.pop(key, None)
             self._last_url_by_scope.pop(key, None)
+            self._scoped_base_urls.pop(key, None)
             self._pinned_scopes.pop(key, None)
             self._scope_last_used.pop(key, None)
 
@@ -241,7 +263,7 @@ class BrowserTool(BaseTool):
         if action not in ("navigate", "fill_form"):
             return ToolResult(ok=False, summary=f"Unsupported action: {action}", error="invalid_action")
 
-        url = str(kwargs.get("url") or "").strip()
+        url = resolve_scoped_url(str(kwargs.get("url") or "").strip(), self._get_default_base_url())
         if not url:
             return ToolResult(ok=False, summary="Missing required 'url'.", error="empty_url")
         if not (url.startswith("http://") or url.startswith("https://")):

@@ -99,12 +99,15 @@ class BudgetConfig(BaseModel):
     solver_mode: Literal["cairn", "react"] = "cairn"
     max_concurrent_challenges: int = 1
     max_intent_workers: int = 3
-    bootstrap_max_steps: int = 3
+    bootstrap_max_steps: int = 6
     intent_worker_max_steps: int = 10
+    enable_fast_track_single_entry: bool = True
     coverage_round_sec: float = 360.0
     coverage_continue_on_signal: bool = True
     coverage_max_rounds_if_promising: int = 2
     revisit_round_escalate_sec: list[float] = Field(default_factory=lambda: [900.0, 1800.0])
+    zero_signal_revisit_sec: float = 360.0
+    zero_signal_stagnant_rounds: int = 3
     closing_phase_ratio: float = 0.20
 
     # v0.5 Three-tier escalation (Flash -> Pro Takeover)
@@ -176,7 +179,7 @@ class Settings(BaseSettings):
     offpeak_mode: bool = False
     enable_docs_search: bool = True
     enable_advisor_review: bool = True
-    corpus_version: str = "v0.5"
+    corpus_version: str = "v0.5.4"
     max_concurrent_challenges: int | None = Field(
         default=None,
         validation_alias=AliasChoices("TIHU_MAX_CONCURRENT_CHALLENGES", "MAX_CONCURRENT_CHALLENGES"),

@@ -18,6 +18,8 @@ from tihu_agent.tools.base import (
     BaseTool,
     ToolResult,
     get_active_tool_scope,
+    parent_challenge_scope,
+    resolve_scoped_url,
     truncate_output,
 )
 
@@ -146,6 +148,31 @@ class BatchProbeTool(BaseTool):
     ) -> None:
         self._transport = transport
         self._http_tool = http_tool
+        self._scoped_base_urls: dict[str, str] = {}
+
+    def set_default_base_url(self, base_url: str | None, scope: str | None = None) -> None:
+        target = scope or get_active_tool_scope()
+        if base_url and str(base_url).strip():
+            self._scoped_base_urls[target] = str(base_url).strip()
+        else:
+            self._scoped_base_urls.pop(target, None)
+
+    def clear_scope(self, challenge_id: str | None = None) -> None:
+        if challenge_id is None:
+            self._scoped_base_urls.pop(get_active_tool_scope(), None)
+            return
+        prefix = f"{challenge_id}::"
+        for key in [k for k in list(self._scoped_base_urls) if k == challenge_id or k.startswith(prefix)]:
+            self._scoped_base_urls.pop(key, None)
+
+    def _get_default_base_url(self) -> str | None:
+        curr = get_active_tool_scope()
+        if curr in self._scoped_base_urls:
+            return self._scoped_base_urls[curr]
+        parent = parent_challenge_scope(curr)
+        if parent and parent in self._scoped_base_urls:
+            return self._scoped_base_urls[parent]
+        return self._scoped_base_urls.get("__default__")
 
     def bind_http_tool(self, http_tool: HttpTool | None) -> None:
         self._http_tool = http_tool
@@ -195,7 +222,7 @@ class BatchProbeTool(BaseTool):
 
     async def execute(self, *, log_dir: Path | None = None, **kwargs: Any) -> ToolResult:
         action = str(kwargs.get("action", "")).strip()
-        url = str(kwargs.get("url", "")).strip()
+        url = resolve_scoped_url(str(kwargs.get("url", "")).strip(), self._get_default_base_url())
         if not url or not url.startswith(("http://", "https://")):
             return ToolResult(ok=False, summary=f"Invalid HTTP/HTTPS url: {url}", error="invalid_url")
         if action not in ("fuzz_payloads", "race_burst"):

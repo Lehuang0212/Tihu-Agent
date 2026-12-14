@@ -152,7 +152,7 @@ class TestV05Leap(unittest.IsolatedAsyncioTestCase):
     async def test_zero_token_pre_recon_extracts_surface_and_solves_direct_flag(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             settings = self._make_settings(Path(tmp))
-            self.assertEqual(settings.budget.bootstrap_max_steps, 3)
+            self.assertEqual(settings.budget.bootstrap_max_steps, 6)
 
             async def site_handler(req: httpx.Request) -> httpx.Response:
                 p = req.url.path

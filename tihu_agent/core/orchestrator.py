@@ -203,17 +203,48 @@ class Orchestrator:
         self.checkpoints.save_global_state(self.state)
         save_json_atomic(self.checkpoints.checkpoints_dir / "run_manifest.json", self.state.manifest)
 
-    def _challenge_signal_score(self, challenge: ChallengeSpec) -> tuple[int, int, int, int, int]:
+    def _is_zero_signal_challenge(self, challenge: ChallengeSpec) -> bool:
+        """Identify challenges already covered once yet showing zero interactive breakthrough."""
+        cov = self.state.manifest.task_coverage.get(challenge.challenge_id)
+        if cov is None or cov.start_count < 1:
+            return False
+        cp = self.inspect_challenge_checkpoint(challenge.challenge_id)
+        if cp is None:
+            return True
+        bb = cp.blackboard
+        if bb.discovered_flags:
+            return False
+        if any(s.cookies or s.headers for s in bb.auth_sessions.values()):
+            return False
+        if bb.candidate_only():
+            return False
+        if any(n.status == "exploited" for n in bb.attack_surface.values()):
+            return False
+        for f in bb.verified_only():
+            if not (f.evidence_refs and all("pre_recon" in r for r in f.evidence_refs)):
+                return False
+        return True
+
+    def _challenge_signal_score(self, challenge: ChallengeSpec) -> tuple[int, int, int, int, int, int]:
         """Compute priority tuple from Blackboard progress for Revisit / Closing stages."""
         cp = self.inspect_challenge_checkpoint(challenge.challenge_id)
         cstats = self.state.budget.get_challenge_stats(challenge.challenge_id)
         if cp is None:
-            return (0, 0, 0, -cstats.steps_used, challenge.points)
+            return (0, 0, 0, 0, -cstats.steps_used, challenge.points)
         bb = cp.blackboard
+        interactive_verified = sum(
+            1
+            for f in bb.verified_only()
+            if not (f.evidence_refs and all("pre_recon" in r for r in f.evidence_refs))
+        )
+        exploited_cnt = sum(1 for n in bb.attack_surface.values() if n.status == "exploited")
+        session_cnt = sum(1 for s in bb.auth_sessions.values() if s.cookies or s.headers)
+        promising_flag = 0 if self._is_zero_signal_challenge(challenge) else 1
         return (
             len(bb.discovered_flags),
-            len(bb.verified_only()),
-            len(bb.candidate_only()),
+            interactive_verified + exploited_cnt,
+            len(bb.candidate_only()) + session_cnt,
+            promising_flag,
             -cstats.steps_used,
             challenge.points,
         )
@@ -298,14 +329,23 @@ class Orchestrator:
             runnable.sort(key=lambda c: (-c.points, diff_rank.get(c.difficulty, 1)))
         return runnable
 
-    def _allocated_duration_for_stage(self, cov: TaskCoverage, macro_stage: MacroStage) -> float:
+    def _allocated_duration_for_stage(
+        self,
+        cov: TaskCoverage,
+        macro_stage: MacroStage,
+        *,
+        challenge: ChallengeSpec | None = None,
+    ) -> float:
         escalate = self.settings.budget.revisit_round_escalate_sec or [900.0, 1800.0]
         if macro_stage == "coverage":
             return max(5.0, float(self.settings.budget.coverage_round_sec))
         if macro_stage == "closing":
             return max(5.0, float(escalate[-1]))
         revisit_idx = max(0, cov.start_count - 1)
-        return max(5.0, float(escalate[min(revisit_idx, len(escalate) - 1)]))
+        base_dur = max(5.0, float(escalate[min(revisit_idx, len(escalate) - 1)]))
+        if challenge is not None and self._is_zero_signal_challenge(challenge):
+            return max(5.0, min(base_dur, float(self.settings.budget.zero_signal_revisit_sec)))
+        return base_dur
 
     async def _maybe_distill(self, challenge: ChallengeSpec, outcome: SolveOutcome) -> None:
         if outcome.reason == "already_solved_in_checkpoint":
@@ -412,7 +452,7 @@ class Orchestrator:
                 max_dur: float | None = None
                 max_rounds: int | None = None
             else:
-                max_dur = self._allocated_duration_for_stage(cov, slot_stage)
+                max_dur = self._allocated_duration_for_stage(cov, slot_stage, challenge=target)
                 if slot_stage == "coverage":
                     max_rounds = (
                         self.settings.budget.coverage_max_rounds_if_promising

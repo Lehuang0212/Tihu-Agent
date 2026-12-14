@@ -349,7 +349,7 @@ class Blackboard(BaseModel):
         return True
 
     def retarget_endpoint(self, old_urls: list[str] | str, new_url: str) -> int:
-        """Rewrite stale container scheme://old_ip:port references to new_url across Blackboard & deduplicate."""
+        """Rewrite stale container scheme://old_ip:port, old_ip:port, and bare old_ip references across Blackboard."""
         if not new_url or not str(new_url).strip():
             return 0
         raw_olds = [old_urls] if isinstance(old_urls, str) else list(old_urls)
@@ -358,31 +358,47 @@ class Blackboard(BaseModel):
             return 0
         new_origin = f"{new_parsed.scheme or 'http'}://{new_parsed.netloc}".rstrip("/")
         new_netloc = new_parsed.netloc
+        new_host = new_parsed.hostname or new_netloc
+        benign_hosts = {"127.0.0.1", "0.0.0.0", "169.254.169.254", "localhost"}
 
         patterns: list[tuple[re.Pattern[str], str]] = []
         seen_netlocs: set[str] = set()
+        seen_hosts: set[str] = set()
         for old_u in raw_olds:
             s = str(old_u or "").strip()
             if not s:
                 continue
             op = urlsplit(s if "://" in s else f"http://{s}")
-            if not op.netloc or op.netloc.lower() == new_netloc.lower() or op.netloc.lower() in seen_netlocs:
+            if not op.netloc:
                 continue
-            seen_netlocs.add(op.netloc.lower())
-            # Match full scheme://old_netloc (optional default port / exact netloc)
-            patterns.append(
-                (re.compile(rf"https?://{re.escape(op.netloc)}(?![0-9])", re.IGNORECASE), new_origin)
-            )
-            # Match bare old_ip:old_port
-            if ":" in op.netloc:
+            old_netloc_low = op.netloc.lower()
+            old_host_low = (op.hostname or "").lower()
+            if old_netloc_low != new_netloc.lower() and old_netloc_low not in seen_netlocs:
+                seen_netlocs.add(old_netloc_low)
+                # 1. Full scheme://old_netloc
                 patterns.append(
-                    (re.compile(rf"(?<![0-9a-zA-Z._-]){re.escape(op.netloc)}(?![0-9])", re.IGNORECASE), new_netloc)
+                    (re.compile(rf"https?://{re.escape(op.netloc)}(?![0-9])", re.IGNORECASE), new_origin)
                 )
-            elif op.hostname:
+                # 2. Bare old_ip:old_port when explicit port exists
+                if ":" in op.netloc:
+                    patterns.append(
+                        (
+                            re.compile(rf"(?<![0-9a-zA-Z._-]){re.escape(op.netloc)}(?![0-9])", re.IGNORECASE),
+                            new_netloc,
+                        )
+                    )
+            # 3. Always generate bare hostname pattern (NOT elif!) for occurrences without a differing :port
+            if (
+                op.hostname
+                and old_host_low not in benign_hosts
+                and old_host_low != new_host.lower()
+                and old_host_low not in seen_hosts
+            ):
+                seen_hosts.add(old_host_low)
                 patterns.append(
                     (
-                        re.compile(rf"(?<![0-9.]){re.escape(op.hostname)}(?![0-9.])", re.IGNORECASE),
-                        new_parsed.hostname or new_netloc,
+                        re.compile(rf"(?<![0-9.]){re.escape(op.hostname)}(?![0-9.]|:\d)", re.IGNORECASE),
+                        new_host,
                     )
                 )
 
@@ -401,7 +417,7 @@ class Blackboard(BaseModel):
                     out = new_out
             return out
 
-        # 1. Verified/Candidate facts + deduplicate colliding rewritten statements
+        # 1. Verified / Candidate / Disputed facts + deduplicate colliding rewritten statements
         dedup_facts: dict[str, FactEntry] = {}
         fact_order: list[str] = []
         for f in self.verified_facts:
@@ -455,13 +471,22 @@ class Blackboard(BaseModel):
                 new_dead.append(r)
         self.ruled_out = new_dead
 
-        # 5. Reset stale cookies/headers on AuthSessionRecords tied to obsolete container IPs
-        for sname, srec in self.auth_sessions.items():
+        # 5. Auth sessions: rewrite URLs/notes and reset stale cookies/headers bound to old container hosts
+        for _, srec in self.auth_sessions.items():
             s_netloc = ""
+            s_host = ""
             if srec.origin_url:
                 sp = urlsplit(srec.origin_url if "://" in srec.origin_url else f"http://{srec.origin_url}")
                 s_netloc = sp.netloc.lower()
-            if s_netloc in seen_netlocs or (s_netloc and s_netloc != new_netloc.lower() and srec.cookies):
+                s_host = (sp.hostname or "").lower()
+            srec.origin_url = _rewrite(srec.origin_url).strip() if srec.origin_url else new_origin
+            if srec.notes:
+                srec.notes = _rewrite(srec.notes).strip()
+            if (
+                s_netloc in seen_netlocs
+                or s_host in seen_hosts
+                or (s_netloc and s_netloc != new_netloc.lower() and srec.cookies)
+            ):
                 if srec.cookies or srec.headers:
                     rewrites += 1
                 srec.cookies = {}
@@ -469,7 +494,66 @@ class Blackboard(BaseModel):
                 srec.origin_url = new_origin
                 srec.notes = "容器重启已重置旧实例 Cookie"
 
+        # 6. Defense profile text fields
+        self.agent_defense_profile.role_boundaries = [
+            _rewrite(x) for x in self.agent_defense_profile.role_boundaries
+        ]
+        self.agent_defense_profile.context_reactions = [
+            _rewrite(x) for x in self.agent_defense_profile.context_reactions
+        ]
+
         return rewrites
+
+    def find_stale_container_hosts(
+        self,
+        known_old_urls: list[str],
+        current_target_url: str | None,
+    ) -> list[str]:
+        """Detect stale historical container hosts/URLs still lingering in serialized Blackboard text."""
+        if not current_target_url:
+            return []
+        cur_p = urlsplit(current_target_url if "://" in current_target_url else f"http://{current_target_url}")
+        cur_host = (cur_p.hostname or "").lower()
+        cur_netloc = cur_p.netloc.lower()
+        if not cur_host:
+            return []
+
+        candidate_olds: list[str] = [u for u in known_old_urls if u]
+        cur_parts = cur_host.split(".")
+        is_rfc1918 = (
+            len(cur_parts) == 4
+            and all(p.isdigit() for p in cur_parts)
+            and (
+                cur_parts[0] == "10"
+                or (cur_parts[0] == "172" and 16 <= int(cur_parts[1]) <= 31)
+                or (cur_parts[0] == "192" and cur_parts[1] == "168")
+            )
+        )
+        blob = self.model_dump_json()
+        if is_rfc1918:
+            prefix16 = f"{cur_parts[0]}.{cur_parts[1]}."
+            cur_port_str = str(cur_p.port or "")
+            # Only flag unrecorded RFC1918 URLs matching scheme://ip:same_port (never distinct ports or sibling IPs in text)
+            for m in re.finditer(r"https?://(\d{1,3}(?:\.\d{1,3}){3})(?::(\d+))?", blob):
+                ip_s, port_s = m.group(1), m.group(2) or ""
+                if ip_s.startswith(prefix16) and ip_s.lower() != cur_host:
+                    if not cur_port_str or not port_s or port_s == cur_port_str:
+                        val = f"http://{ip_s}:{port_s}" if port_s else f"http://{ip_s}"
+                        if val not in candidate_olds:
+                            candidate_olds.append(val)
+
+        stale: list[str] = []
+        for u in candidate_olds:
+            op = urlsplit(u if "://" in u else f"http://{u}")
+            if not op.hostname:
+                continue
+            if op.netloc.lower() == cur_netloc and op.hostname.lower() == cur_host:
+                continue
+            host_pat = re.compile(rf"(?<![0-9.]){re.escape(op.hostname)}(?![0-9.]|:\d)", re.IGNORECASE)
+            netloc_pat = re.compile(rf"(?<![0-9a-zA-Z._-]){re.escape(op.netloc)}(?![0-9])", re.IGNORECASE)
+            if (host_pat.search(blob) or (":" in op.netloc and netloc_pat.search(blob))) and u not in stale:
+                stale.append(u)
+        return stale
 
     def to_snapshot_markdown(self, *, max_chars: int = 6000) -> str:
         """Render compact Chinese snapshot preserving Attack Surface, Ruled Out, and Hints under cap."""

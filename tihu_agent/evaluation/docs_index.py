@@ -220,7 +220,7 @@ def _split_markdown_chunks(lines: list[str]) -> list[tuple[int, int, str, str, b
 def search_docs(
     query: str,
     *,
-    corpus_version: str = "v0.5",
+    corpus_version: str = "v0.5.4",
     limit: int = 5,
     project_root: Path | None = None,
     kb_dir: Path | None = None,

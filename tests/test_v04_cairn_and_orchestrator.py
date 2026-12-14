@@ -58,7 +58,7 @@ class TestV04CairnAndOrchestrator(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(s.budget.solver_mode, "cairn")
                 self.assertEqual(s.budget.max_concurrent_challenges, 3)
                 self.assertEqual(s.budget.max_intent_workers, 3)
-                self.assertEqual(s.budget.bootstrap_max_steps, 3)
+                self.assertEqual(s.budget.bootstrap_max_steps, 6)
                 self.assertEqual(s.budget.intent_worker_max_steps, 10)
                 self.assertEqual(s.budget.challenge_max_steps, 80)
                 self.assertEqual(s.budget.coverage_round_sec, 360.0)

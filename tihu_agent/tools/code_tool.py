@@ -57,6 +57,13 @@ class CodeTool(BaseTool):
         resolved = p.resolve()
         if self.restrict_to_root and not resolved.is_relative_to(self.root_dir):
             raise PermissionError(f"Path escapes workspace root {self.root_dir}: {resolved}")
+        if not resolved.exists() and (
+            resolved.suffix.lower() in (".log", ".jsonl", ".txt", ".out", ".err")
+            or resolved.name.startswith("pre_recon_")
+        ):
+            alt = (self.root_dir / "logs" / resolved.name).resolve()
+            if (not self.restrict_to_root or alt.is_relative_to(self.root_dir)) and alt.exists():
+                return alt
         return resolved
 
     def _build_tree(self, base: Path, max_depth: int) -> str:
