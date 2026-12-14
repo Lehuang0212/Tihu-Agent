@@ -161,15 +161,18 @@ class SubagentWorker:
                     record_payload=False,
                     scope_key=f"{self.budget.run_clock.run_id}:{challenge_id}:subagent",
                     role="subagent",
+                    challenge_id=challenge_id,
                 )
                 call_cost = 0.0
                 if resp.receipts:
                     for rec in resp.receipts:
-                        _, c_delta = self.budget.record_receipt(
+                        accepted, c_delta = self.budget.record_receipt(
                             self.settings, rec, challenge_id=challenge_id, tier=tier
                         )
-                        if c_delta is not None:
+                        if accepted and c_delta is not None:
                             call_cost = round(call_cost + c_delta, 8)
+                        elif not accepted and rec.cost_usd is not None:
+                            call_cost = round(call_cost + float(rec.cost_usd), 8)
                 else:
                     call_cost = self.budget.record_llm_usage(
                         self.settings,
@@ -655,6 +658,13 @@ class IntentWorker:
 
         try:
             with scoped_tool_context(worker_scope):
+                for t_name in self.registry.list_names():
+                    tobj = self.registry.get(t_name)
+                    if hasattr(tobj, "pin_scope") and callable(getattr(tobj, "pin_scope")):
+                        try:
+                            tobj.pin_scope(worker_scope)
+                        except Exception:
+                            pass
                 if initial_sessions:
                     for t_name in self.registry.list_names():
                         tobj = self.registry.get(t_name)
@@ -691,15 +701,18 @@ class IntentWorker:
                         record_payload=False,
                         scope_key=scope_key,
                         role="intent_worker",
+                        challenge_id=challenge.challenge_id,
                     )
                     call_cost = 0.0
                     if resp.receipts:
                         for rec in resp.receipts:
-                            _, c_delta = self.budget.record_receipt(
+                            accepted, c_delta = self.budget.record_receipt(
                                 self.settings, rec, challenge_id=challenge.challenge_id, tier="fast"
                             )
-                            if c_delta is not None:
+                            if accepted and c_delta is not None:
                                 call_cost = round(call_cost + c_delta, 8)
+                            elif not accepted and rec.cost_usd is not None:
+                                call_cost = round(call_cost + float(rec.cost_usd), 8)
                     else:
                         call_cost = self.budget.record_llm_usage(
                             self.settings,
@@ -743,7 +756,26 @@ class IntentWorker:
 
                     if not resp.tool_calls:
                         parsed = _extract_json_dict(current_text) if current_text else None
-                        if parsed is not None:
+                        expected_obs_keys = {
+                            "summary",
+                            "discovered_facts",
+                            "discovered_credentials",
+                            "new_surfaces",
+                            "ruled_out_paths",
+                            "candidate_flags",
+                        }
+                        has_valid_obs = (
+                            isinstance(parsed, dict)
+                            and bool(set(parsed.keys()) & expected_obs_keys)
+                            and (
+                                bool(str(parsed.get("summary") or "").strip())
+                                or bool(parsed.get("discovered_facts"))
+                                or bool(parsed.get("candidate_flags"))
+                                or bool(parsed.get("new_surfaces"))
+                                or bool(parsed.get("ruled_out_paths"))
+                            )
+                        )
+                        if parsed is not None and has_valid_obs:
                             if not obs_buf.summary and parsed.get("summary"):
                                 obs_buf.summary = str(parsed["summary"]).strip()
                             for f_item in parsed.get("discovered_facts") or []:
@@ -784,7 +816,7 @@ class IntentWorker:
                                 obs_buf.session_name = str(parsed["session_name"]).strip()
                             if parsed.get("role_hint") and not obs_buf.role_hint:
                                 obs_buf.role_hint = str(parsed["role_hint"]).strip()
-                        elif not current_text and not obs_buf.submitted:
+                        elif not obs_buf.submitted:
                             final_status = "inconclusive"
                             final_ok = False
                         break
@@ -916,6 +948,13 @@ class IntentWorker:
             final_status = "cancelled"
             final_ok = False
         finally:
+            for t_name in self.registry.list_names():
+                tobj = self.registry.get(t_name)
+                if hasattr(tobj, "unpin_scope") and callable(getattr(tobj, "unpin_scope")):
+                    try:
+                        tobj.unpin_scope(worker_scope)
+                    except Exception:
+                        pass
             _ACTIVE_OBS_BUF.reset(token_buf)
             await terminate_scope_subprocesses(worker_scope)
 

@@ -71,15 +71,63 @@ class BrowserTool(BaseTool):
         "additionalProperties": False,
     }
 
-    _MAX_SCOPES = 16
+    _MAX_SCOPES = 64
 
     def __init__(self) -> None:
         self._scoped_cookies: dict[str, dict[str, list[dict[str, Any]]]] = {"__default__": {}}
         self._last_url_by_scope: dict[str, dict[str, str]] = {"__default__": {}}
+        self._pinned_scopes: dict[str, int] = {}
+        self._scope_last_used: dict[str, int] = {"__default__": 0}
+        self._lru_seq: int = 0
 
     @staticmethod
     def _current_scope() -> str:
         return get_active_tool_scope()
+
+    def _touch_scope(self, scope: str) -> None:
+        self._lru_seq += 1
+        self._scope_last_used[scope] = self._lru_seq
+
+    def is_scope_pinned(self, scope: str) -> bool:
+        return self._pinned_scopes.get(scope, 0) > 0
+
+    def pin_scope(self, scope: str | None = None) -> str:
+        """Pin an active browser scope so LRU cleanup never evicts running tasks."""
+        target = scope or self._current_scope()
+        self._scoped_cookies.setdefault(target, {})
+        self._last_url_by_scope.setdefault(target, {})
+        self._pinned_scopes[target] = self._pinned_scopes.get(target, 0) + 1
+        self._touch_scope(target)
+        return target
+
+    acquire_scope = pin_scope
+
+    def unpin_scope(self, scope: str | None = None) -> None:
+        """Release a prior pin on browser scope and reclaim excess idle scopes by LRU."""
+        target = scope or self._current_scope()
+        cur = self._pinned_scopes.get(target, 0)
+        if cur <= 1:
+            self._pinned_scopes.pop(target, None)
+        else:
+            self._pinned_scopes[target] = cur - 1
+        self._touch_scope(target)
+        self._evict_idle_scopes(keep_scope=target)
+
+    release_scope = unpin_scope
+
+    def _evict_idle_scopes(self, *, keep_scope: str | None = None) -> None:
+        while len(self._scoped_cookies) > self._MAX_SCOPES:
+            idle_candidates = [
+                k
+                for k in self._scoped_cookies
+                if k != keep_scope and k != "__default__" and not self.is_scope_pinned(k)
+            ]
+            if not idle_candidates:
+                break
+            lru_key = min(idle_candidates, key=lambda k: self._scope_last_used.get(k, 0))
+            self._scoped_cookies.pop(lru_key, None)
+            self._last_url_by_scope.pop(lru_key, None)
+            self._scope_last_used.pop(lru_key, None)
 
     def bind_challenge_scope(self, challenge_id: str, generation: int = 0) -> None:
         """Isolate stored browser cookies strictly per (challenge_id, instance_generation) in ContextVar."""
@@ -87,12 +135,8 @@ class BrowserTool(BaseTool):
         set_active_tool_scope(scope)
         self._scoped_cookies.setdefault(scope, {})
         self._last_url_by_scope.setdefault(scope, {})
-        while len(self._scoped_cookies) > self._MAX_SCOPES:
-            oldest = next((k for k in self._scoped_cookies if k != scope), None)
-            if oldest is None:
-                break
-            self._scoped_cookies.pop(oldest, None)
-            self._last_url_by_scope.pop(oldest, None)
+        self._touch_scope(scope)
+        self._evict_idle_scopes(keep_scope=scope)
 
     def clear_scope(self, challenge_id: str | None = None) -> None:
         """Clear stored browser state for a challenge or active ContextVar scope."""
@@ -100,11 +144,15 @@ class BrowserTool(BaseTool):
             curr = self._current_scope()
             self._scoped_cookies[curr] = {}
             self._last_url_by_scope[curr] = {}
+            self._pinned_scopes.pop(curr, None)
+            self._scope_last_used.pop(curr, None)
             return
         prefix = f"{challenge_id}::"
-        for key in [k for k in self._scoped_cookies if k.startswith(prefix)]:
+        for key in [k for k in self._scoped_cookies if k == challenge_id or k.startswith(prefix)]:
             self._scoped_cookies.pop(key, None)
             self._last_url_by_scope.pop(key, None)
+            self._pinned_scopes.pop(key, None)
+            self._scope_last_used.pop(key, None)
 
     def _get_session_cookies(self, session_name: str) -> list[dict[str, Any]]:
         return self._scoped_cookies.setdefault(self._current_scope(), {}).get(session_name, [])
@@ -142,12 +190,8 @@ class BrowserTool(BaseTool):
         target_scope = scope or self._current_scope()
         sess_map = self._scoped_cookies.setdefault(target_scope, {})
         url_map = self._last_url_by_scope.setdefault(target_scope, {})
-        while len(self._scoped_cookies) > self._MAX_SCOPES:
-            oldest = next((k for k in self._scoped_cookies if k != target_scope), None)
-            if oldest is None:
-                break
-            self._scoped_cookies.pop(oldest, None)
-            self._last_url_by_scope.pop(oldest, None)
+        self._touch_scope(target_scope)
+        self._evict_idle_scopes(keep_scope=target_scope)
         loaded = 0
         for sess_name, cookies_dict in sessions.items():
             sname = str(sess_name).strip()

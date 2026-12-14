@@ -534,7 +534,16 @@ class TSecBenchAdapter(PlatformAdapter):
         return str(payload.get("content") or payload.get("hint") or "")
 
     async def close_challenge(self, challenge_id: str) -> None:
-        self.resource_registry.request_release(self.run_id, challenge_id)
+        rec = self.resource_registry.request_release(self.run_id, challenge_id)
+        if rec is None or not rec.owner_proof_ref:
+            print(
+                f"[resource_close_skipped] run_id={self.run_id} chal={challenge_id} "
+                "reason=no_owned_active_record",
+                file=sys.stderr,
+                flush=True,
+            )
+            return
+        scope_key = rec.scope.key
         try:
             await self._request(
                 "POST",
@@ -542,16 +551,19 @@ class TSecBenchAdapter(PlatformAdapter):
                 params={"unique_code": challenge_id},
             )
         except Exception as exc:
-            active = self.resource_registry.get_active_for_task(self.run_id, challenge_id)
-            scope = active.scope if active else Scope(run_id=self.run_id, task_id=challenge_id)
             self.resource_registry.mark_pending_reconcile(
-                scope,
-                external_ref=active.external_ref if active else challenge_id,
-                owner_proof_ref=active.owner_proof_ref if active else "",
+                rec.scope,
+                external_ref=rec.external_ref,
+                owner_proof_ref=rec.owner_proof_ref,
                 reason=f"close_failed: {type(exc).__name__}: {str(exc)[:160]}",
             )
             raise
-        self.resource_registry.confirm_released(self.run_id, challenge_id, detail="http_close_200")
+        self.resource_registry.confirm_released(
+            self.run_id,
+            challenge_id,
+            scope_key=scope_key,
+            detail="http_close_200",
+        )
 
     async def poll_injected_message(self) -> str | None:
         return None

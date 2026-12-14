@@ -132,19 +132,78 @@ class ResourceRegistry(BaseModel):
         matches.sort(key=lambda r: (r.scope.generation, r.revision), reverse=True)
         return matches[0]
 
-    def request_release(self, run_id: str, task_id: str) -> ResourceRecord | None:
-        rec = self.get_active_for_task(run_id, task_id)
-        if rec is None:
-            return None
+    def request_release(
+        self,
+        run_id: str,
+        task_id: str,
+        *,
+        scope_key: str | None = None,
+    ) -> ResourceRecord | None:
+        if scope_key is not None:
+            rec = self.records.get(scope_key)
+            if (
+                rec is None
+                or rec.scope.run_id != run_id
+                or rec.scope.task_id != task_id
+                or rec.state not in ("active_owned", "release_requested")
+            ):
+                return None
+        else:
+            matches = [
+                r
+                for r in self.records.values()
+                if r.scope.run_id == run_id
+                and r.scope.task_id == task_id
+                and r.state == "active_owned"
+            ]
+            if not matches:
+                matches = [
+                    r
+                    for r in self.records.values()
+                    if r.scope.run_id == run_id
+                    and r.scope.task_id == task_id
+                    and r.state == "release_requested"
+                ]
+            if not matches:
+                return None
+            matches.sort(key=lambda r: (r.scope.generation, r.revision), reverse=True)
+            rec = matches[0]
         rec.state = "release_requested"
         rec.revision += 1
         rec.updated_at = datetime.now(timezone.utc)
         return rec
 
-    def confirm_released(self, run_id: str, task_id: str, *, detail: str = "") -> ResourceRecord | None:
-        rec = self.get_active_for_task(run_id, task_id)
-        if rec is None:
-            return None
+    def confirm_released(
+        self,
+        run_id: str,
+        task_id: str,
+        *,
+        scope_key: str | None = None,
+        detail: str = "",
+    ) -> ResourceRecord | None:
+        if scope_key is not None:
+            rec = self.records.get(scope_key)
+            if (
+                rec is None
+                or rec.scope.run_id != run_id
+                or rec.scope.task_id != task_id
+                or rec.state not in ("release_requested", "active_owned")
+            ):
+                return None
+        else:
+            # Strict generation safety: when scope_key is omitted, ONLY confirm records
+            # that were explicitly placed in `release_requested` (oldest first), never an active new generation.
+            matches = [
+                r
+                for r in self.records.values()
+                if r.scope.run_id == run_id
+                and r.scope.task_id == task_id
+                and r.state == "release_requested"
+            ]
+            if not matches:
+                return None
+            matches.sort(key=lambda r: (r.scope.generation, r.revision))
+            rec = matches[0]
         rec.state = "released"
         rec.revision += 1
         if detail:

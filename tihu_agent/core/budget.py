@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
+import weakref
 from typing import Awaitable, Callable, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from config.settings import BudgetConfig, HintMode, Settings
 from tihu_agent.adapters.base import ChallengeSpec, HintInfo
@@ -42,6 +45,7 @@ class BudgetTracker(BaseModel):
     total_cached_tokens: int = 0
     total_completion_tokens: int = 0
     total_cost_usd: float = 0.0
+    reserved_usd: float = 0.0
     upper_bound_cost_usd: float = 0.0
     unknown_usage_calls: int = 0
     partial_usage_calls: int = 0
@@ -49,6 +53,107 @@ class BudgetTracker(BaseModel):
     challenges: dict[str, ChallengeBudgetStats] = Field(default_factory=dict)
     run_clock: RunClock = Field(default_factory=lambda: RunClock(run_id="default"))
     ledger: ReceiptLedger = Field(default_factory=ReceiptLedger)
+    _reservations: dict[str, float] = PrivateAttr(default_factory=dict)
+    _reserve_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = PrivateAttr(
+        default_factory=weakref.WeakKeyDictionary
+    )
+    _sync_lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
+
+    def _get_async_reserve_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        lock = self._reserve_locks.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._reserve_locks[loop] = lock
+        return lock
+
+    def effective_committed_cost_usd(self) -> float:
+        return round(self.total_cost_usd + self.reserved_usd, 8)
+
+    def estimate_reservation_usd(
+        self,
+        settings: Settings,
+        tier: Literal["fast", "pro"],
+        *,
+        estimated_prompt_tokens: int = 4000,
+        estimated_output_tokens: int = 800,
+    ) -> float:
+        """Conservative upper-bound cost reservation assuming zero cache hits."""
+        return self.estimate_call_cost(
+            settings,
+            tier,
+            max(100, int(estimated_prompt_tokens)),
+            0,
+            max(64, int(estimated_output_tokens)),
+        )
+
+    async def reserve_call_budget(
+        self,
+        settings: Settings,
+        *,
+        reservation_id: str,
+        tier: Literal["fast", "pro"],
+        challenge_id: str | None = None,
+        estimated_cost_usd: float | None = None,
+    ) -> tuple[bool, str, float]:
+        """Atomically check & reserve global/challenge budget before dispatching an LLM call."""
+        reserve_amt = (
+            max(0.0, round(float(estimated_cost_usd), 8))
+            if estimated_cost_usd is not None
+            else self.estimate_reservation_usd(settings, tier)
+        )
+        lock = self._get_async_reserve_lock()
+        async with lock:
+            if self.effective_elapsed_sec() >= settings.budget.session_hours * 3600.0:
+                return False, "session_time_limit_reached", 0.0
+            if self.run_clock.deadline_utc is not None:
+                if self.run_clock.remaining_ms(session_hours=settings.budget.session_hours) <= 0:
+                    return False, "session_deadline_reached", 0.0
+            committed = self.effective_committed_cost_usd()
+            if committed >= settings.budget.max_total_cost_usd:
+                return (
+                    False,
+                    f"global_cost_limit_reached ({committed:.4f} >= {settings.budget.max_total_cost_usd})",
+                    0.0,
+                )
+            if round(committed + reserve_amt, 8) > settings.budget.max_total_cost_usd:
+                return (
+                    False,
+                    f"global_cost_reservation_exceeded ({committed + reserve_amt:.4f} > {settings.budget.max_total_cost_usd})",
+                    0.0,
+                )
+            if challenge_id:
+                cstats = self.get_challenge_stats(challenge_id)
+                if cstats.cost_usd >= settings.budget.challenge_max_cost_usd:
+                    return False, f"challenge_cost_limit_reached ({cstats.cost_usd:.4f})", 0.0
+
+            with self._sync_lock:
+                self._reservations[reservation_id] = reserve_amt
+                self.reserved_usd = round(sum(self._reservations.values()), 8)
+            return True, "ok", reserve_amt
+
+    def release_call_budget(self, reservation_id: str) -> float:
+        """Release a prior LLM cost reservation synchronously (safe in finally/cancel paths)."""
+        with self._sync_lock:
+            released = self._reservations.pop(reservation_id, 0.0)
+            self.reserved_usd = round(sum(self._reservations.values()), 8)
+            return released
+
+    def settle_reservation(
+        self,
+        settings: Settings,
+        *,
+        reservation_id: str,
+        receipt: UsageReceipt,
+        challenge_id: str,
+        tier: Literal["fast", "pro"] | None = None,
+    ) -> tuple[bool, float | None]:
+        """Atomically record receipt and release its reservation with zero gap."""
+        with self._sync_lock:
+            res = self.record_receipt(settings, receipt, challenge_id=challenge_id, tier=tier)
+            self._reservations.pop(reservation_id, None)
+            self.reserved_usd = round(sum(self._reservations.values()), 8)
+            return res
 
     def start_clock(self, run_id: str | None = None) -> None:
         if run_id and self.run_clock.run_id == "default":
@@ -91,6 +196,30 @@ class BudgetTracker(BaseModel):
             cost *= offpeak_discount
         return round(cost, 8)
 
+    def _apply_receipt_delta(self, receipt: UsageReceipt, challenge_id: str, sign: int) -> None:
+        if not receipt.usage_known:
+            self.unknown_usage_calls = max(0, self.unknown_usage_calls + sign)
+            if receipt.cost_estimate_basis == "partial":
+                self.partial_usage_calls = max(0, self.partial_usage_calls + sign)
+            return
+        pt = int(receipt.input_tokens or 0) * sign
+        ct = (int(receipt.cached_tokens or 0) if receipt.cache_known else 0) * sign
+        ot = int(receipt.output_tokens or 0) * sign
+        cost = float(receipt.cost_usd or 0.0) * sign
+        if receipt.cost_estimate_basis == "upper_bound":
+            self.upper_bound_calls = max(0, self.upper_bound_calls + sign)
+            self.upper_bound_cost_usd = round(max(0.0, self.upper_bound_cost_usd + cost), 8)
+        self.total_prompt_tokens = max(0, self.total_prompt_tokens + pt)
+        self.total_cached_tokens = max(0, self.total_cached_tokens + ct)
+        self.total_completion_tokens = max(0, self.total_completion_tokens + ot)
+        self.total_cost_usd = round(max(0.0, self.total_cost_usd + cost), 8)
+
+        cstats = self.get_challenge_stats(challenge_id)
+        cstats.prompt_tokens = max(0, cstats.prompt_tokens + pt)
+        cstats.cached_tokens = max(0, cstats.cached_tokens + ct)
+        cstats.completion_tokens = max(0, cstats.completion_tokens + ot)
+        cstats.cost_usd = round(max(0.0, cstats.cost_usd + cost), 8)
+
     def record_receipt(
         self,
         settings: Settings,
@@ -99,10 +228,10 @@ class BudgetTracker(BaseModel):
         challenge_id: str,
         tier: Literal["fast", "pro"] | None = None,
     ) -> tuple[bool, float | None]:
-        """Record a physical HTTP attempt receipt idempotently (deduped by attempt_id).
+        """Record a physical HTTP attempt receipt idempotently or upgrade a partial/unknown one.
 
-        Returns (accepted_new, cost_usd_or_none). Missing/partial usage stays usage_known=False,
-        cost_usd=None and is NEVER silently recorded as $0.
+        Returns (accepted_or_upgraded, cost_delta_or_none). Missing/partial usage stays
+        usage_known=False, cost_usd=None and is NEVER silently recorded as $0.
         """
         inferred_tier: Literal["fast", "pro"] = tier or (
             "pro" if "pro" in receipt.model.lower() else "fast"
@@ -123,34 +252,20 @@ class BudgetTracker(BaseModel):
             receipt.cost_usd = None
             receipt.cost_estimate_basis = "partial" if (receipt.input_known or receipt.output_known) else "unknown"
 
-        accepted = self.ledger.record(receipt)
+        accepted, prev = self.ledger.record_or_upgrade(receipt)
         if not accepted:
             return False, 0.0
 
-        if not receipt.usage_known:
-            self.unknown_usage_calls += 1
-            if receipt.cost_estimate_basis == "partial":
-                self.partial_usage_calls += 1
+        prev_cost = float(prev.cost_usd or 0.0) if (prev is not None and prev.usage_known) else 0.0
+        if prev is not None:
+            self._apply_receipt_delta(prev, challenge_id, -1)
+        stored_rec = self.ledger.receipts[receipt.attempt_id]
+        self._apply_receipt_delta(stored_rec, challenge_id, +1)
+
+        if not stored_rec.usage_known:
             return True, None
-
-        pt = int(receipt.input_tokens or 0)
-        ct = int(receipt.cached_tokens or 0) if receipt.cache_known else 0
-        ot = int(receipt.output_tokens or 0)
-        cost = float(receipt.cost_usd or 0.0)
-        if receipt.cost_estimate_basis == "upper_bound":
-            self.upper_bound_calls += 1
-            self.upper_bound_cost_usd = round(self.upper_bound_cost_usd + cost, 8)
-        self.total_prompt_tokens += pt
-        self.total_cached_tokens += ct
-        self.total_completion_tokens += ot
-        self.total_cost_usd = round(self.total_cost_usd + cost, 8)
-
-        cstats = self.get_challenge_stats(challenge_id)
-        cstats.prompt_tokens += pt
-        cstats.cached_tokens += ct
-        cstats.completion_tokens += ot
-        cstats.cost_usd = round(cstats.cost_usd + cost, 8)
-        return True, cost
+        new_cost = float(stored_rec.cost_usd or 0.0)
+        return True, round(new_cost - prev_cost, 8)
 
     def record_llm_usage(
         self,
@@ -212,8 +327,9 @@ class BudgetTracker(BaseModel):
         return "endgame"
 
     def can_continue_global(self, budget_cfg: BudgetConfig) -> tuple[bool, str]:
-        if self.total_cost_usd >= budget_cfg.max_total_cost_usd:
-            return False, f"global_cost_limit_reached ({self.total_cost_usd:.4f} >= {budget_cfg.max_total_cost_usd})"
+        committed = self.effective_committed_cost_usd()
+        if committed >= budget_cfg.max_total_cost_usd:
+            return False, f"global_cost_limit_reached ({committed:.4f} >= {budget_cfg.max_total_cost_usd})"
         if self.effective_elapsed_sec() >= budget_cfg.session_hours * 3600.0:
             return False, "session_time_limit_reached"
         if self.run_clock.deadline_utc is not None:

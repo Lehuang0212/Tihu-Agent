@@ -4,13 +4,20 @@
 FROM --platform=linux/amd64 python:3.12-slim
 
 ARG USE_CN_MIRROR=1
+ARG GIT_COMMIT=unknown
+ARG APP_VERSION=0.5.2
+
+LABEL org.opencontainers.image.revision="${GIT_COMMIT}" \
+      org.opencontainers.image.version="${APP_VERSION}"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PWNLIB_NOTERM=1 \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
-    TIHU_WORKSPACE_DIR=/app/workspace_data
+    TIHU_WORKSPACE_DIR=/app/workspace_data \
+    TIHU_GIT_COMMIT=${GIT_COMMIT} \
+    TIHU_APP_VERSION=${APP_VERSION}
 
 # Prefer Alibaba Cloud ECS internal VPC mirror (mirrors.cloud.aliyuncs.com) or public mirrors.aliyun.com
 # when USE_CN_MIRROR=1; keep official Debian/PyPI sources when USE_CN_MIRROR=0 (e.g. GitHub Actions).

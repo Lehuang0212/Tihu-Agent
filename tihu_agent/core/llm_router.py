@@ -7,7 +7,7 @@ import json
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import TYPE_CHECKING, Any, Callable, Literal
 from uuid import uuid4
 
 import httpx
@@ -16,6 +16,9 @@ from pydantic import BaseModel, Field
 from config.settings import Settings
 from tihu_agent.adapters.base import ChallengeSpec
 from tihu_agent.core.receipts import CostEstimateBasis, ReceiptStatus, UsageReceipt, UsageRole
+
+if TYPE_CHECKING:
+    from tihu_agent.core.budget import BudgetTracker
 
 ModelTier = Literal["fast", "pro"]
 
@@ -61,6 +64,10 @@ class LLMRouterError(RuntimeError):
         self.attempts = attempts
         self.latency_ms = latency_ms
         self.receipts = receipts or []
+
+
+class LLMRouterParseError(LLMRouterError, ValueError):
+    """Parse or malformed usage error preserving both LLMRouterError and ValueError semantics."""
 
 
 class LLMResponse(BaseModel):
@@ -165,12 +172,14 @@ class LLMRouter:
         supports_distillation: bool = False,
         record_payloads: bool = True,
         on_receipt: Callable[[UsageReceipt], None] | None = None,
+        budget: BudgetTracker | None = None,
     ) -> None:
         self.settings = settings
         self._transport = transport
         self.supports_distillation = supports_distillation
         self.record_payloads = record_payloads
         self.on_receipt = on_receipt
+        self.budget = budget
         self.sent_payloads: list[dict[str, Any]] = []
 
     def _build_client(self, timeout_sec: float) -> httpx.AsyncClient:
@@ -289,6 +298,9 @@ class LLMRouter:
         scope_key: str = "default",
         role: UsageRole = "solver",
         logical_call_id: str | None = None,
+        budget: BudgetTracker | None = None,
+        challenge_id: str | None = None,
+        estimated_cost_usd: float | None = None,
     ) -> LLMResponse:
         """Send an OpenAI-compatible chat completion request with exponential-backoff retries."""
         base_url, api_key, model_name, default_effort = self.settings.llm.resolve_tier_endpoint(tier)
@@ -322,6 +334,8 @@ class LLMRouter:
         last_category = "unknown"
         call_t0 = time.monotonic()
         attempt_receipts: list[UsageReceipt] = []
+        active_budget = budget or self.budget
+        settled_cid = challenge_id or (scope_key.split(":", 2)[1] if ":" in scope_key else "global")
 
         def _compute_cost_usd(usage_obj: LLMUsage | None) -> float | None:
             if usage_obj is None or not (usage_obj.input_known and usage_obj.output_known):
@@ -376,12 +390,37 @@ class LLMRouter:
                 status=status,
             )
             attempt_receipts.append(rec)
+            if active_budget is not None:
+                active_budget.settle_reservation(
+                    self.settings,
+                    reservation_id=f"{lcall_id}:a{attempt_num}",
+                    receipt=rec,
+                    challenge_id=settled_cid,
+                    tier=tier,
+                )
             if self.on_receipt is not None:
                 self.on_receipt(rec)
             return rec
 
         async with self._build_client(self.settings.llm.request_timeout_sec) as client:
             for attempt in range(max_attempts):
+                res_id = f"{lcall_id}:a{attempt + 1}"
+                if active_budget is not None:
+                    allowed, res_reason, _ = await active_budget.reserve_call_budget(
+                        self.settings,
+                        reservation_id=res_id,
+                        tier=tier,
+                        challenge_id=challenge_id,
+                        estimated_cost_usd=estimated_cost_usd,
+                    )
+                    if not allowed:
+                        raise LLMRouterError(
+                            f"LLM budget reservation denied: {res_reason}",
+                            error_category="budget_limit",
+                            attempts=attempt,
+                            latency_ms=round((time.monotonic() - call_t0) * 1000.0, 2),
+                            receipts=attempt_receipts,
+                        )
                 attempt_started_at = datetime.now(timezone.utc)
                 att_t0 = time.monotonic()
                 try:
@@ -415,26 +454,26 @@ class LLMRouter:
                         choices = data.get("choices") or []
                         if not choices:
                             raise ValueError("LLM response contained no choices.")
-                    except (ValueError, KeyError, TypeError) as parse_exc:
+                        choice = choices[0]
+                        msg = choice.get("message") or {}
+                        content = msg.get("content") or ""
+                        raw_tool_calls = msg.get("tool_calls") or []
+                        tool_calls = self._parse_tool_calls(raw_tool_calls)
+                        usage, usage_known, cache_known = self._parse_usage_with_flags(data.get("usage"))
+                    except (ValueError, KeyError, TypeError, AttributeError, IndexError) as parse_exc:
                         _emit_receipt(
                             attempt_num=attempt + 1,
                             attempt_started_at=attempt_started_at,
                             att_t0=att_t0,
                             status="parse_error",
                         )
-                        raise LLMRouterError(
+                        raise LLMRouterParseError(
                             f"LLM response parse error (model={model_name}): {parse_exc}",
                             error_category="parse_error",
                             attempts=attempt + 1,
                             latency_ms=round((time.monotonic() - call_t0) * 1000.0, 2),
                             receipts=attempt_receipts,
                         ) from parse_exc
-                    choice = choices[0]
-                    msg = choice.get("message") or {}
-                    content = msg.get("content") or ""
-                    raw_tool_calls = msg.get("tool_calls") or []
-                    tool_calls = self._parse_tool_calls(raw_tool_calls)
-                    usage, usage_known, cache_known = self._parse_usage_with_flags(data.get("usage"))
                     _emit_receipt(
                         attempt_num=attempt + 1,
                         attempt_started_at=attempt_started_at,
@@ -473,6 +512,14 @@ class LLMRouter:
                         cost_estimate_basis=usage.cost_estimate_basis,
                         receipts=attempt_receipts,
                     )
+                except asyncio.CancelledError:
+                    _emit_receipt(
+                        attempt_num=attempt + 1,
+                        attempt_started_at=attempt_started_at,
+                        att_t0=att_t0,
+                        status="cancelled",
+                    )
+                    raise
                 except LLMRouterError:
                     raise
                 except httpx.TimeoutException as exc:
@@ -514,6 +561,9 @@ class LLMRouter:
                         break
                     delay = self.settings.llm.retry_backoff_sec * (2**attempt)
                     await asyncio.sleep(delay)
+                finally:
+                    if active_budget is not None:
+                        active_budget.release_call_budget(res_id)
 
         raise LLMRouterError(
             f"LLMRouter request failed after {max_attempts} attempts ({last_category}): {last_exc}",

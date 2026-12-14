@@ -52,6 +52,10 @@ def _collect_safe_doc_files(
                 rmd = md.resolve()
                 if rmd in seen:
                     continue
+                if not rmd.is_relative_to(folder):
+                    continue
+                if prefix == "prompts" and not rmd.is_relative_to(project_root):
+                    continue
                 seen.add(rmd)
                 try:
                     rel = rmd.relative_to(project_root).as_posix()
@@ -61,18 +65,78 @@ def _collect_safe_doc_files(
 
     for name in _SAFE_TOP_DOCS:
         p = (project_root / name).resolve()
-        if p.is_file() and p not in seen:
+        if p.is_file() and p not in seen and p.is_relative_to(project_root):
             seen.add(p)
             docs.append((name, p, False, False))
     return docs
 
 
+def _extract_keyword_centered_snippet(
+    chunk: str,
+    heading: str,
+    matched: set[str],
+    query: str,
+    cap: int,
+) -> str:
+    """Return a <= cap snippet ensuring matched query keywords remain visible."""
+    if len(chunk) <= cap:
+        return chunk
+    head_low = chunk[:cap].lower()
+    missing = [tok for tok in sorted(matched) if tok not in head_low]
+    if not missing:
+        return chunk[:cap]
+
+    chunk_low = chunk.lower()
+    q_low = query.strip().lower()
+    positions: list[int] = []
+    if len(q_low) >= 2:
+        q_pos = chunk_low.find(q_low)
+        if q_pos >= 0 and (q_pos + len(q_low) > cap - 16):
+            positions.append(q_pos)
+    for tok in missing:
+        p = chunk_low.find(tok)
+        if p >= 0:
+            positions.append(p)
+    if not positions:
+        return chunk[:cap]
+
+    anchor = min(positions)
+    prefix = ""
+    if heading and len(heading) + 8 < cap // 2:
+        prefix = f"{heading}\n... "
+    else:
+        prefix = "... "
+    win = max(64, cap - len(prefix))
+    start = max(0, anchor - win // 3)
+    end = min(len(chunk), start + win)
+    if end == len(chunk):
+        start = max(0, end - win)
+    return (prefix + chunk[start:end])[:cap]
+
+
 def _split_markdown_chunks(lines: list[str]) -> list[tuple[int, int, str, str, bool]]:
     """Split Markdown by `## ` level-2 headings into complete intact sections.
 
+    Ignores `## ` lines inside fenced code blocks (``` or ~~~).
     Returns list of (start_1idx, end_1idx, heading_line, chunk_text, is_intro).
     """
-    h2_indices = [i for i, line in enumerate(lines) if line.startswith("## ")]
+    h2_indices: list[int] = []
+    fence_marker: str | None = None
+    for i, line in enumerate(lines):
+        stripped = line.lstrip()
+        if fence_marker is None:
+            if stripped.startswith("```"):
+                fence_marker = "```"
+                continue
+            if stripped.startswith("~~~"):
+                fence_marker = "~~~"
+                continue
+        else:
+            if stripped.startswith(fence_marker):
+                fence_marker = None
+            continue
+        if line.startswith("## "):
+            h2_indices.append(i)
     if not h2_indices:
         # Plain/unsectioned doc: sliding 8-line windows
         out: list[tuple[int, int, str, str, bool]] = []
@@ -118,7 +182,7 @@ def _split_markdown_chunks(lines: list[str]) -> list[tuple[int, int, str, str, b
 def search_docs(
     query: str,
     *,
-    corpus_version: str = "v0.4",
+    corpus_version: str = "v0.5",
     limit: int = 5,
     project_root: Path | None = None,
     kb_dir: Path | None = None,
@@ -172,7 +236,9 @@ def search_docs(
                 best_key = rank_key
                 best_span = f"L{s_line}-L{e_line}"
                 cap = 1200 if is_kb else 800
-                best_snippet = chunk[:cap]
+                best_snippet = _extract_keyword_centered_snippet(
+                    chunk, heading, matched, query, cap
+                )
 
         if best_key is not None:
             scored_hits.append(

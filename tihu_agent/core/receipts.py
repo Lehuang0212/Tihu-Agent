@@ -9,7 +9,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
 UsageRole = Literal["solver", "subagent", "chap", "post_mortem", "advisor", "bootstrap", "reasoner", "intent_worker", "pro_takeover"]
-ReceiptStatus = Literal["ok", "http_4xx", "http_5xx", "rate_limit", "timeout", "network_error", "parse_error"]
+ReceiptStatus = Literal["ok", "http_4xx", "http_5xx", "rate_limit", "timeout", "network_error", "parse_error", "cancelled"]
 CostEstimateBasis = Literal["observed", "upper_bound", "partial", "unknown"]
 
 
@@ -129,20 +129,53 @@ class ReceiptLedger(BaseModel):
 
     def record(self, receipt: UsageReceipt) -> bool:
         """Record a receipt exactly once per attempt_id. Returns False if duplicate."""
-        if receipt.attempt_id in self.receipts:
-            self.duplicate_ignored_count += 1
-            return False
-        self.receipts[receipt.attempt_id] = receipt
+        accepted, _ = self.record_or_upgrade(receipt)
+        return accepted
+
+    @staticmethod
+    def _is_more_complete(prev: UsageReceipt, incoming: UsageReceipt) -> bool:
+        if not prev.usage_known and incoming.usage_known:
+            return True
+        if prev.usage_known and not prev.cache_known and incoming.usage_known and incoming.cache_known:
+            return True
+        if prev.cost_usd is None and incoming.cost_usd is not None:
+            return True
+        if prev.cost_estimate_basis == "unknown" and incoming.cost_estimate_basis == "partial":
+            return True
+        return False
+
+    def _increment_basis_counts(self, receipt: UsageReceipt, delta: int) -> None:
         if receipt.cost_estimate_basis == "unknown":
-            self.unknown_usage_count += 1
+            self.unknown_usage_count = max(0, self.unknown_usage_count + delta)
         elif receipt.cost_estimate_basis == "partial":
-            self.partial_usage_count += 1
+            self.partial_usage_count = max(0, self.partial_usage_count + delta)
         elif receipt.cost_estimate_basis == "upper_bound":
-            self.upper_bound_count += 1
-            self.unknown_cache_count += 1
+            self.upper_bound_count = max(0, self.upper_bound_count + delta)
+            self.unknown_cache_count = max(0, self.unknown_cache_count + delta)
         elif not receipt.cache_known:
-            self.unknown_cache_count += 1
-        return True
+            self.unknown_cache_count = max(0, self.unknown_cache_count + delta)
+
+    def record_or_upgrade(self, receipt: UsageReceipt) -> tuple[bool, UsageReceipt | None]:
+        """Record a new attempt_id receipt or upgrade a previously incomplete receipt.
+
+        Returns (accepted_or_upgraded, previous_receipt_or_none).
+        Exact duplicates or downgrades return (False, None).
+        """
+        prev = self.receipts.get(receipt.attempt_id)
+        if prev is None:
+            self.receipts[receipt.attempt_id] = receipt
+            self._increment_basis_counts(receipt, +1)
+            return True, None
+        if not self._is_more_complete(prev, receipt):
+            self.duplicate_ignored_count += 1
+            return False, None
+        self._increment_basis_counts(prev, -1)
+        merged = receipt
+        if prev.started_at < receipt.started_at:
+            merged = receipt.model_copy(update={"started_at": prev.started_at})
+        self.receipts[receipt.attempt_id] = merged
+        self._increment_basis_counts(merged, +1)
+        return True, prev
 
     def summary_by_model_and_role(self) -> dict[str, dict[str, Any]]:
         """Aggregate cache hit rate ΣH/ΣI (cache-complete requests only) and unknown/partial rates."""

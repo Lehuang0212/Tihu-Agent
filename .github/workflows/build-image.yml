@@ -4,18 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag / image version (e.g. v0.5, v0.5.1)"
+        description: "Release tag / image version (e.g. v0.5, v0.5.2)"
         required: true
-        default: "v0.5"
-  push:
-    tags:
-      - "v0.5*"
+        default: "v0.5.2"
 
 permissions:
   contents: write
 
 env:
-  IMAGE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag || 'v0.5' }}
+  IMAGE_TAG: ${{ inputs.tag || 'v0.5.2' }}
 
 jobs:
   build-and-release:
@@ -47,6 +44,8 @@ jobs:
           tags: tihu-agent:${{ env.IMAGE_TAG }}
           build-args: |
             USE_CN_MIRROR=0
+            GIT_COMMIT=${{ github.sha }}
+            APP_VERSION=${{ env.IMAGE_TAG }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 

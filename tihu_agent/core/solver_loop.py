@@ -68,6 +68,7 @@ class ChallengeCheckpoint(BaseModel):
     steps_in_epoch: int = 0
     handoff_covered_step: int = 0
     global_step: int = 0
+    budget_steps_snapshot: int = 0
     active_tier: ModelTier = "pro"
     error_streak: int = 0
     pro_error_streak: int = 0
@@ -451,6 +452,7 @@ class SolverLoop:
         )
 
     def _save_checkpoint(self, state: ChallengeCheckpoint) -> None:
+        state.budget_steps_snapshot = self.budget.get_challenge_stats(state.challenge_id).steps_used
         self.checkpoints.save_challenge_state(state.challenge_id, state)
         self.logger.log_event(
             "checkpoint_save",
@@ -521,7 +523,10 @@ class SolverLoop:
         if loaded is not None and loaded.challenge_id == challenge.challenge_id:
             state = loaded
             cstats_restore = self.budget.get_challenge_stats(challenge.challenge_id)
-            if state.global_step > cstats_restore.steps_used:
+            if state.budget_steps_snapshot > 0:
+                if state.budget_steps_snapshot > cstats_restore.steps_used:
+                    cstats_restore.steps_used = state.budget_steps_snapshot
+            elif cstats_restore.steps_used == 0 and state.global_step > 0:
                 cstats_restore.steps_used = state.global_step
             self.logger.log_event(
                 "checkpoint_restore",
@@ -603,6 +608,14 @@ class SolverLoop:
         task_ctx = _SolverRuntimeContext(self.adapter, logger=self.logger)
 
         with scoped_tool_context(scope_str), _scoped_solver_ctx(task_ctx):
+            for reg in (self.registry, self.intent_worker.registry):
+                for t_name in reg.list_names():
+                    tobj = reg.get(t_name)
+                    if hasattr(tobj, "pin_scope") and callable(getattr(tobj, "pin_scope")):
+                        try:
+                            tobj.pin_scope(scope_str)
+                        except Exception:
+                            pass
             try:
                 if self.settings.budget.solver_mode == "cairn":
                     outcome = await self._solve_cairn_in_scope(
@@ -636,6 +649,15 @@ class SolverLoop:
                 await self._release_instance(state, reset_messages=True, on_lifecycle_event=on_lifecycle_event)
                 self._save_checkpoint(state)
                 raise
+            finally:
+                for reg in (self.registry, self.intent_worker.registry):
+                    for t_name in reg.list_names():
+                        tobj = reg.get(t_name)
+                        if hasattr(tobj, "unpin_scope") and callable(getattr(tobj, "unpin_scope")):
+                            try:
+                                tobj.unpin_scope(scope_str)
+                            except Exception:
+                                pass
 
     def _bind_tools_in_scope(self, challenge: ChallengeSpec, state: ChallengeCheckpoint) -> ChallengeSpec:
         for registry in (self.registry, self.intent_worker.registry):
@@ -804,15 +826,18 @@ class SolverLoop:
                 record_payload=False,
                 scope_key=f"{scope_key}:{role}",
                 role=role,  # type: ignore[arg-type]
+                challenge_id=challenge.challenge_id,
             )
             call_cost = 0.0
             if resp.receipts:
                 for rec in resp.receipts:
-                    _, c_delta = self.budget.record_receipt(
+                    accepted, c_delta = self.budget.record_receipt(
                         self.settings, rec, challenge_id=challenge.challenge_id, tier=tier
                     )
-                    if c_delta is not None:
+                    if accepted and c_delta is not None:
                         call_cost = round(call_cost + c_delta, 8)
+                    elif not accepted and rec.cost_usd is not None:
+                        call_cost = round(call_cost + float(rec.cost_usd), 8)
             else:
                 call_cost = self.budget.record_llm_usage(
                     self.settings,
@@ -1351,15 +1376,18 @@ class SolverLoop:
                     record_payload=False,
                     scope_key=f"{scope_key}:reasoner:r{state.cairn_round}",
                     role="reasoner",
+                    challenge_id=challenge.challenge_id,
                 )
                 r_cost = 0.0
                 if r_resp.receipts:
                     for rec in r_resp.receipts:
-                        _, c_delta = self.budget.record_receipt(
+                        accepted, c_delta = self.budget.record_receipt(
                             self.settings, rec, challenge_id=challenge.challenge_id, tier="pro"
                         )
-                        if c_delta is not None:
+                        if accepted and c_delta is not None:
                             r_cost = round(r_cost + c_delta, 8)
+                        elif not accepted and rec.cost_usd is not None:
+                            r_cost = round(r_cost + float(rec.cost_usd), 8)
                 else:
                     r_cost = self.budget.record_llm_usage(
                         self.settings,
@@ -1374,7 +1402,16 @@ class SolverLoop:
                         model=r_resp.model,
                     )
                 parsed_dec = _extract_json_dict(r_resp.content)
-                if parsed_dec is not None:
+                reasoner_keys = {
+                    "execution_mode",
+                    "intents",
+                    "unlock_hint",
+                    "fallback_deep_pro",
+                    "deep_pro_goal",
+                    "reason_note",
+                    "stop_challenge",
+                }
+                if isinstance(parsed_dec, dict) and (set(parsed_dec.keys()) & reasoner_keys):
                     decision = ReasonerDecision.model_validate(parsed_dec)
                     reasoner_raw_ok = True
                     state.consecutive_reasoner_errors = 0
@@ -2154,6 +2191,7 @@ class SolverLoop:
                     tools=tool_schemas,
                     scope_key=scope_key,
                     role="solver",
+                    challenge_id=challenge.challenge_id,
                 )
             except Exception as llm_exc:
                 for failed_rec in getattr(llm_exc, "receipts", []):
@@ -2183,6 +2221,7 @@ class SolverLoop:
                             tools=tool_schemas,
                             scope_key=scope_key,
                             role="solver",
+                            challenge_id=challenge.challenge_id,
                         )
                     except Exception as fast_exc:
                         for failed_rec in getattr(fast_exc, "receipts", []):
@@ -2196,11 +2235,13 @@ class SolverLoop:
             call_cost = 0.0
             if resp.receipts:
                 for rec in resp.receipts:
-                    _, c_delta = self.budget.record_receipt(
+                    accepted, c_delta = self.budget.record_receipt(
                         self.settings, rec, challenge_id=challenge.challenge_id, tier=tier_to_use
                     )
-                    if c_delta is not None:
+                    if accepted and c_delta is not None:
                         call_cost = round(call_cost + c_delta, 8)
+                    elif not accepted and rec.cost_usd is not None:
+                        call_cost = round(call_cost + float(rec.cost_usd), 8)
             else:
                 call_cost = self.budget.record_llm_usage(
                     self.settings,

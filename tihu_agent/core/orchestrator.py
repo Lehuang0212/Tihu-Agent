@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import subprocess
 import time
 import traceback
@@ -40,6 +41,7 @@ class OrchestratorState(BaseModel):
     terminal_failed_ids: list[str] = Field(default_factory=list)
     transient_error_counts: dict[str, int] = Field(default_factory=dict)
     transient_cooldown_until_cycle: dict[str, int] = Field(default_factory=dict)
+    slot_409_counts: dict[str, int] = Field(default_factory=dict)
     scouted_ids: list[str] = Field(default_factory=list)
     distilled_ids: list[str] = Field(default_factory=list)
     current_challenge_id: str | None = None
@@ -86,6 +88,16 @@ class Orchestrator:
             self.state = restored
             if budget is not None:
                 budget.session_elapsed_sec = max(budget.session_elapsed_sec, self.state.budget.session_elapsed_sec)
+                if self.state.budget.run_clock.run_id != "default" and budget.run_clock.run_id == "default":
+                    budget.run_clock.run_id = self.state.budget.run_clock.run_id
+                budget.run_clock.elapsed_at_checkpoint_ms = max(
+                    budget.run_clock.elapsed_at_checkpoint_ms,
+                    self.state.budget.run_clock.elapsed_at_checkpoint_ms,
+                )
+                if budget.run_clock.deadline_utc is None and self.state.budget.run_clock.deadline_utc is not None:
+                    budget.run_clock.deadline_utc = self.state.budget.run_clock.deadline_utc
+                if budget.run_clock.checkpoint_utc is None and self.state.budget.run_clock.checkpoint_utc is not None:
+                    budget.run_clock.checkpoint_utc = self.state.budget.run_clock.checkpoint_utc
                 budget.total_prompt_tokens = max(budget.total_prompt_tokens, self.state.budget.total_prompt_tokens)
                 budget.total_cached_tokens = max(budget.total_cached_tokens, self.state.budget.total_cached_tokens)
                 budget.total_completion_tokens = max(
@@ -93,6 +105,9 @@ class Orchestrator:
                 )
                 budget.total_cost_usd = max(budget.total_cost_usd, self.state.budget.total_cost_usd)
                 budget.unknown_usage_calls = max(budget.unknown_usage_calls, self.state.budget.unknown_usage_calls)
+                budget.partial_usage_calls = max(budget.partial_usage_calls, self.state.budget.partial_usage_calls)
+                budget.upper_bound_calls = max(budget.upper_bound_calls, self.state.budget.upper_bound_calls)
+                budget.upper_bound_cost_usd = max(budget.upper_bound_cost_usd, self.state.budget.upper_bound_cost_usd)
                 for cid, cstat in self.state.budget.challenges.items():
                     if cid not in budget.challenges:
                         budget.challenges[cid] = cstat
@@ -102,9 +117,12 @@ class Orchestrator:
         else:
             self.state = OrchestratorState(budget=budget or BudgetTracker())
 
+        self.state.budget.reserved_usd = 0.0
         self.state.total_runs += 1
         self.state.effective_concurrency = max(1, int(settings.budget.max_concurrent_challenges))
         self.state.budget.start_clock(run_id=self.logger.run_id)
+        if self.llm_router.budget is None:
+            self.llm_router.budget = self.state.budget
 
         cfg_blob = json.dumps(
             {
@@ -173,7 +191,7 @@ class Orchestrator:
                 return res.stdout.strip()[:16]
         except Exception:
             pass
-        return ""
+        return os.environ.get("TIHU_GIT_COMMIT", "").strip()[:16]
 
     def save_global_state(self) -> None:
         self.state.budget.checkpoint_clock()
@@ -336,7 +354,12 @@ class Orchestrator:
             k in blob for k in ("invalid_state", "concurrent", "concurrency", "slot", "limit", "max_active")
         )
 
-    async def run(self, *, max_cycles: int | None = None) -> OrchestratorState:
+    async def run(
+        self,
+        *,
+        max_cycles: int | None = None,
+        stop_event: asyncio.Event | None = None,
+    ) -> OrchestratorState:
         """Execute continuous sliding async worker pool with 3-stage real-clock pacing."""
         self.save_global_state()
         state_lock = asyncio.Lock()
@@ -352,7 +375,8 @@ class Orchestrator:
         challenges: list[ChallengeSpec] = []
         need_catalog_refresh = True
         logged_loaded = False
-        last_wall_tick = time.monotonic()
+        backoff_streak = 0
+        cancelled_exc: asyncio.CancelledError | None = None
 
         async def _execute_target(
             target: ChallengeSpec,
@@ -361,7 +385,7 @@ class Orchestrator:
             slot_phase: SchedulePhase,
             slot_stage: MacroStage,
         ) -> None:
-            nonlocal effective_concurrency, should_stop, stop_reason
+            nonlocal effective_concurrency, should_stop, stop_reason, backoff_streak
             cid = target.challenge_id
             cov = self.state.manifest.task_coverage[cid]
 
@@ -369,6 +393,7 @@ class Orchestrator:
                 now_ts = datetime.now(timezone.utc).isoformat()
                 if ev_type == "started_confirmed" and ok:
                     cov.confirmed_start_count += 1
+                    cov.close_confirmed = False
                     if cov.first_start is None:
                         cov.first_start = now_ts
                 elif ev_type == "closed":
@@ -459,9 +484,18 @@ class Orchestrator:
                         cov.close_confirmed = False
                 async with state_lock:
                     if is_slot_409:
-                        self.state.transient_cooldown_until_cycle[cid] = cycle_seq + 1
-                        cov.result_state = "transient_error"
-                        cov.absence_reason = f"409_slot_backoff ({exc.code})"
+                        c_409 = self.state.slot_409_counts.get(cid, 0) + 1
+                        self.state.slot_409_counts[cid] = c_409
+                        limit_409 = max(3, self.settings.budget.max_transient_retries)
+                        if c_409 >= limit_409:
+                            if cid not in self.state.stalled_ids:
+                                self.state.stalled_ids.append(cid)
+                            cov.result_state = "pending_reconcile"
+                            cov.absence_reason = f"repeated_409_slot_conflict ({exc.code})"
+                        else:
+                            self.state.transient_cooldown_until_cycle[cid] = cycle_seq + 2
+                            cov.result_state = "transient_error"
+                            cov.absence_reason = f"409_slot_backoff ({exc.code})"
                     else:
                         self._record_challenge_exception(
                             cid,
@@ -522,6 +556,8 @@ class Orchestrator:
                     self.adapter.mark_in_flight(cid, False)  # type: ignore[attr-defined]
 
             async with state_lock:
+                self.state.slot_409_counts.pop(cid, None)
+                backoff_streak = 0
                 if outcome.solved:
                     if cid not in self.state.solved_ids:
                         self.state.solved_ids.append(cid)
@@ -555,13 +591,14 @@ class Orchestrator:
 
         try:
             while not should_stop:
-                now_mono = time.monotonic()
-                wall_delta = max(0.0, now_mono - last_wall_tick)
-                last_wall_tick = now_mono
-                self.state.budget.session_elapsed_sec = max(
-                    self.state.budget.session_elapsed_sec + wall_delta,
-                    self.state.budget.run_clock.elapsed_sec(),
-                )
+                if stop_event is not None and stop_event.is_set():
+                    stop_reason = stop_reason or "stop_requested"
+                    self.logger.log_event("orchestrator_stop", data={"reason": stop_reason})
+                    should_stop = True
+                    break
+
+                # Sole authoritative wall-clock update from RunClock (no concurrent/loop delta double counting)
+                self.state.budget.session_elapsed_sec = self.state.budget.effective_elapsed_sec()
 
                 can_global, global_reason = self.state.budget.can_continue_global(self.settings.budget)
                 if not can_global:
@@ -615,11 +652,19 @@ class Orchestrator:
                     break
 
                 # Continuous sliding fill: refill every open concurrency slot immediately
+                need_cooldown_backoff = False
+                cooldown_target_cid: str | None = None
                 while (
                     not should_stop
                     and len(active_tasks) < effective_concurrency
                     and (max_cycles is None or dispatch_seq < max_cycles)
                 ):
+                    if stop_event is not None and stop_event.is_set():
+                        stop_reason = stop_reason or "stop_requested"
+                        self.logger.log_event("orchestrator_stop", data={"reason": stop_reason})
+                        should_stop = True
+                        break
+
                     can_global, global_reason = self.state.budget.can_continue_global(self.settings.budget)
                     if not can_global:
                         stop_reason = global_reason
@@ -651,9 +696,12 @@ class Orchestrator:
                             c
                             for c in idle_ranked
                             if next_seq >= self.state.transient_cooldown_until_cycle.get(c.challenge_id, 0)
-                        ] or idle_ranked
+                        ]
 
                         if not ready:
+                            if idle_ranked and not active_tasks:
+                                need_cooldown_backoff = True
+                                cooldown_target_cid = idle_ranked[0].challenge_id
                             break
 
                         if effective_concurrency == 1 and self.state.current_challenge_id:
@@ -669,6 +717,7 @@ class Orchestrator:
                         cov = self.state.manifest.task_coverage[cid]
                         cov.dispatch_count += 1
                         cov.start_count += 1
+                        cov.close_confirmed = False
                         cov.result_state = "running"
                         if effective_concurrency == 1:
                             self.state.current_challenge_id = cid
@@ -702,6 +751,28 @@ class Orchestrator:
                 if should_stop:
                     break
 
+                if need_cooldown_backoff and not active_tasks:
+                    delay_sec = min(4.0, 0.05 * (2 ** min(backoff_streak, 6)))
+                    backoff_streak += 1
+                    self.logger.log_event(
+                        "scheduler_cooldown_backoff",
+                        challenge_id=cooldown_target_cid,
+                        data={"delay_sec": round(delay_sec, 3), "streak": backoff_streak},
+                    )
+                    if stop_event is not None:
+                        try:
+                            await asyncio.wait_for(stop_event.wait(), timeout=delay_sec)
+                            stop_reason = stop_reason or "stop_requested"
+                            should_stop = True
+                            break
+                        except asyncio.TimeoutError:
+                            pass
+                    else:
+                        await asyncio.sleep(delay_sec)
+                    if cooldown_target_cid is not None:
+                        self.state.transient_cooldown_until_cycle[cooldown_target_cid] = dispatch_seq + 1
+                    continue
+
                 if not active_tasks:
                     async with state_lock:
                         remaining_unsolved = [
@@ -730,22 +801,49 @@ class Orchestrator:
                     should_stop = True
                     break
 
+                wait_targets: list[asyncio.Task[Any]] = list(active_tasks.keys())
+                stop_wait_task: asyncio.Task[bool] | None = None
+                if stop_event is not None:
+                    stop_wait_task = asyncio.create_task(stop_event.wait())
+                    wait_targets.append(stop_wait_task)
+
                 done, _ = await asyncio.wait(
-                    list(active_tasks.keys()),
+                    wait_targets,
                     timeout=1.0,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
+                if stop_wait_task is not None and not stop_wait_task.done():
+                    stop_wait_task.cancel()
+                    try:
+                        await stop_wait_task
+                    except asyncio.CancelledError:
+                        pass
+
+                completed_challenge_task = False
                 if done:
                     for finished_task in done:
-                        done_cid = active_tasks.pop(finished_task, "")
+                        if finished_task is stop_wait_task:
+                            continue
+                        completed_challenge_task = True
+                        done_cid = active_tasks.pop(finished_task, "")  # type: ignore[arg-type]
                         active_cids.discard(done_cid)
                         try:
                             await finished_task
                         except asyncio.CancelledError:
                             pass
+                if stop_event is not None and stop_event.is_set():
+                    stop_reason = stop_reason or "stop_requested"
+                    self.logger.log_event("orchestrator_stop", data={"reason": stop_reason})
+                    should_stop = True
+                    break
+                if completed_challenge_task:
                     need_catalog_refresh = True
                     async with state_lock:
                         self.save_global_state()
+        except asyncio.CancelledError as exc:
+            cancelled_exc = exc
+            if stop_reason is None:
+                stop_reason = "cancelled_externally"
         finally:
             if active_tasks:
                 for pending_task in list(active_tasks.keys()):
@@ -754,33 +852,36 @@ class Orchestrator:
                 await asyncio.gather(*active_tasks.keys(), return_exceptions=True)
                 active_tasks.clear()
                 active_cids.clear()
-            await self._cleanup_owned_active_resources()
+            try:
+                await self._cleanup_owned_active_resources()
+            except Exception:
+                pass
 
-        if stop_reason is None and max_cycles is not None and dispatch_seq >= max_cycles:
-            stop_reason = f"max_cycles_reached ({max_cycles})"
-        self.state.manifest.stop_reason = stop_reason
-        self.state.manifest.record_complete = True
-        for cov in self.state.manifest.task_coverage.values():
-            if cov.result_state == "running":
-                cov.result_state = "paused"
-                if not cov.absence_reason:
-                    cov.absence_reason = stop_reason or "interrupted_during_run"
-            elif cov.result_state != "solved" and not cov.absence_reason:
-                cov.absence_reason = (
-                    stop_reason
-                    or f"ended_in_state:{cov.result_state}"
-                )
-        self.logger.log_event(
-            "run_finalized",
-            data={
-                "stop_reason": stop_reason,
-                "assigned_count": self.state.manifest.assigned_count,
-                "solved_count": len(self.state.solved_ids),
-                "unknown_usage_calls": self.state.budget.unknown_usage_calls,
-                "partial_usage_calls": self.state.budget.partial_usage_calls,
-            },
-        )
-        self.save_global_state()
+            if stop_reason is None and max_cycles is not None and dispatch_seq >= max_cycles:
+                stop_reason = f"max_cycles_reached ({max_cycles})"
+            self.state.manifest.stop_reason = stop_reason
+            self.state.manifest.record_complete = True
+            for cov in self.state.manifest.task_coverage.values():
+                if cov.result_state == "running":
+                    cov.result_state = "paused"
+                    if not cov.absence_reason:
+                        cov.absence_reason = stop_reason or "interrupted_during_run"
+                elif cov.result_state != "solved" and not cov.absence_reason:
+                    cov.absence_reason = stop_reason or f"ended_in_state:{cov.result_state}"
+            self.logger.log_event(
+                "run_finalized",
+                data={
+                    "stop_reason": stop_reason,
+                    "assigned_count": self.state.manifest.assigned_count,
+                    "solved_count": len(self.state.solved_ids),
+                    "unknown_usage_calls": self.state.budget.unknown_usage_calls,
+                    "partial_usage_calls": self.state.budget.partial_usage_calls,
+                },
+            )
+            self.save_global_state()
+
+        if cancelled_exc is not None:
+            raise cancelled_exc
         return self.state
 
     def _record_challenge_exception(

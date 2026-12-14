@@ -414,7 +414,6 @@ async def run_agent(args: argparse.Namespace) -> int:
 
     def _request_stop() -> None:
         stop_event.set()
-        orchestrator.save_global_state()
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
@@ -423,7 +422,7 @@ async def run_agent(args: argparse.Namespace) -> int:
             pass
 
     try:
-        state = await orchestrator.run(max_cycles=args.max_cycles)
+        state = await orchestrator.run(max_cycles=args.max_cycles, stop_event=stop_event)
     except (KeyboardInterrupt, asyncio.CancelledError):
         orchestrator.save_global_state()
         logger.log_event("shutdown_checkpoint_saved")

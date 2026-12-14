@@ -70,7 +70,7 @@ class HttpTool(BaseTool):
 
     _READ_ONLY_METHODS = ("GET", "HEAD", "OPTIONS")
     _MAX_RESPONSE_BYTES = 512 * 1024
-    _MAX_SCOPES = 16
+    _MAX_SCOPES = 64
 
     def __init__(
         self,
@@ -83,41 +83,92 @@ class HttpTool(BaseTool):
         self.read_only = read_only
         self.max_response_bytes = max(4096, int(max_response_bytes))
         self._scoped_jars: dict[str, dict[str, httpx.Cookies]] = {"__default__": {}}
+        self._pinned_scopes: dict[str, int] = {}
+        self._scope_last_used: dict[str, int] = {"__default__": 0}
+        self._lru_seq: int = 0
 
     @staticmethod
     def _current_scope() -> str:
         return get_active_tool_scope()
 
+    def _touch_scope(self, scope: str) -> None:
+        self._lru_seq += 1
+        self._scope_last_used[scope] = self._lru_seq
+
+    def is_scope_pinned(self, scope: str) -> bool:
+        return self._pinned_scopes.get(scope, 0) > 0
+
+    def pin_scope(self, scope: str | None = None) -> str:
+        """Pin an active scope so LRU cleanup can never evict in-flight cookies."""
+        target = scope or self._current_scope()
+        self._scoped_jars.setdefault(target, {})
+        self._pinned_scopes[target] = self._pinned_scopes.get(target, 0) + 1
+        self._touch_scope(target)
+        return target
+
+    acquire_scope = pin_scope
+
+    def unpin_scope(self, scope: str | None = None) -> None:
+        """Release a prior pin on scope and reclaim excess idle scopes by LRU."""
+        target = scope or self._current_scope()
+        cur = self._pinned_scopes.get(target, 0)
+        if cur <= 1:
+            self._pinned_scopes.pop(target, None)
+        else:
+            self._pinned_scopes[target] = cur - 1
+        self._touch_scope(target)
+        self._evict_idle_scopes(keep_scope=target)
+
+    release_scope = unpin_scope
+
+    def _evict_idle_scopes(self, *, keep_scope: str | None = None) -> None:
+        while len(self._scoped_jars) > self._MAX_SCOPES:
+            idle_candidates = [
+                k
+                for k in self._scoped_jars
+                if k != keep_scope and k != "__default__" and not self.is_scope_pinned(k)
+            ]
+            if not idle_candidates:
+                break
+            lru_key = min(idle_candidates, key=lambda k: self._scope_last_used.get(k, 0))
+            self._scoped_jars.pop(lru_key, None)
+            self._scope_last_used.pop(lru_key, None)
+
     @property
     def _session_jars(self) -> dict[str, httpx.Cookies]:
-        return self._scoped_jars.setdefault(self._current_scope(), {})
+        curr = self._current_scope()
+        self._touch_scope(curr)
+        return self._scoped_jars.setdefault(curr, {})
 
     def bind_challenge_scope(self, challenge_id: str, generation: int = 0) -> None:
         """Bind cookie jars strictly to (challenge_id, instance_generation) in ContextVar."""
         scope = f"{challenge_id}::gen={generation}"
         set_active_tool_scope(scope)
         self._scoped_jars.setdefault(scope, {})
-        while len(self._scoped_jars) > self._MAX_SCOPES:
-            oldest = next((k for k in self._scoped_jars if k != scope), None)
-            if oldest is None:
-                break
-            self._scoped_jars.pop(oldest, None)
+        self._touch_scope(scope)
+        self._evict_idle_scopes(keep_scope=scope)
 
     def clear_scope(self, challenge_id: str | None = None) -> None:
         """Clear cookie jars for a challenge (all generations) or active ContextVar scope."""
         if challenge_id is None:
             curr = self._current_scope()
             self._scoped_jars.pop(curr, None)
+            self._pinned_scopes.pop(curr, None)
+            self._scope_last_used.pop(curr, None)
             self._scoped_jars[curr] = {}
             return
         prefix = f"{challenge_id}::"
-        for key in [k for k in self._scoped_jars if k.startswith(prefix)]:
+        for key in [k for k in self._scoped_jars if k == challenge_id or k.startswith(prefix)]:
             self._scoped_jars.pop(key, None)
+            self._pinned_scopes.pop(key, None)
+            self._scope_last_used.pop(key, None)
 
     def clear_sessions(self, *, all_scopes: bool = False) -> None:
         if all_scopes:
             curr = self._current_scope()
             self._scoped_jars.clear()
+            self._pinned_scopes.clear()
+            self._scope_last_used.clear()
             self._scoped_jars[curr] = {}
         else:
             self._session_jars.clear()
@@ -143,11 +194,8 @@ class HttpTool(BaseTool):
             return 0
         target_scope = scope or self._current_scope()
         jars = self._scoped_jars.setdefault(target_scope, {})
-        while len(self._scoped_jars) > self._MAX_SCOPES:
-            oldest = next((k for k in self._scoped_jars if k != target_scope), None)
-            if oldest is None:
-                break
-            self._scoped_jars.pop(oldest, None)
+        self._touch_scope(target_scope)
+        self._evict_idle_scopes(keep_scope=target_scope)
         loaded = 0
         for sess_name, cookies_map in sessions.items():
             sname = str(sess_name).strip()
