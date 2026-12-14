@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import hashlib
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, Field
 
-from tihu_agent.core.blackboard import Blackboard
+if TYPE_CHECKING:
+    from tihu_agent.core.blackboard import Blackboard
 
 ReviewVerdictCode = Literal["pass", "needs_verification", "contradiction_found"]
 

@@ -1,59 +1,83 @@
-    name: Build Tihu-Agent Docker Image
+name: Build Tihu-Agent Docker Image
 
-    on:
-      workflow_dispatch:
-        inputs:
-          tag:
-            description: "Release tag / image version (e.g. v0.4)"
-            required: true
-            default: "v0.4"
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag / image version (e.g. v0.5, v0.5.1)"
+        required: true
+        default: "v0.5"
+  push:
+    tags:
+      - "v0.5*"
 
-    permissions:
-      contents: write
+permissions:
+  contents: write
 
-    jobs:
-      build-and-release:
-        runs-on: ubuntu-latest
-        steps:
-          - uses: actions/checkout@v4
+env:
+  IMAGE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag || 'v0.5' }}
 
-          - uses: actions/setup-python@v5
-            with:
-              python-version: "3.12"
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
 
-          - name: Install test dependencies & run unit tests
-            run: |
-              pip install --no-cache-dir httpx openai pydantic pydantic-settings pyyaml python-dotenv tenacity
-              python -m unittest discover -s tests -v
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
-          - uses: docker/setup-buildx-action@v3
+      - name: Install test dependencies & run pytest
+        run: |
+          pip install --no-cache-dir \
+            httpx openai pydantic pydantic-settings pyyaml python-dotenv tenacity \
+            "pytest>=8.0.0" "pytest-asyncio>=0.23.0" \
+            beautifulsoup4 pyjwt pycryptodome pillow pytesseract
+          pytest -q
 
-          - name: Build linux/amd64 Docker image
-            run: |
-              TAG="${{ inputs.tag }}"
-              docker build --platform linux/amd64 -t "tihu-agent:${TAG}" .
+      - uses: docker/setup-buildx-action@v3
 
-          - name: Verify image size (< 2.5GB) & run offline mock smoke
-            run: |
-              TAG="${{ inputs.tag }}"
-              SIZE_BYTES=$(docker image inspect "tihu-agent:${TAG}" --format='{{.Size}}')
-              echo "Uncompressed image size: ${SIZE_BYTES} bytes"
-              test "${SIZE_BYTES}" -lt 2684354560
-              docker run --rm "tihu-agent:${TAG}" --mode cli --platform mock --offline-mock --max-cycles 2
+      - name: Build linux/amd64 Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: tihu-agent:${{ env.IMAGE_TAG }}
+          build-args: |
+            USE_CN_MIRROR=0
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
-          - name: Export tar.gz & upload to GitHub Release
-            env:
-              GH_TOKEN: ${{ github.token }}
-            run: |
-              TAG="${{ inputs.tag }}"
-              ARCHIVE="tihu-agent-${TAG}.tar.gz"
-              docker save "tihu-agent:${TAG}" | gzip > "${ARCHIVE}"
-              ls -lh "${ARCHIVE}"
-              if gh release view "${TAG}" >/dev/null 2>&1; then
-                gh release upload "${TAG}" "${ARCHIVE}" --clobber
-              else
-                gh release create "${TAG}" "${ARCHIVE}" \
-                  --target "${GITHUB_SHA}" \
-                  --title "Tihu-Agent ${TAG}" \
-                  --notes "Automated linux/amd64 build (${GITHUB_SHA})"
-              fi
+      - name: Verify image size, tools, KB search & offline mock smoke
+        run: |
+          SIZE_BYTES=$(docker image inspect "tihu-agent:${IMAGE_TAG}" --format='{{.Size}}')
+          echo "Uncompressed image size: ${SIZE_BYTES} bytes"
+          test "${SIZE_BYTES}" -lt 2684354560
+          docker run --rm --entrypoint bash "tihu-agent:${IMAGE_TAG}" -ec '
+            ffuf -V
+            sqlmap --version
+            tesseract --version
+            python -c "from tihu_agent.evaluation.docs_index import search_docs; import PIL, pytesseract; hits = search_docs(\"soap\"); print(\"kb_hits=\", len(hits)); assert len(hits) >= 1"
+          '
+          docker run --rm "tihu-agent:${IMAGE_TAG}" --mode cli --platform mock --offline-mock --max-cycles 3
+
+      - name: Export tar.gz & upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ARCHIVE="tihu-agent-${IMAGE_TAG}.tar.gz"
+          docker save "tihu-agent:${IMAGE_TAG}" | gzip > "${ARCHIVE}"
+          ls -lh "${ARCHIVE}"
+          ARCHIVE_BYTES=$(stat -c%s "${ARCHIVE}")
+          echo "Compressed archive size: ${ARCHIVE_BYTES} bytes"
+          test "${ARCHIVE_BYTES}" -lt 3221225472
+          if gh release view "${IMAGE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${IMAGE_TAG}" "${ARCHIVE}" --clobber
+          else
+            gh release create "${IMAGE_TAG}" "${ARCHIVE}" \
+              --target "${GITHUB_SHA}" \
+              --title "Tihu-Agent ${IMAGE_TAG}" \
+              --notes "Automated linux/amd64 build (${GITHUB_SHA})"
+          fi

@@ -36,21 +36,19 @@ def _tokenize(text: str) -> set[str]:
 def _collect_safe_doc_files(
     project_root: Path,
     kb_dir: Path | None = None,
-) -> list[tuple[str, Path]]:
-    docs: list[tuple[str, Path]] = []
+) -> list[tuple[str, Path, bool, bool]]:
+    """Return (doc_id, path, is_kb, is_prompt) tuples in deterministic safe whitelist."""
+    docs: list[tuple[str, Path, bool, bool]] = []
     seen: set[Path] = set()
-    for name in _SAFE_TOP_DOCS:
-        p = (project_root / name).resolve()
-        if p.is_file() and p not in seen:
-            seen.add(p)
-            docs.append((name, p))
-    for folder, prefix in (
-        (kb_dir or (project_root / "tihu_agent" / "kb"), "kb"),
-        (project_root / "tihu_agent" / "prompts", "prompts"),
+    resolved_kb = Path(kb_dir).resolve() if kb_dir else (project_root / "tihu_agent" / "kb").resolve()
+    resolved_prompts = (project_root / "tihu_agent" / "prompts").resolve()
+
+    for folder, prefix, is_kb, is_prompt in (
+        (resolved_kb, "kb", True, False),
+        (resolved_prompts, "prompts", False, True),
     ):
-        resolved_folder = Path(folder).resolve()
-        if resolved_folder.is_dir():
-            for md in sorted(resolved_folder.rglob("*.md")):
+        if folder.is_dir():
+            for md in sorted(folder.rglob("*.md")):
                 rmd = md.resolve()
                 if rmd in seen:
                     continue
@@ -58,9 +56,63 @@ def _collect_safe_doc_files(
                 try:
                     rel = rmd.relative_to(project_root).as_posix()
                 except ValueError:
-                    rel = f"{prefix}/{rmd.relative_to(resolved_folder).as_posix()}"
-                docs.append((rel, rmd))
+                    rel = f"{prefix}/{rmd.relative_to(folder).as_posix()}"
+                docs.append((rel, rmd, is_kb, is_prompt))
+
+    for name in _SAFE_TOP_DOCS:
+        p = (project_root / name).resolve()
+        if p.is_file() and p not in seen:
+            seen.add(p)
+            docs.append((name, p, False, False))
     return docs
+
+
+def _split_markdown_chunks(lines: list[str]) -> list[tuple[int, int, str, str, bool]]:
+    """Split Markdown by `## ` level-2 headings into complete intact sections.
+
+    Returns list of (start_1idx, end_1idx, heading_line, chunk_text, is_intro).
+    """
+    h2_indices = [i for i, line in enumerate(lines) if line.startswith("## ")]
+    if not h2_indices:
+        # Plain/unsectioned doc: sliding 8-line windows
+        out: list[tuple[int, int, str, str, bool]] = []
+        for start in range(0, max(1, len(lines)), 4):
+            end = min(len(lines), start + 8)
+            chunk = "\n".join(lines[start:end]).strip()
+            if chunk:
+                out.append((start + 1, end, "", chunk, False))
+        return out
+
+    chunks: list[tuple[int, int, str, str, bool]] = []
+    first_h2 = h2_indices[0]
+    if first_h2 > 0:
+        intro_lines = lines[:first_h2]
+        while intro_lines and not intro_lines[-1].strip():
+            intro_lines.pop()
+        if intro_lines:
+            intro_txt = "\n".join(intro_lines).strip()
+            if intro_txt:
+                chunks.append((1, len(intro_lines), "", intro_txt, True))
+
+    for idx, h_start in enumerate(h2_indices):
+        h_end = h2_indices[idx + 1] if idx + 1 < len(h2_indices) else len(lines)
+        while h_end > h_start + 1 and not lines[h_end - 1].strip():
+            h_end -= 1
+        heading = lines[h_start].strip()
+        sec_lines = lines[h_start:h_end]
+        sec_text = "\n".join(sec_lines).strip()
+        if not sec_text:
+            continue
+        if len(sec_text) <= 1200 or len(sec_lines) <= 16:
+            chunks.append((h_start + 1, h_end, heading, sec_text, False))
+        else:
+            # Oversized section (e.g. README/Global-Plan): window within the section carrying heading context
+            for sub_start in range(h_start, h_end, 6):
+                sub_end = min(h_end, sub_start + 12)
+                sub_txt = "\n".join(lines[sub_start:sub_end]).strip()
+                if sub_txt:
+                    chunks.append((sub_start + 1, sub_end, heading, sub_txt, False))
+    return chunks
 
 
 def search_docs(
@@ -80,43 +132,61 @@ def search_docs(
         return []
 
     root = (project_root or PROJECT_ROOT).resolve()
-    hits: list[DocSearchHit] = []
-    for doc_id, path in _collect_safe_doc_files(root, kb_dir=kb_dir):
+    scored_hits: list[tuple[tuple[float, int, int, int], DocSearchHit]] = []
+    for doc_id, path, is_kb, is_prompt in _collect_safe_doc_files(root, kb_dir=kb_dir):
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
         file_rev = f"{corpus_version}:{hashlib.sha256(text.encode('utf-8')).hexdigest()[:10]}"
         lines = text.splitlines()
-        best_score = 0.0
+
+        best_key: tuple[float, int, int, int] | None = None
         best_span = "L1-L1"
         best_snippet = ""
 
-        # Sliding 8-line paragraph window
-        step = 4
-        for start in range(0, max(1, len(lines)), step):
-            end = min(len(lines), start + 8)
-            chunk = "\n".join(lines[start:end])
+        for s_line, e_line, heading, chunk, is_intro in _split_markdown_chunks(lines):
             c_tokens = _tokenize(chunk)
-            overlap = len(q_tokens & c_tokens)
+            matched = q_tokens & c_tokens
+            overlap = len(matched)
             if overlap == 0:
                 continue
-            score = float(overlap) / (len(q_tokens) ** 0.5)
-            if score > best_score:
-                best_score = score
-                best_span = f"L{start + 1}-L{end}"
-                best_snippet = chunk[:400]
 
-        if best_score > 0:
-            hits.append(
-                DocSearchHit(
-                    doc_id=doc_id,
-                    revision=file_rev,
-                    span=best_span,
-                    score=round(best_score, 4),
-                    snippet=best_snippet,
+            h_tokens = _tokenize(heading) if heading else set()
+            heading_hits = len(q_tokens & h_tokens)
+            chunk_low = chunk.lower()
+            tf_hits = sum(chunk_low.count(tok) for tok in matched)
+
+            score = float(overlap) / (len(q_tokens) ** 0.5)
+            score += 1.5 * float(heading_hits)
+            score += min(0.8, 0.08 * float(tf_hits))
+            if is_intro:
+                score *= 0.5
+            if is_kb:
+                score *= 1.5
+            elif is_prompt:
+                score *= 1.1
+
+            rank_key = (round(score, 6), overlap, tf_hits, 1 if is_kb else 0)
+            if best_key is None or rank_key > best_key:
+                best_key = rank_key
+                best_span = f"L{s_line}-L{e_line}"
+                cap = 1200 if is_kb else 800
+                best_snippet = chunk[:cap]
+
+        if best_key is not None:
+            scored_hits.append(
+                (
+                    best_key,
+                    DocSearchHit(
+                        doc_id=doc_id,
+                        revision=file_rev,
+                        span=best_span,
+                        score=round(best_key[0], 4),
+                        snippet=best_snippet,
+                    ),
                 )
             )
 
-    hits.sort(key=lambda h: h.score, reverse=True)
-    return hits[:limit]
+    scored_hits.sort(key=lambda item: item[0], reverse=True)
+    return [hit for _, hit in scored_hits[:limit]]

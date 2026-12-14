@@ -3,6 +3,8 @@
 
 FROM --platform=linux/amd64 python:3.12-slim
 
+ARG USE_CN_MIRROR=1
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
@@ -10,20 +12,26 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     TIHU_WORKSPACE_DIR=/app/workspace_data
 
-# Prefer Alibaba Cloud ECS internal VPC mirror (mirrors.cloud.aliyuncs.com) when reachable,
-# otherwise fall back to public mirrors.aliyun.com; disable HTTP pipelining to avoid APT stalls.
+# Prefer Alibaba Cloud ECS internal VPC mirror (mirrors.cloud.aliyuncs.com) or public mirrors.aliyun.com
+# when USE_CN_MIRROR=1; keep official Debian/PyPI sources when USE_CN_MIRROR=0 (e.g. GitHub Actions).
 RUN bash -c ' \
     set -euo pipefail; \
-    MIRROR="mirrors.aliyun.com"; \
-    if timeout 2 bash -c "</dev/tcp/mirrors.cloud.aliyuncs.com/80" 2>/dev/null; then \
-        MIRROR="mirrors.cloud.aliyuncs.com"; \
-    fi; \
-    echo "Using APT/PyPI mirror: $MIRROR"; \
-    for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; do \
-        if [ -f "$f" ]; then \
-            sed -i "s|deb.debian.org|$MIRROR|g; s|security.debian.org|$MIRROR|g" "$f"; \
+    if [ "${USE_CN_MIRROR}" = "1" ]; then \
+        MIRROR="mirrors.aliyun.com"; \
+        if timeout 2 bash -c "</dev/tcp/mirrors.cloud.aliyuncs.com/80" 2>/dev/null; then \
+            MIRROR="mirrors.cloud.aliyuncs.com"; \
         fi; \
-    done; \
+        echo "Using APT/PyPI mirror: $MIRROR"; \
+        for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; do \
+            if [ -f "$f" ]; then \
+                sed -i "s|deb.debian.org|$MIRROR|g; s|security.debian.org|$MIRROR|g" "$f"; \
+            fi; \
+        done; \
+        pip config set global.index-url "http://${MIRROR}/pypi/simple/"; \
+        pip config set global.trusted-host "$MIRROR"; \
+    else \
+        echo "Using official Debian/PyPI sources (USE_CN_MIRROR=${USE_CN_MIRROR})"; \
+    fi; \
     printf "Acquire::http::Pipeline-Depth \"0\";\nAcquire::Retries \"3\";\nAcquire::http::Timeout \"15\";\n" > /etc/apt/apt.conf.d/99tihu-retries; \
     apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -44,9 +52,7 @@ RUN bash -c ' \
         git \
         ffuf \
         tesseract-ocr \
-    && rm -rf /var/lib/apt/lists/*; \
-    pip config set global.index-url "http://${MIRROR}/pypi/simple/"; \
-    pip config set global.trusted-host "$MIRROR" \
+    && rm -rf /var/lib/apt/lists/* \
 '
 
 WORKDIR /app

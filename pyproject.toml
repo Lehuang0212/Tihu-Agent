@@ -33,7 +33,7 @@ include = ["tihu_agent*", "config*"]
 
 [tool.setuptools.package-data]
 config = ["*.yaml"]
-tihu_agent = ["prompts/*.md", "prompts/skills/*.md"]
+tihu_agent = ["prompts/*.md", "prompts/skills/*.md", "kb/*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

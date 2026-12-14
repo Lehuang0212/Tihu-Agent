@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import asyncio
 import json
+import sys
 import tempfile
 import time
 import unittest
@@ -644,6 +646,107 @@ class TestV05Leap(unittest.IsolatedAsyncioTestCase):
             )
             self.assertFalse(await solver._verify_flag_candidate(challenge=spec, flag_str="flag{fake_comment_flag}", obs=obs_fake))
             self.assertFalse(await solver._verify_flag_candidate(challenge=spec, flag_str="flag{also_ignored}", obs=obs_fake))
+
+    async def test_docs_index_clean_subprocess_import_and_kb_precision_recall(self) -> None:
+        # Clean Python subprocess must import docs_index cleanly without circular ImportError
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            "from tihu_agent.evaluation.docs_index import search_docs; "
+            "from tihu_agent.evaluation import AdvisorReview; "
+            "assert len(search_docs('soap')) >= 1",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=10.0)
+        self.assertEqual(
+            proc.returncode,
+            0,
+            msg=f"Clean import failed: stdout={stdout_b.decode(errors='replace')} stderr={stderr_b.decode(errors='replace')}",
+        )
+
+        from tihu_agent.evaluation.docs_index import search_docs
+
+        soap_hits = search_docs("soap", limit=3)
+        self.assertTrue(soap_hits)
+        self.assertIn("web_frameworks_and_parsers.md", soap_hits[0].doc_id)
+        self.assertIn("## SOAP XXE", soap_hits[0].snippet)
+
+        ognl_hits = search_docs("ognl", limit=3)
+        self.assertTrue(ognl_hits)
+        self.assertIn("xss_ssti_deser.md", ognl_hits[0].doc_id)
+        self.assertIn("## Java OGNL SpEL", ognl_hits[0].snippet)
+        self.assertIn("ScriptEngineManager", ognl_hits[0].snippet)
+
+        pickle_hits = search_docs("pickle", limit=3)
+        self.assertTrue(pickle_hits)
+        self.assertIn("xss_ssti_deser.md", pickle_hits[0].doc_id)
+        self.assertIn("## Python Pickle YAML", pickle_hits[0].snippet)
+
+        prober_hits = search_docs("agent_prober", limit=3)
+        self.assertTrue(prober_hits)
+        self.assertIn("agent_and_social.md", prober_hits[0].doc_id)
+        self.assertIn("## agent_prober", prober_hits[0].snippet)
+
+    async def test_batch_probe_form_preserves_string_data_fields(self) -> None:
+        captured_bodies: list[str] = []
+
+        async def form_handler(req: httpx.Request) -> httpx.Response:
+            captured_bodies.append(req.content.decode("utf-8", errors="replace"))
+            return httpx.Response(200, text="ok")
+
+        probe = BatchProbeTool(transport=httpx.MockTransport(form_handler))
+        res = await probe.safe_execute(
+            action="fuzz_payloads",
+            method="POST",
+            url="http://t.local/update",
+            param_name="token",
+            param_in="form",
+            data="user=bob&role=user",
+            payloads=["alpha", "beta"],
+        )
+        self.assertTrue(res.ok)
+        self.assertEqual(len(captured_bodies), 2)
+        for body_s in captured_bodies:
+            self.assertIn("user=bob", body_s)
+            self.assertIn("role=user", body_s)
+        self.assertTrue(any("token=alpha" in b for b in captured_bodies))
+        self.assertTrue(any("token=beta" in b for b in captured_bodies))
+
+    async def test_pre_recon_follows_same_origin_root_redirect_and_ci_packaging(self) -> None:
+        async def redir_handler(req: httpx.Request) -> httpx.Response:
+            if req.url.path == "/":
+                return httpx.Response(302, headers={"Location": "/login.php"}, text="redirecting")
+            if req.url.path == "/login.php":
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "text/html", "Set-Cookie": "PHPSESSID=abc123; Path=/"},
+                    text=(
+                        '<html><body><form action="/login.php" method="POST">'
+                        '<input name="uname"><input name="pwd" type="password">'
+                        "</form><!-- legacy auth -->flag{redir_landing_hit}</body></html>"
+                    ),
+                )
+            return httpx.Response(404, text="nf")
+
+        report = await run_http_pre_recon(
+            "http://redir.test",
+            transport=httpx.MockTransport(redir_handler),
+            timeout_sec=5.0,
+        )
+        self.assertTrue(report.executed)
+        self.assertTrue(any(ep.path == "/login.php" and ep.status_code == 200 for ep in report.endpoints))
+        self.assertTrue(any(fm.action == "/login.php" and len(fm.inputs) == 2 for fm in report.forms))
+        self.assertTrue(any(c.name == "PHPSESSID" for c in report.cookies))
+        self.assertEqual([h.flag for h in report.candidate_flags], ["flag{redir_landing_hit}"])
+
+        repo_root = Path(__file__).resolve().parent.parent
+        df = (repo_root / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("ARG USE_CN_MIRROR=1", df)
+        wf = (repo_root / ".github" / "workflows" / "build-image.yml").read_text(encoding="utf-8")
+        self.assertTrue(wf.startswith("name: Build Tihu-Agent Docker Image"))
+        self.assertIn("USE_CN_MIRROR=0", wf)
+        self.assertIn("pytest -q", wf)
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote
 from uuid import uuid4
 
 import httpx
@@ -276,7 +276,12 @@ class BatchProbeTool(BaseTool):
                 if param_in == "query":
                     req_params[param_name] = payload
                 elif param_in == "form":
-                    form_map = req_data if isinstance(req_data, dict) else {}
+                    if isinstance(req_data, dict):
+                        form_map = dict(req_data)
+                    elif isinstance(req_data, str) and req_data.strip():
+                        form_map = dict(parse_qsl(req_data, keep_blank_values=True))
+                    else:
+                        form_map = {}
                     form_map[param_name] = payload
                     req_data = form_map
                 elif param_in == "json":

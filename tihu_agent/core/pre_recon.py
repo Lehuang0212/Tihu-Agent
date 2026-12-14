@@ -286,84 +286,110 @@ async def run_http_pre_recon(
             timeout=per_req_timeout,
             transport=transport,
         ) as client:
+            def _record_response(path: str, full_u: str, resp: httpx.Response) -> None:
+                body_bytes = resp.content[:131072]
+                body_text = body_bytes.decode(resp.encoding or "utf-8", errors="replace")
+                ctype = resp.headers.get("content-type", "")
+                server = resp.headers.get("server", "")
+                powered = resp.headers.get("x-powered-by", "")
+                loc = resp.headers.get("location", "")
+                title_m = (
+                    _TITLE_RE.search(body_text[:16384])
+                    if "html" in ctype.lower() or "<html" in body_text[:200].lower()
+                    else None
+                )
+                title = re.sub(r"\s+", " ", title_m.group(1)).strip()[:80] if title_m else ""
+
+                if server and "Server" not in report.tech_headers:
+                    report.tech_headers["Server"] = server[:80]
+                if powered and "X-Powered-By" not in report.tech_headers:
+                    report.tech_headers["X-Powered-By"] = powered[:80]
+
+                report.endpoints.append(
+                    PreReconEndpoint(
+                        path=path,
+                        url=full_u,
+                        status_code=resp.status_code,
+                        content_length=len(resp.content),
+                        content_type=ctype[:80],
+                        title=title,
+                        server=server[:80],
+                        powered_by=powered[:80],
+                        redirects_to=loc[:120],
+                    )
+                )
+                raw_lines.append(
+                    f"\n## {path} -> HTTP {resp.status_code} ({len(resp.content)}B) {ctype}\n{body_text[:4000]}"
+                )
+
+                # Set-Cookie analysis
+                for raw_sc in resp.headers.get_list("set-cookie"):
+                    parsed_c = _inspect_cookie_header(raw_sc)
+                    if parsed_c is not None and parsed_c.name not in seen_cookies:
+                        seen_cookies.add(parsed_c.name)
+                        report.cookies.append(parsed_c)
+
+                # Flag scan
+                for fl_val, snip in extract_non_placeholder_flags(body_text):
+                    if fl_val not in seen_flags:
+                        seen_flags.add(fl_val)
+                        report.candidate_flags.append(
+                            PreReconFlagHit(flag=fl_val, source_url=full_u, snippet=snip)
+                        )
+
+                # Parse HTML forms, comments, and same-origin scripts on non-404 pages
+                if resp.status_code < 400 or resp.status_code in (401, 403):
+                    if "html" in ctype.lower() or "<form" in body_text.lower() or "<script" in body_text.lower():
+                        parser = _HtmlFormScriptParser(path)
+                        try:
+                            parser.feed(body_text)
+                        except Exception:
+                            pass
+                        for fm in parser.forms[:12]:
+                            report.forms.append(PreReconForm.model_validate(fm))
+                        for src in parser.scripts:
+                            abs_js = urljoin(full_u, src)
+                            js_parsed = urlsplit(abs_js)
+                            if js_parsed.netloc == parsed_base.netloc and abs_js not in same_origin_scripts:
+                                same_origin_scripts.append(abs_js)
+
+                        for cm in _HTML_COMMENT_RE.findall(body_text):
+                            cleaned = re.sub(r"\s+", " ", cm).strip()
+                            if (
+                                cleaned
+                                and len(cleaned) >= 4
+                                and cleaned not in seen_html_comments
+                                and len(report.html_comments) < 10
+                            ):
+                                seen_html_comments.add(cleaned)
+                                report.html_comments.append(cleaned[:140])
+
             async def _run_all() -> None:
                 tasks = [_fetch(client, p) for p in PRE_RECON_PATHS]
                 results = await asyncio.gather(*tasks, return_exceptions=True)
 
+                root_redirect_url: str | None = None
                 for path, item in zip(PRE_RECON_PATHS, results):
                     if isinstance(item, BaseException) or item is None:
                         continue
                     full_u, resp = item
                     if resp is None:
                         continue
+                    _record_response(path, full_u, resp)
+                    if path == "/" and resp.status_code in (301, 302, 303, 307, 308):
+                        loc_hdr = resp.headers.get("location", "").strip()
+                        if loc_hdr:
+                            cand_u = urljoin(full_u, loc_hdr)
+                            cand_parsed = urlsplit(cand_u)
+                            if cand_parsed.netloc == parsed_base.netloc and cand_parsed.path not in PRE_RECON_PATHS:
+                                root_redirect_url = cand_u
 
-                    body_bytes = resp.content[:131072]
-                    body_text = body_bytes.decode(resp.encoding or "utf-8", errors="replace")
-                    ctype = resp.headers.get("content-type", "")
-                    server = resp.headers.get("server", "")
-                    powered = resp.headers.get("x-powered-by", "")
-                    loc = resp.headers.get("location", "")
-                    title_m = _TITLE_RE.search(body_text[:16384]) if "html" in ctype.lower() or "<html" in body_text[:200].lower() else None
-                    title = re.sub(r"\s+", " ", title_m.group(1)).strip()[:80] if title_m else ""
-
-                    if server and "Server" not in report.tech_headers:
-                        report.tech_headers["Server"] = server[:80]
-                    if powered and "X-Powered-By" not in report.tech_headers:
-                        report.tech_headers["X-Powered-By"] = powered[:80]
-
-                    report.endpoints.append(
-                        PreReconEndpoint(
-                            path=path,
-                            url=full_u,
-                            status_code=resp.status_code,
-                            content_length=len(resp.content),
-                            content_type=ctype[:80],
-                            title=title,
-                            server=server[:80],
-                            powered_by=powered[:80],
-                            redirects_to=loc[:120],
-                        )
-                    )
-                    raw_lines.append(
-                        f"\n## {path} -> HTTP {resp.status_code} ({len(resp.content)}B) {ctype}\n{body_text[:4000]}"
-                    )
-
-                    # Set-Cookie analysis
-                    for raw_sc in resp.headers.get_list("set-cookie"):
-                        parsed_c = _inspect_cookie_header(raw_sc)
-                        if parsed_c is not None and parsed_c.name not in seen_cookies:
-                            seen_cookies.add(parsed_c.name)
-                            report.cookies.append(parsed_c)
-
-                    # Flag scan
-                    for fl_val, snip in extract_non_placeholder_flags(body_text):
-                        if fl_val not in seen_flags:
-                            seen_flags.add(fl_val)
-                            report.candidate_flags.append(
-                                PreReconFlagHit(flag=fl_val, source_url=full_u, snippet=snip)
-                            )
-
-                    # Parse HTML forms, comments, and same-origin scripts on non-404 pages
-                    if resp.status_code < 400 or resp.status_code in (401, 403):
-                        if "html" in ctype.lower() or "<form" in body_text.lower() or "<script" in body_text.lower():
-                            parser = _HtmlFormScriptParser(path)
-                            try:
-                                parser.feed(body_text)
-                            except Exception:
-                                pass
-                            for fm in parser.forms[:12]:
-                                report.forms.append(PreReconForm.model_validate(fm))
-                            for src in parser.scripts:
-                                abs_js = urljoin(full_u, src)
-                                js_parsed = urlsplit(abs_js)
-                                if js_parsed.netloc == parsed_base.netloc and abs_js not in same_origin_scripts:
-                                    same_origin_scripts.append(abs_js)
-
-                            for cm in _HTML_COMMENT_RE.findall(body_text):
-                                cleaned = re.sub(r"\s+", " ", cm).strip()
-                                if cleaned and len(cleaned) >= 4 and cleaned not in seen_html_comments and len(report.html_comments) < 10:
-                                    seen_html_comments.add(cleaned)
-                                    report.html_comments.append(cleaned[:140])
+                # Follow single same-origin redirect landing page from `/` (e.g. /login.php)
+                if root_redirect_url and (total_budget - (time.monotonic() - t0)) > 0.25:
+                    redir_full, redir_resp = await _fetch(client, root_redirect_url)
+                    if redir_resp is not None:
+                        redir_path = urlsplit(redir_full).path or "/"
+                        _record_response(redir_path, redir_full, redir_resp)
 
                 # Fetch up to 6 same-origin JS files concurrently within remaining time budget
                 if same_origin_scripts and (total_budget - (time.monotonic() - t0)) > 0.3:
