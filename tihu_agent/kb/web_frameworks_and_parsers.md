@@ -28,3 +28,9 @@ PHP 弱类型：`0e` MD5 科学计数碰撞（`240610708`/`QNKCDZO` 等）、数
 
 ## 多用户越权与并发竞态（IDOR auth_sessions race_burst TOCTOU race condition）
 用 `auth_sessions` 建 `user1`/`user2` 双罐：所有对象 ID/订单号/账户地址交叉重放测水平越权；试 `X-User-Id`/`role`/`is_admin` 头与参数测垂直越权。竞态用 `batch_probe(action="race_burst", burst=20, session_name="user1")` 瞬时并发打余额扣减/优惠券核销/管理员审批（Trading Platform/Pay me Back 类），观察状态分布里非 200 或长度差异组（响应聚类会标出异常组）。
+
+## 请求走私与缓存欺骗（request smuggling CL TE cache deception）
+判定入口：存在前置代理/CDN（`Via`/`X-Cache: HIT`/响应头 `CF-Cache`）时测 CL/TE 不一致。探测载荷（`http_client` 用 raw 请求，`bash_exec` 调 `curl --http1.1 -H "Transfer-Encoding: chunked"`）：CL.TE `Content-Length: 6` + `0\r\n\r\nX`，TE.CL 反之；命中信号：响应 `400`/超时/下一个请求串染（追加请求出现在响应体）。`batch_probe fuzz_payloads` 不支持 raw，走私探测用 `python_exec` 裸 socket 逐对变体（CL+TE、TE+TE 折叠、`Transfer-Encoding: xchunked` 混淆、`Content-Length: 5, 5` 重复）。走私升级：把「毒请求」前缀注入到下一用户请求——前端 `GET /static/` 后吞掉 body，后端解析出 `/admin` 响应给受害者。缓存欺骗（Web Cache Deception）：`GET /profile/flag.css`、`/settings/nonexistent.js`——静态后缀让 CDN 按文件缓存而路由仍返回个人数据，`curl -sI` 看 `X-Cache: HIT` 后无会话复取同 URL 若回带他人数据即命中。判定：串染响应/缓存读出 `flag`；3 变体（CL.TE/TE.CL/TE 混淆）均 200 一致记 `rule_out`。
+
+## 竞态进阶与 IDOR 自动化（race condition last byte sync IDOR automation batch_probe）
+`race_burst` 局限在同步屏障齐射时补 `python_exec` 单 socket 26 字节 last-byte 同步法：打开 N 个 TCP 连接只留最后一个字节不发，计时到点用 select/线程同时发尾字节，比 race_burst 齐射更贴单包竞态（TFO/多包竞态题）。竞态目标族：双花（转账/提现）、限购（领券一次）、验证码单次消费、密码重置 token 单次使用——`burst` 逐步加到 20~30，观察响应差异组（G1..G6）里出现「两次成功」即命中，配合 `batch_probe race_burst` 状态分布交叉验证。IDOR 自动化骨架：`auth_sessions` 双罐（`user1`/`user2`）后 `python_exec` 遍历 id 1~500：用 `httpx` 同时带两罐 Cookie 对象 GET 对比响应，`user2` 罐拿到 `user1` 数据/200 即水平越权命中；`batch_probe fuzz_payloads` 不能带双会话，IDOR 枚举必须脚本（`save_name` 复用）。响应差异判据：状态码 + body 长度 + 关键字段（`username`/`email`）出现他人值。成功判定：非本人对象 200 且内容含他者标识；3 轮并发无差异组记 `rule_out` 换参数位（header/cookie 值直接当 id 用）。

@@ -13,7 +13,7 @@
 - 命令行枚举/盲注/扫描按领域技能与 `search_docs` 规范非交互短耗时执行。
 
 ## 3. 停损与输出
-拿到实证 Flag 或关键凭据后立即调用 `submit_observation` 收敛；不再调工具时仅输出合法 JSON（无解释文字、禁止空 `{}`，无发现用中文 `summary` 或 `ruled_out_paths` 收尾）：
+拿到实证 Flag 或关键凭据后立即调用 `submit_observation` 收敛；不再调工具时仅输出合法 JSON（无解释文字；禁止空对象 `{}`，无发现时写中文 `summary` 或 `ruled_out_paths` 收尾）：
 ```json
 {"summary": "中文结论", "session_name": "user", "role_hint": "普通用户", "discovered_facts": [{"statement": "说明测试参数与观察差异", "evidence": "客观状态码/长度/报错依据"}], "discovered_credentials": [], "new_surfaces": [{"target": "/path", "surface_type": "http_route", "status": "probing", "notes": "中文说明"}], "ruled_out_paths": [{"item": "/path", "reason": "中文理由"}], "candidate_flags": []}
 ```

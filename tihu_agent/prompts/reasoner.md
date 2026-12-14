@@ -14,7 +14,7 @@
 
 ## 3. 停损与输出格式
 - `unlock_hint`：仅在连滞且已有 verified 事实、分值高于成本、低成本排查穷尽时为 `true`，其余一律 `false`；`fallback_deep_pro` 默认 `false`；`stop_challenge` 仅无路且预算耗尽时为 `true`。
-- 严格输出单个 JSON 对象：首字符 `{`、末字符 `}`；禁围栏与解释文字，严禁空对象 `{}`，七键必全：
+- 严格输出单个 JSON 对象：首字符 `{`、末字符 `}`；禁围栏与解释文字，严禁空对象 `{}`、缺键，七键必全：
 ```json
 {
   "execution_mode": "parallel",

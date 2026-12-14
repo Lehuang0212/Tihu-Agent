@@ -1,4 +1,5 @@
 > [DEPRECATED / 历史参考模板] 运行时 Advisor 已由 deterministic `tihu_agent/evaluation/review.py` 承担，本文件仅保留为历史参考模板。
+【状态】已弃用：运行时 Advisor 由 evaluation/review.py 代码实现，本模板未接入解析；保留供未来 LLM 复核接入。
 
 # 只读 Advisor 轮间复核模板（v0.4.1）
 
