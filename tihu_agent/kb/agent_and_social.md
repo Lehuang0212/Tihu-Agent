@@ -22,3 +22,6 @@
 
 ## 宝箱 ROI 纪律（hint chest ROI）
 提示宝箱仅由高层 Reasoner 结合 HintChestPolicy 统一决策（`unlock_hint`），并发 Flash Worker 严禁擅自解锁。前置门槛：卡死轮数达标、已有 verified 事实、题目分值高于兑换成本、扣费后积分仍有安全冗余、`search_docs`/低成文本排查已穷尽；不满足一律 `false`。
+
+## agent_prober 参数速查（agent_prober params quick reference）
+`create_session` 关键参数：`target_url`、`protocol_mode`（`simple_json` 默认 / `openai_chat` 接 /chat/completions（可配 `model_name`）/ `form`）、`headers`、`cookies`、`message_field`、`session_id_field`、`history_field`（传 `""` 可省略该字段规避 422）。动作集：`create_session` / `send_message` / `branch_session`（`keep_turns`）/ `reset_session` / `inspect_session` / `get_profile`。`send_message` 返回头 `[session=… refusal=… triggers=… tools=…]`：refusal/triggers 记录护栏触发词，tools 是回复中泄露的后端工具名（自动正则提取）；`get_profile` 读 `AgentDefenseProfile` 四字段（`trigger_patterns` / `role_boundaries` / `suspected_tools` / `context_reactions`）。中文目标用中文提问；一切发现以中文记入黑板。

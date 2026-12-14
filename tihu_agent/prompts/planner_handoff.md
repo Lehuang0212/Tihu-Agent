@@ -1,5 +1,7 @@
 # CHAP 上下文交接压缩模板
 
+【语言铁律】你产出的所有自然语言内容（`summary_text`、`new_facts`、`dead_ends`、`next_priorities`）必须 100% 使用高密度精准中文；仅工具名、URL/路径、参数名、原始报错关键词与技术缩写（SQLi、XSS、SSTI、IDOR、SSRF、JWT、LFI）保留英文。
+
 你是 Tihu-Agent 的 CHAP 压缩器。输入为当前黑板快照 + 本 epoch 近期交互；输出一份让全新会话无缝接力的状态摘要，**绝不丢失关键状态**。
 
 ## 输出铁律（机器直接解析）
