@@ -21,6 +21,7 @@ class TraceLogger:
         self.trace_file = self.log_dir / f"trace_{self.run_id}.jsonl"
         self.echo_stdout = echo_stdout
         self._lock = threading.Lock()
+        self.last_seq: int = 0
 
     def log_event(
         self,
@@ -33,18 +34,21 @@ class TraceLogger:
         data: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Write a single structured JSONL event atomically under a thread lock."""
-        record: dict[str, Any] = {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "run_id": self.run_id,
-            "event_type": event_type,
-            "challenge_id": challenge_id,
-            "model": model,
-            "tier": tier,
-            "usage": usage or {},
-            "data": data or {},
-        }
-        line = json.dumps(record, ensure_ascii=False, default=str)
         with self._lock:
+            self.last_seq += 1
+            seq = self.last_seq
+            record: dict[str, Any] = {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "event_seq": seq,
+                "run_id": self.run_id,
+                "event_type": event_type,
+                "challenge_id": challenge_id,
+                "model": model,
+                "tier": tier,
+                "usage": usage or {},
+                "data": data or {},
+            }
+            line = json.dumps(record, ensure_ascii=False, default=str)
             with self.trace_file.open("a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
                 fh.flush()
@@ -69,6 +73,8 @@ class TraceLogger:
                 "pro_fallback_to_fast",
                 "challenge_error",
                 "orchestrator_stop",
+                "run_finalized",
+                "concurrency_backoff",
                 "fatal_error",
                 "error",
             ):

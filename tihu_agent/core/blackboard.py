@@ -4,13 +4,75 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
+from pathlib import Path
+import re
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field
 
 TargetStatus = Literal["untested", "probing", "exploited", "dead"]
 HypothesisStatus = Literal["active", "confirmed", "rejected"]
 ClaimState = Literal["candidate", "verified", "disputed"]
+
+_STATUS_PRIORITY: dict[TargetStatus, int] = {
+    "dead": 0,
+    "untested": 1,
+    "probing": 2,
+    "exploited": 3,
+}
+
+
+def shorten_evidence_ref(ref: str) -> str:
+    """Compact long log paths into short basename tags for LLM context efficiency."""
+    clean = ref.strip()
+    if not clean:
+        return ""
+    if clean.startswith("log:"):
+        return f"log:{Path(clean[4:]).name}"[:48]
+    if "/" in clean or "\\" in clean:
+        # e.g. tool output path embedded without prefix
+        base = Path(clean).name
+        if len(clean) > 40 and base:
+            return base[:48]
+    return clean[:48]
+
+
+def filter_stale_host_items(items: list[str], current_target_url: str | None) -> list[str]:
+    """Drop avoid_list/dead-end entries tied strictly to obsolete container private IPs."""
+    if not items:
+        return []
+    curr_netloc = ""
+    curr_host = ""
+    if current_target_url:
+        parsed = urlsplit(current_target_url if "://" in current_target_url else f"http://{current_target_url}")
+        curr_netloc = parsed.netloc.lower()
+        curr_host = (parsed.hostname or "").lower()
+
+    ip_port_re = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})(?::(\d+))?\b")
+    benign_hosts = {"127.0.0.1", "0.0.0.0", "169.254.169.254"}
+    kept: list[str] = []
+    for raw in items:
+        s = str(raw).strip()
+        if not s:
+            continue
+        matches = ip_port_re.findall(s)
+        if matches and curr_host:
+            stale = False
+            for ip_s, port_s in matches:
+                if ip_s in benign_hosts:
+                    continue
+                if port_s and curr_netloc and f"{ip_s}:{port_s}".lower() != curr_netloc:
+                    stale = True
+                    break
+                if not port_s and ip_s.lower() != curr_host:
+                    stale = True
+                    break
+            if stale:
+                continue
+        if s not in kept:
+            kept.append(s)
+    return kept
 
 
 class TargetNode(BaseModel):
@@ -240,78 +302,244 @@ class Blackboard(BaseModel):
         self.last_progress_step = max(self.last_progress_step, step)
         return True
 
-    def to_snapshot_markdown(self) -> str:
-        """Render deterministic compact snapshot for injection into CHAP epoch UserMessage."""
-        lines: list[str] = [f"### Blackboard Snapshot ({self.challenge_id} | {self.category})"]
+    def retarget_endpoint(self, old_urls: list[str] | str, new_url: str) -> int:
+        """Rewrite stale container scheme://old_ip:port references to new_url across Blackboard & deduplicate."""
+        if not new_url or not str(new_url).strip():
+            return 0
+        raw_olds = [old_urls] if isinstance(old_urls, str) else list(old_urls)
+        new_parsed = urlsplit(new_url if "://" in new_url else f"http://{new_url}")
+        if not new_parsed.netloc:
+            return 0
+        new_origin = f"{new_parsed.scheme or 'http'}://{new_parsed.netloc}".rstrip("/")
+        new_netloc = new_parsed.netloc
 
+        patterns: list[tuple[re.Pattern[str], str]] = []
+        seen_netlocs: set[str] = set()
+        for old_u in raw_olds:
+            s = str(old_u or "").strip()
+            if not s:
+                continue
+            op = urlsplit(s if "://" in s else f"http://{s}")
+            if not op.netloc or op.netloc.lower() == new_netloc.lower() or op.netloc.lower() in seen_netlocs:
+                continue
+            seen_netlocs.add(op.netloc.lower())
+            # Match full scheme://old_netloc (optional default port / exact netloc)
+            patterns.append(
+                (re.compile(rf"https?://{re.escape(op.netloc)}(?![0-9])", re.IGNORECASE), new_origin)
+            )
+            # Match bare old_ip:old_port
+            if ":" in op.netloc:
+                patterns.append(
+                    (re.compile(rf"(?<![0-9a-zA-Z._-]){re.escape(op.netloc)}(?![0-9])", re.IGNORECASE), new_netloc)
+                )
+            elif op.hostname:
+                patterns.append(
+                    (
+                        re.compile(rf"(?<![0-9.]){re.escape(op.hostname)}(?![0-9.])", re.IGNORECASE),
+                        new_parsed.hostname or new_netloc,
+                    )
+                )
+
+        if not patterns:
+            return 0
+
+        rewrites = 0
+
+        def _rewrite(txt: str) -> str:
+            nonlocal rewrites
+            out = txt
+            for pat, repl in patterns:
+                new_out, n = pat.subn(repl, out)
+                if n > 0:
+                    rewrites += n
+                    out = new_out
+            return out
+
+        # 1. Verified/Candidate facts + deduplicate colliding rewritten statements
+        dedup_facts: dict[str, FactEntry] = {}
+        fact_order: list[str] = []
+        for f in self.verified_facts:
+            f.statement = _rewrite(f.statement).strip()
+            f.evidence = _rewrite(f.evidence).strip()
+            f.text_digest = hashlib.sha256(f.statement.encode("utf-8")).hexdigest()[:24]
+            key = f.statement
+            if key not in dedup_facts:
+                dedup_facts[key] = f
+                fact_order.append(key)
+            else:
+                prev = dedup_facts[key]
+                for r in f.evidence_refs:
+                    if r not in prev.evidence_refs:
+                        prev.evidence_refs.append(r)
+                if f.state == "verified":
+                    prev.state = "verified"
+        self.verified_facts = [dedup_facts[k] for k in fact_order]
+
+        # 2. Attack surface + deduplicate colliding keys (preserving highest progress state)
+        new_surface: dict[str, TargetNode] = {}
+        for _, node in self.attack_surface.items():
+            nid = _rewrite(node.node_id).strip() or node.node_id
+            tgt = _rewrite(node.target).strip() or node.target
+            notes = _rewrite(node.notes).strip()
+            updated = node.model_copy(update={"node_id": nid, "target": tgt, "notes": notes[:400]})
+            if nid not in new_surface or _STATUS_PRIORITY.get(updated.status, 0) > _STATUS_PRIORITY.get(new_surface[nid].status, 0):
+                new_surface[nid] = updated
+        self.attack_surface = new_surface
+
+        # 3. Hypotheses + deduplicate
+        seen_hyps: set[str] = set()
+        new_hyps: list[HypothesisEntry] = []
+        for h in self.active_hypotheses:
+            h.statement = _rewrite(h.statement).strip()
+            if h.related_target:
+                h.related_target = _rewrite(h.related_target).strip()
+            if h.statement and h.statement not in seen_hyps:
+                seen_hyps.add(h.statement)
+                new_hyps.append(h)
+        self.active_hypotheses = new_hyps
+
+        # 4. Ruled out + deduplicate
+        seen_dead: set[str] = set()
+        new_dead: list[RuledOutEntry] = []
+        for r in self.ruled_out:
+            r.item = _rewrite(r.item).strip()
+            r.reason = _rewrite(r.reason).strip()
+            if r.item and r.item not in seen_dead:
+                seen_dead.add(r.item)
+                new_dead.append(r)
+        self.ruled_out = new_dead
+
+        return rewrites
+
+    def to_snapshot_markdown(self, *, max_chars: int = 6000) -> str:
+        """Render compact Chinese snapshot preserving Attack Surface, Ruled Out, and Hints under cap."""
+        header = f"### 黑板快照 ({self.challenge_id} | {self.category})"
         verified_items = self.verified_only()
         candidate_items = self.candidate_only()
         disputed_items = self.disputed_only()
 
-        lines.append("\n**Verified Facts:**")
-        if verified_items:
-            for fact in verified_items[-15:]:
-                refs = f" refs={fact.evidence_refs}" if fact.evidence_refs else ""
-                ev = f" (evidence: {fact.evidence})" if fact.evidence else ""
-                lines.append(f"- [{fact.fact_id}] {fact.statement}{ev}{refs}")
-        else:
-            lines.append("- (none yet)")
+        def _render_facts(items: list[FactEntry], stmt_cap: int = 200, ev_cap: int = 120) -> str:
+            out = ["\n**已验证事实（Verified Facts）：**"]
+            if not items:
+                out.append("- （暂无）")
+                return "\n".join(out)
+            for fact in items:
+                short_ref = shorten_evidence_ref(fact.evidence_refs[0]) if fact.evidence_refs else ""
+                more = f"+{len(fact.evidence_refs) - 1}" if len(fact.evidence_refs) > 1 else ""
+                ref_tag = f" [ref:{short_ref}{more}]" if short_ref else ""
+                ev_str = fact.evidence.strip()
+                if len(ev_str) > ev_cap:
+                    ev_str = ev_str[: ev_cap - 1] + "…"
+                ev = f"（依据: {ev_str}）" if ev_str else ""
+                stmt = fact.statement if len(fact.statement) <= stmt_cap else (fact.statement[: stmt_cap - 1] + "…")
+                out.append(f"- [{fact.fact_id}] {stmt}{ev}{ref_tag}")
+            return "\n".join(out)
 
-        lines.append("\n**Candidate Claims (Pending Verification):**")
-        if candidate_items:
-            for cand in candidate_items[-10:]:
-                ev = f" (source: {cand.evidence})" if cand.evidence else ""
-                lines.append(f"- [{cand.fact_id}] {cand.statement}{ev}")
-        else:
-            lines.append("- (none)")
+        def _render_candidates(items: list[FactEntry], cap_text: int = 140) -> str:
+            out = ["\n**待验证候选（Candidate Claims）：**"]
+            if not items:
+                out.append("- （无）")
+                return "\n".join(out)
+            for cand in items:
+                ev_s = cand.evidence.strip()[:80]
+                ev = f"（来源: {ev_s}）" if ev_s else ""
+                stmt = cand.statement if len(cand.statement) <= cap_text else (cand.statement[: cap_text - 1] + "…")
+                out.append(f"- [{cand.fact_id}] {stmt}{ev}")
+            return "\n".join(out)
 
+        disputed_sec = ""
         if disputed_items:
-            lines.append("\n**Disputed Claims:**")
+            d_lines = ["\n**争议条目（Disputed Claims）：**"]
             for disp in disputed_items[-5:]:
-                lines.append(f"- [{disp.fact_id}] {disp.statement} ({disp.evidence})")
+                d_lines.append(f"- [{disp.fact_id}] {disp.statement[:140]}（{disp.evidence[:80]}）")
+            disputed_sec = "\n".join(d_lines)
 
-        lines.append("\n**Attack Surface:**")
+        surface_lines = ["\n**攻击面清单（Attack Surface）：**"]
         if self.attack_surface:
             for node_id in sorted(self.attack_surface):
                 node = self.attack_surface[node_id]
-                note = f" — {node.notes}" if node.notes else ""
-                lines.append(
-                    f"- `{node.node_id}` [{node.surface_type}] {node.target} :: status={node.status}{note}"
+                note = f" — {node.notes[:100]}" if node.notes else ""
+                surface_lines.append(
+                    f"- `{node.node_id}` [{node.surface_type}] {node.target} :: 状态={node.status}{note}"
                 )
         else:
-            lines.append("- (unmapped)")
+            surface_lines.append("- （暂未测绘）")
+        surface_sec = "\n".join(surface_lines)
 
         active = [h for h in self.active_hypotheses if h.status == "active"]
-        lines.append("\n**Active Hypotheses:**")
+        hyp_lines = ["\n**有效猜想（Active Hypotheses）：**"]
         if active:
-            for hyp in sorted(active, key=lambda h: h.priority)[:10]:
-                lines.append(f"- [{hyp.hypothesis_id} p={hyp.priority}] {hyp.statement}")
+            for hyp in sorted(active, key=lambda h: h.priority)[:8]:
+                hyp_lines.append(f"- [{hyp.hypothesis_id} p={hyp.priority}] {hyp.statement[:160]}")
         else:
-            lines.append("- (none)")
+            hyp_lines.append("- （无）")
+        hyp_sec = "\n".join(hyp_lines)
 
-        lines.append("\n**Ruled Out (Do NOT Retry):**")
+        dead_lines = ["\n**已排除死路（Ruled Out — 禁止重试）：**"]
         if self.ruled_out:
-            for dead in self.ruled_out[-12:]:
-                lines.append(f"- {dead.item}: {dead.reason}")
+            for dead in self.ruled_out[-15:]:
+                dead_lines.append(f"- {dead.item}: {dead.reason[:100]}")
         else:
-            lines.append("- (none)")
+            dead_lines.append("- （无）")
+        dead_sec = "\n".join(dead_lines)
 
+        flags_sec = ""
         if self.discovered_flags:
-            lines.append("\n**Accepted Flags (Do NOT Re-Submit):**")
+            f_lines = ["\n**已验收 Flag（Accepted Flags — 勿重复提交）：**"]
             for fl in self.discovered_flags:
-                lines.append(f"- `{fl}`")
+                f_lines.append(f"- `{fl}`")
+            flags_sec = "\n".join(f_lines)
 
+        hints_sec = ""
         if self.unlocked_hints:
-            lines.append("\n**Unlocked Hints:**")
+            h_lines = ["\n**已解锁提示（Unlocked Hints）：**"]
             for idx, hint in enumerate(self.unlocked_hints, 1):
-                lines.append(f"- Hint {idx}: {hint}")
+                h_lines.append(f"- 提示 {idx}: {hint}")
+            hints_sec = "\n".join(h_lines)
 
-        if self.discovered_artifacts:
-            lines.append("\n**Artifacts / Log Paths:**")
-            for art in self.discovered_artifacts[-10:]:
-                lines.append(f"- {art}")
+        def _render_artifacts(items: list[str]) -> str:
+            if not items:
+                return ""
+            a_lines = ["\n**产物与日志文件名（Artifacts）：**"]
+            for art in items:
+                a_lines.append(f"- {Path(art).name}")
+            return "\n".join(a_lines)
 
-        rendered = "\n".join(lines)
-        if len(rendered) > 6000:
-            rendered = rendered[:5940] + "\n... [BLACKBOARD_SNAPSHOT_TRIMMED]"
-        return rendered
+        def _assemble(v_list: list[FactEntry], c_list: list[FactEntry], art_list: list[str], ev_cap: int = 120) -> str:
+            parts = [
+                header,
+                _render_facts(v_list, ev_cap=ev_cap),
+                _render_candidates(c_list),
+            ]
+            if disputed_sec:
+                parts.append(disputed_sec)
+            parts.extend([surface_sec, hyp_sec, dead_sec])
+            if flags_sec:
+                parts.append(flags_sec)
+            if hints_sec:
+                parts.append(hints_sec)
+            art_s = _render_artifacts(art_list)
+            if art_s:
+                parts.append(art_s)
+            return "\n".join(parts)
+
+        rendered = _assemble(verified_items[-15:], candidate_items[-8:], self.discovered_artifacts[-8:])
+        if len(rendered) <= max_chars:
+            return rendered
+
+        # Step 1 trim: drop verbose artifacts first (never touch Attack Surface, Ruled Out, or Hints)
+        rendered = _assemble(verified_items[-12:], candidate_items[-5:], [])
+        if len(rendered) <= max_chars:
+            return rendered
+
+        # Step 2 trim: tighten earlier facts while keeping high-priority footer blocks intact
+        for keep_v in (8, 5, 3):
+            rendered = _assemble(verified_items[-keep_v:], candidate_items[-3:], [], ev_cap=60)
+            if len(rendered) <= max_chars:
+                return rendered
+
+        # Last-resort guard: keep Attack Surface + Ruled Out + Flags + Hints intact cleanly
+        footer = "\n".join([s for s in (surface_sec, dead_sec, flags_sec, hints_sec) if s])
+        head_budget = max(400, max_chars - len(footer) - 60)
+        head = _assemble(verified_items[-3:], [], [], ev_cap=40)[:head_budget]
+        return f"{head}\n... [早期记录已精简]\n{footer}"[:max_chars]

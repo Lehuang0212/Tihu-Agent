@@ -42,7 +42,10 @@ class BudgetTracker(BaseModel):
     total_cached_tokens: int = 0
     total_completion_tokens: int = 0
     total_cost_usd: float = 0.0
+    upper_bound_cost_usd: float = 0.0
     unknown_usage_calls: int = 0
+    partial_usage_calls: int = 0
+    upper_bound_calls: int = 0
     challenges: dict[str, ChallengeBudgetStats] = Field(default_factory=dict)
     run_clock: RunClock = Field(default_factory=lambda: RunClock(run_id="default"))
     ledger: ReceiptLedger = Field(default_factory=ReceiptLedger)
@@ -98,22 +101,27 @@ class BudgetTracker(BaseModel):
     ) -> tuple[bool, float | None]:
         """Record a physical HTTP attempt receipt idempotently (deduped by attempt_id).
 
-        Returns (accepted_new, cost_usd_or_none). Missing usage stays usage_known=False,
+        Returns (accepted_new, cost_usd_or_none). Missing/partial usage stays usage_known=False,
         cost_usd=None and is NEVER silently recorded as $0.
         """
         inferred_tier: Literal["fast", "pro"] = tier or (
             "pro" if "pro" in receipt.model.lower() else "fast"
         )
-        if receipt.usage_known and receipt.cost_usd is None:
+        full_known = bool(receipt.input_known and receipt.output_known)
+        if full_known and receipt.cost_usd is None:
             receipt.cost_usd = self.estimate_call_cost(
                 settings,
                 inferred_tier,
                 int(receipt.input_tokens or 0),
-                int(receipt.cached_tokens or 0),
+                int(receipt.cached_tokens or 0) if receipt.cache_known else 0,
                 int(receipt.output_tokens or 0),
             )
-        elif not receipt.usage_known:
+            receipt.cost_estimate_basis = "observed" if receipt.cache_known else "upper_bound"
+            receipt.usage_known = True
+        elif not full_known:
+            receipt.usage_known = False
             receipt.cost_usd = None
+            receipt.cost_estimate_basis = "partial" if (receipt.input_known or receipt.output_known) else "unknown"
 
         accepted = self.ledger.record(receipt)
         if not accepted:
@@ -121,12 +129,17 @@ class BudgetTracker(BaseModel):
 
         if not receipt.usage_known:
             self.unknown_usage_calls += 1
+            if receipt.cost_estimate_basis == "partial":
+                self.partial_usage_calls += 1
             return True, None
 
         pt = int(receipt.input_tokens or 0)
-        ct = int(receipt.cached_tokens or 0)
+        ct = int(receipt.cached_tokens or 0) if receipt.cache_known else 0
         ot = int(receipt.output_tokens or 0)
         cost = float(receipt.cost_usd or 0.0)
+        if receipt.cost_estimate_basis == "upper_bound":
+            self.upper_bound_calls += 1
+            self.upper_bound_cost_usd = round(self.upper_bound_cost_usd + cost, 8)
         self.total_prompt_tokens += pt
         self.total_cached_tokens += ct
         self.total_completion_tokens += ot

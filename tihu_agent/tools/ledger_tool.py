@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from tihu_agent.core.blackboard import Blackboard
+from tihu_agent.core.blackboard import Blackboard, shorten_evidence_ref
 from tihu_agent.tools.base import (
     MAX_TOOL_SUMMARY_CHARS,
     BaseTool,
@@ -99,54 +99,56 @@ class LedgerQueryTool(BaseTool):
         def _match(text: str) -> bool:
             return not kw or kw in text.lower()
 
-        lines: list[str] = [f"Ledger ({bb.challenge_id} | section={section}):"]
+        lines: list[str] = [f"账本查询 ({bb.challenge_id} | section={section})："]
 
         if section in ("all", "verified_facts"):
             verified = [f for f in bb.verified_only() if _match(f.statement + " " + f.evidence)]
-            lines.append(f"\nVerified Facts ({len(verified)}):")
+            lines.append(f"\n已验证事实（Verified Facts, {len(verified)}）：")
             for f in verified[-20:]:
-                lines.append(f"- [{f.fact_id}] {f.statement} (refs={f.evidence_refs}; ev={f.evidence[:120]})")
+                ref_s = shorten_evidence_ref(f.evidence_refs[0]) if f.evidence_refs else ""
+                ref_tag = f" [ref:{ref_s}]" if ref_s else ""
+                lines.append(f"- [{f.fact_id}] {f.statement}{ref_tag}（依据={f.evidence[:120]}）")
             if not verified:
-                lines.append("- (none)")
+                lines.append("- （无）")
 
         if section in ("all", "candidates"):
             cands = [c for c in bb.candidate_only() if _match(c.statement + " " + c.evidence)]
-            lines.append(f"\nCandidate Claims ({len(cands)}):")
+            lines.append(f"\n待验证候选（Candidate Claims, {len(cands)}）：")
             for c in cands[-12:]:
-                lines.append(f"- [{c.fact_id}] {c.statement} (source={c.evidence[:100]})")
+                lines.append(f"- [{c.fact_id}] {c.statement}（来源={c.evidence[:100]}）")
             if not cands:
-                lines.append("- (none)")
+                lines.append("- （无）")
 
         if section in ("all", "attack_surface"):
             nodes = [
                 n for _, n in sorted(bb.attack_surface.items())
                 if _match(f"{n.node_id} {n.surface_type} {n.target} {n.notes}")
             ]
-            lines.append(f"\nAttack Surface ({len(nodes)}):")
+            lines.append(f"\n攻击面清单（Attack Surface, {len(nodes)}）：")
             for n in nodes[-20:]:
-                lines.append(f"- `{n.node_id}` [{n.surface_type}] {n.target} status={n.status} {n.notes[:80]}")
+                lines.append(f"- `{n.node_id}` [{n.surface_type}] {n.target} 状态={n.status} {n.notes[:80]}")
             if not nodes:
-                lines.append("- (unmapped)")
+                lines.append("- （暂未测绘）")
 
         if section in ("all", "ruled_out"):
             dead = [r for r in bb.ruled_out if _match(f"{r.item} {r.reason}")]
-            lines.append(f"\nRuled Out ({len(dead)}):")
+            lines.append(f"\n已排除死路（Ruled Out, {len(dead)}）：")
             for r in dead[-15:]:
                 lines.append(f"- {r.item}: {r.reason}")
             if not dead:
-                lines.append("- (none)")
+                lines.append("- （无）")
 
         if section in ("all", "flags"):
             flags = [fl for fl in bb.discovered_flags if _match(fl)]
-            lines.append(f"\nAccepted Flags ({len(flags)}): {flags or '(none)'}")
+            lines.append(f"\n已验收 Flag（Accepted Flags, {len(flags)}）: {flags or '（无）'}")
 
         if section in ("all", "hypotheses"):
             hyps = [h for h in bb.active_hypotheses if h.status == "active" and _match(h.statement)]
-            lines.append(f"\nActive Hypotheses ({len(hyps)}):")
+            lines.append(f"\n有效猜想（Active Hypotheses, {len(hyps)}）：")
             for h in hyps[-10:]:
                 lines.append(f"- [{h.hypothesis_id} p={h.priority}] {h.statement}")
             if not hyps:
-                lines.append("- (none)")
+                lines.append("- （无）")
 
         summary, truncated, full_log = truncate_output(
             "\n".join(lines),

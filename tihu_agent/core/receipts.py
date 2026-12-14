@@ -6,10 +6,11 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, PrivateAttr
+from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
 UsageRole = Literal["solver", "subagent", "chap", "post_mortem", "advisor", "bootstrap", "reasoner", "intent_worker"]
 ReceiptStatus = Literal["ok", "http_4xx", "http_5xx", "rate_limit", "timeout", "network_error", "parse_error"]
+CostEstimateBasis = Literal["observed", "upper_bound", "partial", "unknown"]
 
 
 class RunClock(BaseModel):
@@ -70,7 +71,7 @@ class RunClock(BaseModel):
 
 
 class UsageReceipt(BaseModel):
-    """Per-physical-HTTP-attempt usage & latency receipt with explicit unknown-usage semantics."""
+    """Per-physical-HTTP-attempt usage & latency receipt with explicit unknown/partial semantics."""
 
     scope_key: str
     logical_call_id: str
@@ -79,14 +80,41 @@ class UsageReceipt(BaseModel):
     model: str
     rate_version: str = "2026-12"
     started_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    finished_at: datetime | None = None
     elapsed_ms: float = 0.0
     input_tokens: int | None = None
     cached_tokens: int | None = None
     output_tokens: int | None = None
+    input_known: bool = False
+    output_known: bool = False
     usage_known: bool = False
     cache_known: bool = False
+    cost_estimate_basis: CostEstimateBasis = "unknown"
     cost_usd: float | None = None
     status: ReceiptStatus = "ok"
+
+    @model_validator(mode="after")
+    def _reconcile_usage_basis(self) -> "UsageReceipt":
+        if self.input_tokens is not None and not self.input_known:
+            self.input_known = True
+        if self.output_tokens is not None and not self.output_known:
+            self.output_known = True
+        if self.cached_tokens is not None and not self.cache_known:
+            self.cache_known = True
+
+        # usage_known is True ONLY when both input and output tokens were actually returned
+        if self.input_known and self.output_known:
+            self.usage_known = True
+            self.cost_estimate_basis = "observed" if self.cache_known else "upper_bound"
+        elif self.input_known or self.output_known:
+            self.usage_known = False
+            self.cost_estimate_basis = "partial"
+            self.cost_usd = None
+        else:
+            self.usage_known = False
+            self.cost_estimate_basis = "unknown"
+            self.cost_usd = None
+        return self
 
 
 class ReceiptLedger(BaseModel):
@@ -94,6 +122,8 @@ class ReceiptLedger(BaseModel):
 
     receipts: dict[str, UsageReceipt] = Field(default_factory=dict)
     unknown_usage_count: int = 0
+    partial_usage_count: int = 0
+    upper_bound_count: int = 0
     unknown_cache_count: int = 0
     duplicate_ignored_count: int = 0
 
@@ -103,14 +133,19 @@ class ReceiptLedger(BaseModel):
             self.duplicate_ignored_count += 1
             return False
         self.receipts[receipt.attempt_id] = receipt
-        if not receipt.usage_known:
+        if receipt.cost_estimate_basis == "unknown":
             self.unknown_usage_count += 1
+        elif receipt.cost_estimate_basis == "partial":
+            self.partial_usage_count += 1
+        elif receipt.cost_estimate_basis == "upper_bound":
+            self.upper_bound_count += 1
+            self.unknown_cache_count += 1
         elif not receipt.cache_known:
             self.unknown_cache_count += 1
         return True
 
     def summary_by_model_and_role(self) -> dict[str, dict[str, Any]]:
-        """Aggregate cache hit rate ΣH/ΣI (cache-complete requests only) and unknown rate."""
+        """Aggregate cache hit rate ΣH/ΣI (cache-complete requests only) and unknown/partial rates."""
         buckets: dict[str, dict[str, Any]] = {}
         for rec in self.receipts.values():
             key = f"{rec.model}::{rec.role}"
@@ -121,23 +156,41 @@ class ReceiptLedger(BaseModel):
                     "role": rec.role,
                     "attempts": 0,
                     "known_usage_attempts": 0,
+                    "observed_attempts": 0,
+                    "upper_bound_attempts": 0,
+                    "partial_usage_attempts": 0,
                     "unknown_usage_attempts": 0,
                     "cache_complete_attempts": 0,
                     "sum_input_tokens": 0,
                     "sum_cached_tokens": 0,
                     "sum_output_tokens": 0,
                     "known_cost_usd": 0.0,
+                    "observed_cost_usd": 0.0,
+                    "upper_bound_cost_usd": 0.0,
                 },
             )
             b["attempts"] += 1
-            if not rec.usage_known:
+            if rec.cost_estimate_basis == "unknown":
+                b["unknown_usage_attempts"] += 1
+                continue
+            if rec.cost_estimate_basis == "partial":
+                b["partial_usage_attempts"] += 1
                 b["unknown_usage_attempts"] += 1
                 continue
             b["known_usage_attempts"] += 1
+            if rec.cost_estimate_basis == "observed":
+                b["observed_attempts"] += 1
+            elif rec.cost_estimate_basis == "upper_bound":
+                b["upper_bound_attempts"] += 1
             if rec.output_tokens is not None:
                 b["sum_output_tokens"] += int(rec.output_tokens)
             if rec.cost_usd is not None:
-                b["known_cost_usd"] = round(b["known_cost_usd"] + float(rec.cost_usd), 8)
+                val = float(rec.cost_usd)
+                b["known_cost_usd"] = round(b["known_cost_usd"] + val, 8)
+                if rec.cost_estimate_basis == "observed":
+                    b["observed_cost_usd"] = round(b["observed_cost_usd"] + val, 8)
+                elif rec.cost_estimate_basis == "upper_bound":
+                    b["upper_bound_cost_usd"] = round(b["upper_bound_cost_usd"] + val, 8)
             if rec.cache_known and rec.input_tokens is not None and rec.cached_tokens is not None:
                 b["cache_complete_attempts"] += 1
                 b["sum_input_tokens"] += int(rec.input_tokens)

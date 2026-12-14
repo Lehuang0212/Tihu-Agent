@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import subprocess
 import time
 import traceback
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -116,6 +118,26 @@ class Orchestrator:
         )
         self.state.manifest.run_id = self.logger.run_id
         self.state.manifest.config_digest = hashlib.sha256(cfg_blob.encode("utf-8")).hexdigest()[:16]
+        self.state.manifest.corpus_version = settings.corpus_version
+        self.state.manifest.timezone = "UTC"
+        self.state.manifest.git_commit = self._detect_git_commit()
+        self.state.manifest.config_summary = {
+            "solver_mode": settings.budget.solver_mode,
+            "max_concurrent_challenges": settings.budget.max_concurrent_challenges,
+            "max_intent_workers": settings.budget.max_intent_workers,
+            "bootstrap_max_steps": settings.budget.bootstrap_max_steps,
+            "intent_worker_max_steps": settings.budget.intent_worker_max_steps,
+            "challenge_max_steps": settings.budget.challenge_max_steps,
+            "coverage_round_sec": settings.budget.coverage_round_sec,
+            "coverage_continue_on_signal": settings.budget.coverage_continue_on_signal,
+            "coverage_max_rounds_if_promising": settings.budget.coverage_max_rounds_if_promising,
+            "offpeak_mode": settings.offpeak_mode,
+            "hint_mode": settings.hint_mode,
+            "enable_docs_search": settings.enable_docs_search,
+            "enable_advisor_review": settings.enable_advisor_review,
+            "fast_model": settings.llm.fast_model,
+            "pro_model": settings.llm.pro_model,
+        }
 
         if self.llm_router.on_receipt is None:
             self.llm_router.on_receipt = self.evidence_store.record_receipt
@@ -132,12 +154,30 @@ class Orchestrator:
             evidence_store=self.evidence_store,
         )
 
+    @staticmethod
+    def _detect_git_commit() -> str:
+        try:
+            res = subprocess.run(
+                ["git", "rev-parse", "--short", "HEAD"],
+                cwd=str(Path(__file__).resolve().parent.parent.parent),
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if res.returncode == 0:
+                return res.stdout.strip()[:16]
+        except Exception:
+            pass
+        return ""
+
     def save_global_state(self) -> None:
         self.state.budget.checkpoint_clock()
         reg = getattr(self.adapter, "resource_registry", None)
         if reg is not None:
             self.state.manifest.pending_reconcile = list(reg.pending_reconcile)
         self.state.manifest.observed_until = datetime.now(timezone.utc).isoformat()
+        self.state.manifest.last_event_seq = max(self.state.manifest.last_event_seq, self.logger.last_seq)
         self.checkpoints.save_global_state(self.state)
         save_json_atomic(self.checkpoints.checkpoints_dir / "run_manifest.json", self.state.manifest)
 
@@ -412,9 +452,7 @@ class Orchestrator:
                         async with sem:
                             async with state_lock:
                                 cov = self.state.manifest.task_coverage[target.challenge_id]
-                                now_iso = datetime.now(timezone.utc).isoformat()
-                                if cov.first_start is None:
-                                    cov.first_start = now_iso
+                                cov.dispatch_count += 1
                                 cov.start_count += 1
                                 cov.result_state = "running"
                                 if effective_concurrency == 1:
@@ -435,6 +473,21 @@ class Orchestrator:
                                     self.adapter.mark_in_flight(target.challenge_id, True)  # type: ignore[attr-defined]
                                 self.save_global_state()
 
+                            def _lifecycle_cb(ev_type: str, ok: bool) -> None:
+                                now_ts = datetime.now(timezone.utc).isoformat()
+                                if ev_type == "started_confirmed" and ok:
+                                    cov.confirmed_start_count += 1
+                                    if cov.first_start is None:
+                                        cov.first_start = now_ts
+                                elif ev_type == "closed":
+                                    cov.close_requested_count += 1
+                                    if ok:
+                                        cov.close_confirmed_count += 1
+                                        cov.close_confirmed = True
+                                        cov.last_close = now_ts
+                                    else:
+                                        cov.close_confirmed = False
+
                             if self.settings.budget.solver_mode == "react":
                                 slice_limit: int | None = (
                                     self.settings.budget.scouting_step_budget if phase == "scouting" else None
@@ -443,7 +496,14 @@ class Orchestrator:
                                 max_rounds: int | None = None
                             else:
                                 max_dur = self._allocated_duration_for_stage(cov, macro_stage)
-                                max_rounds = 1 if macro_stage == "coverage" else None
+                                if macro_stage == "coverage":
+                                    max_rounds = (
+                                        self.settings.budget.coverage_max_rounds_if_promising
+                                        if self.settings.budget.coverage_continue_on_signal
+                                        else 1
+                                    )
+                                else:
+                                    max_rounds = None
                                 slice_limit = None
 
                             try:
@@ -454,6 +514,8 @@ class Orchestrator:
                                     max_duration_sec=max_dur,
                                     macro_stage=macro_stage,
                                     max_cairn_rounds=max_rounds,
+                                    continue_on_signal=self.settings.budget.coverage_continue_on_signal,
+                                    on_lifecycle_event=_lifecycle_cb,
                                 )
                             except PlatformAPIError as exc:
                                 if exc.status_code == 404 and exc.code == "task_not_found":
@@ -496,11 +558,14 @@ class Orchestrator:
                                 reg = getattr(self.adapter, "resource_registry", None)
                                 run_id = getattr(self.adapter, "run_id", self.logger.run_id)
                                 if reg is None or reg.get_active_for_task(run_id, target.challenge_id) is not None:
+                                    cov.close_requested_count += 1
                                     try:
                                         await self.adapter.close_challenge(target.challenge_id)
+                                        cov.close_confirmed_count += 1
+                                        cov.close_confirmed = True
                                         cov.last_close = datetime.now(timezone.utc).isoformat()
                                     except Exception:
-                                        pass
+                                        cov.close_confirmed = False
                                 async with state_lock:
                                     if is_slot_409:
                                         self.state.transient_cooldown_until_cycle[target.challenge_id] = cycle + 1
@@ -531,11 +596,17 @@ class Orchestrator:
                                         "trace": traceback.format_exc()[-400:],
                                     },
                                 )
-                                try:
-                                    await self.adapter.close_challenge(target.challenge_id)
-                                    cov.last_close = datetime.now(timezone.utc).isoformat()
-                                except Exception:
-                                    pass
+                                reg = getattr(self.adapter, "resource_registry", None)
+                                run_id = getattr(self.adapter, "run_id", self.logger.run_id)
+                                if reg is None or reg.get_active_for_task(run_id, target.challenge_id) is not None:
+                                    cov.close_requested_count += 1
+                                    try:
+                                        await self.adapter.close_challenge(target.challenge_id)
+                                        cov.close_confirmed_count += 1
+                                        cov.close_confirmed = True
+                                        cov.last_close = datetime.now(timezone.utc).isoformat()
+                                    except Exception:
+                                        cov.close_confirmed = False
                                 async with state_lock:
                                     self._record_challenge_exception(
                                         target.challenge_id,
@@ -552,13 +623,13 @@ class Orchestrator:
                                     self.adapter.mark_in_flight(target.challenge_id, False)  # type: ignore[attr-defined]
 
                             async with state_lock:
-                                cov.last_close = datetime.now(timezone.utc).isoformat()
                                 if outcome.solved:
                                     if target.challenge_id not in self.state.solved_ids:
                                         self.state.solved_ids.append(target.challenge_id)
                                     if target.challenge_id in self.state.stalled_ids:
                                         self.state.stalled_ids.remove(target.challenge_id)
                                     cov.result_state = "solved"
+                                    cov.absence_reason = outcome.reason[:200]
                                 elif outcome.status == "budget_paused":
                                     if target.challenge_id not in self.state.budget_paused_ids:
                                         self.state.budget_paused_ids.append(target.challenge_id)
@@ -577,6 +648,7 @@ class Orchestrator:
                                     if (phase == "scouting" or macro_stage == "coverage") and target.challenge_id not in self.state.scouted_ids:
                                         self.state.scouted_ids.append(target.challenge_id)
                                     cov.result_state = "paused"
+                                    cov.absence_reason = outcome.reason
                                 if self.state.current_challenge_id == target.challenge_id:
                                     self.state.current_challenge_id = None
 
@@ -600,10 +672,27 @@ class Orchestrator:
         if stop_reason is None and max_cycles is not None and cycle >= max_cycles:
             stop_reason = f"max_cycles_reached ({max_cycles})"
         self.state.manifest.stop_reason = stop_reason
-        self.state.manifest.record_complete = stop_reason is not None
+        self.state.manifest.record_complete = True
         for cov in self.state.manifest.task_coverage.values():
-            if cov.result_state == "not_started" and not cov.absence_reason:
-                cov.absence_reason = stop_reason or "not_dispatched"
+            if cov.result_state == "running":
+                cov.result_state = "paused"
+                if not cov.absence_reason:
+                    cov.absence_reason = stop_reason or "interrupted_during_run"
+            elif cov.result_state != "solved" and not cov.absence_reason:
+                cov.absence_reason = (
+                    stop_reason
+                    or f"ended_in_state:{cov.result_state}"
+                )
+        self.logger.log_event(
+            "run_finalized",
+            data={
+                "stop_reason": stop_reason,
+                "assigned_count": self.state.manifest.assigned_count,
+                "solved_count": len(self.state.solved_ids),
+                "unknown_usage_calls": self.state.budget.unknown_usage_calls,
+                "partial_usage_calls": self.state.budget.partial_usage_calls,
+            },
+        )
         self.save_global_state()
         return self.state
 

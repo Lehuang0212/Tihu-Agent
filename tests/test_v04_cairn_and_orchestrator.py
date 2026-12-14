@@ -59,8 +59,11 @@ class TestV04CairnAndOrchestrator(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(s.budget.max_concurrent_challenges, 3)
                 self.assertEqual(s.budget.max_intent_workers, 3)
                 self.assertEqual(s.budget.bootstrap_max_steps, 5)
-                self.assertEqual(s.budget.intent_worker_max_steps, 7)
-                self.assertEqual(s.budget.coverage_round_sec, 420.0)
+                self.assertEqual(s.budget.intent_worker_max_steps, 10)
+                self.assertEqual(s.budget.challenge_max_steps, 80)
+                self.assertEqual(s.budget.coverage_round_sec, 360.0)
+                self.assertTrue(s.budget.coverage_continue_on_signal)
+                self.assertEqual(s.budget.coverage_max_rounds_if_promising, 2)
                 self.assertEqual(s.budget.revisit_round_escalate_sec, [900.0, 1800.0])
                 self.assertEqual(s.budget.closing_phase_ratio, 0.20)
                 self.assertTrue(s.kb_dir.is_dir())
@@ -142,7 +145,7 @@ class TestV04CairnAndOrchestrator(unittest.IsolatedAsyncioTestCase):
                     )
 
                 # Phase 3: Stateless IntentWorker
-                if "## Intent Ticket" in user_txt:
+                if "Intent Ticket" in user_txt:
                     self.assertEqual(body["model"], settings.llm.fast_model)
                     worker_sys_hashes.append(hashlib.sha256(sys_txt.encode("utf-8")).hexdigest())
                     worker_tool_hashes.append(
@@ -304,7 +307,7 @@ class TestV04CairnAndOrchestrator(unittest.IsolatedAsyncioTestCase):
                             "usage": {"prompt_tokens": 100, "completion_tokens": 30},
                         },
                     )
-                if "## Intent Ticket" in user_txt:
+                if "Intent Ticket" in user_txt:
                     # Emit unverified claim & hallucinated flag with NO tool calls at all
                     return httpx.Response(
                         200,
@@ -569,7 +572,7 @@ class TestV04CairnAndOrchestrator(unittest.IsolatedAsyncioTestCase):
                             "usage": {"prompt_tokens": 100, "completion_tokens": 30},
                         },
                     )
-                if "## Deep Pro Task" in user_txt:
+                if "## 深度 Pro 专项排障" in user_txt:
                     self.assertEqual(body["model"], settings.llm.pro_model)
                     deep_pro_used = True
                     return httpx.Response(

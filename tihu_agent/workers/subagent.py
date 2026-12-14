@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import hashlib
 import json
 import time
 from pathlib import Path
@@ -13,8 +14,9 @@ from pydantic import BaseModel, Field
 
 from config.settings import Settings
 from tihu_agent.adapters.base import ChallengeSpec
+from tihu_agent.core.blackboard import shorten_evidence_ref
 from tihu_agent.core.budget import BudgetTracker
-from tihu_agent.core.llm_router import LLMRouter, ModelTier, _extract_json_dict
+from tihu_agent.core.llm_router import _CHINESE_LANGUAGE_DIRECTIVE, LLMRouter, ModelTier, _extract_json_dict
 from tihu_agent.tools.base import (
     MAX_TOOL_SUMMARY_CHARS,
     BaseTool,
@@ -583,6 +585,7 @@ class IntentWorker:
         challenge: ChallengeSpec,
         skill_content: str,
         ticket: IntentTicket,
+        execution_mode: Literal["parallel", "deep_single"] = "parallel",
         generation: int = 1,
         cairn_round: int = 1,
         deadline_mono: float | None = None,
@@ -597,24 +600,30 @@ class IntentWorker:
         if skill_content.strip():
             sections.append(f"## Domain Skill Guide ({challenge.category})\n{skill_content.strip()}")
         conn_info = challenge.metadata.get("connection_info")
-        conn_line = f"\n- Connection Info: {json.dumps(conn_info, ensure_ascii=False)}" if conn_info else ""
+        conn_line = f"\n- 连接信息: {json.dumps(conn_info, ensure_ascii=False)}" if conn_info else ""
         sections.append(
-            f"## Challenge Brief\n"
+            f"{_CHINESE_LANGUAGE_DIRECTIVE}\n\n"
+            f"## 题目简报（Challenge Brief）\n"
             f"- ID: `{challenge.challenge_id}`\n"
-            f"- Title: {challenge.title}\n"
-            f"- Category: `{challenge.category}`\n"
-            f"- Target URL: {challenge.target_url or 'N/A'}{conn_line}"
+            f"- 标题: {challenge.title}\n"
+            f"- 分类: `{challenge.category}`\n"
+            f"- 目标地址: {challenge.target_url or '暂无'}{conn_line}"
         )
-        constraints_txt = "\n".join(f"  - {c}" for c in ticket.constraints) if ticket.constraints else "  - Keep strictly within target scope."
-        avoid_txt = "\n".join(f"  - {a}" for a in ticket.avoid_list[:20]) if ticket.avoid_list else "  - (none)"
+        constraints_txt = "\n".join(f"  - {c}" for c in ticket.constraints) if ticket.constraints else "  - 严格限定在当前目标范围内操作，禁止臆测。"
+        avoid_txt = "\n".join(f"  - {a}" for a in ticket.avoid_list[:20]) if ticket.avoid_list else "  - （无）"
+        mode_note = (
+            "单兵纵深连续探索（请用足 8~10 步完整上下文完成连环验证；只要响应持续推进即可继续尝试）"
+            if (execution_mode == "deep_single" or max_steps_cap >= 8)
+            else "并行单点探索（短步快探，确认或证伪后立即收敛交回）"
+        )
         sections.append(
-            f"## Intent Ticket\n"
-            f"- intent_id: `{ticket.intent_id}`\n"
-            f"- target_surface: `{ticket.target_surface or 'general'}`\n"
-            f"- goal: {ticket.goal}\n"
-            f"- max_steps: {max_steps_cap}\n"
-            f"- constraints:\n{constraints_txt}\n"
-            f"- avoid_list (DO NOT RETRY):\n{avoid_txt}"
+            f"## 探索工单（Intent Ticket）\n"
+            f"- 工单 ID: `{ticket.intent_id}` | 执行模式: `{execution_mode}` ({mode_note})\n"
+            f"- 目标面: `{ticket.target_surface or '主入口'}`\n"
+            f"- 核心目标: {ticket.goal}\n"
+            f"- 最大步数: {max_steps_cap}\n"
+            f"- 硬约束:\n{constraints_txt}\n"
+            f"- 禁试死路列表（严禁重试）:\n{avoid_txt}"
         )
 
         # Static messages[0] + skill-first messages[1] for Prefix Caching invariance across concurrent workers
@@ -634,6 +643,8 @@ class IntentWorker:
         tool_snippets: list[str] = []
         error_streak = 0
         last_error_sig: str | None = None
+        identical_resp_streak = 0
+        last_resp_sig: str | None = None
         pruned_for_error = False
         final_status: SubagentStatus = "completed"
         final_ok = True
@@ -690,8 +701,16 @@ class IntentWorker:
                             challenge_id=challenge.challenge_id,
                             model=resp.model,
                             tier="fast",
+                            usage={
+                                "prompt_tokens": resp.usage.prompt_tokens if resp.input_known else None,
+                                "cached_tokens": resp.usage.cached_tokens if resp.cache_known else None,
+                                "completion_tokens": resp.usage.completion_tokens if resp.output_known else None,
+                                "usage_known": resp.usage_known,
+                                "cost_usd": call_cost if resp.usage_known else None,
+                            },
                             data={
                                 "intent_id": ticket.intent_id,
+                                "execution_mode": execution_mode,
                                 "round": cairn_round,
                                 "step": step,
                                 "tools": [tc.name for tc in resp.tool_calls],
@@ -749,6 +768,7 @@ class IntentWorker:
 
                     step_had_err = False
                     step_err_sig: str | None = None
+                    step_resp_sigs: list[str] = []
                     for idx, tc in enumerate(resp.tool_calls):
                         tool_calls_count += 1
                         tool = self.registry.get(tc.name)
@@ -771,10 +791,12 @@ class IntentWorker:
                         if tc.name not in ("submit_observation", "query_ledger"):
                             if res.full_log_path:
                                 real_evidence_refs.append(f"log:{res.full_log_path}")
-                            if res.ok:
-                                real_evidence_refs.append(f"tool:{tc.name}:w={ticket.intent_id}:s{step}")
+                            elif res.ok:
+                                real_evidence_refs.append(f"tool:{tc.name}:{ticket.intent_id}:s{step}")
                             if res.summary:
                                 tool_snippets.append(res.summary[:1500])
+                            sig_raw = f"{tc.name}:{res.ok}:{res.error or ''}:{res.summary[:240]}"
+                            step_resp_sigs.append(hashlib.sha256(sig_raw.encode("utf-8")).hexdigest()[:12])
 
                         if not res.ok:
                             step_had_err = True
@@ -784,10 +806,28 @@ class IntentWorker:
                         if res.full_log_path and res.full_log_path not in content:
                             content += f"\n[full_log_path={res.full_log_path}]"
                         if idx == len(resp.tool_calls) - 1:
-                            content += f"\n[IntentWorker {ticket.intent_id} step {step}/{max_steps_cap}]"
+                            content += f"\n[IntentWorker {ticket.intent_id} 步数 {step}/{max_steps_cap} 模式={execution_mode}]"
                         messages.append({"role": "tool", "tool_call_id": tc.id, "content": content})
 
                     if obs_buf.should_stop_early:
+                        break
+
+                    # Identical-response anti-spin check: deep_single / >=8 steps tolerates diverse multi-step probing
+                    if step_resp_sigs:
+                        combined_sig = "|".join(step_resp_sigs)
+                        if combined_sig == last_resp_sig:
+                            identical_resp_streak += 1
+                        else:
+                            identical_resp_streak = 1
+                            last_resp_sig = combined_sig
+                    noop_limit = 4 if (execution_mode == "deep_single" or max_steps_cap >= 8) else 3
+                    if identical_resp_streak >= noop_limit and not obs_buf.submitted:
+                        obs_buf.ruled_out_paths.append(
+                            {
+                                "item": ticket.target_surface or ticket.goal[:80],
+                                "reason": f"连续 {identical_resp_streak} 步工具返回完全相同结果，停止原地重复",
+                            }
+                        )
                         break
 
                     if step_had_err:
@@ -801,7 +841,7 @@ class IntentWorker:
                             obs_buf.ruled_out_paths.append(
                                 {
                                     "item": ticket.target_surface or ticket.goal[:80],
-                                    "reason": f"pruned after repeated error: {last_error_sig}",
+                                    "reason": f"连续相同报错剪枝: {last_error_sig}",
                                 }
                             )
                             final_status = "inconclusive"
@@ -836,18 +876,21 @@ class IntentWorker:
             tool_name=f"worker_{ticket.intent_id}",
         )
         dedup_refs = list(dict.fromkeys(real_evidence_refs))
-        # Gate: Attach real runtime tool evidence_refs to facts ONLY if real tools executed!
+        short_primary_ref = shorten_evidence_ref(dedup_refs[-1]) if dedup_refs else ""
+        # Gate: Preserve FULL refs for EvidenceStore auditability, while Blackboard gets 1 compact ref tag!
         gated_facts: list[dict[str, Any]] = []
         for f_item in obs_buf.discovered_facts:
             stmt = str(f_item.get("statement", "")).strip()
             if not stmt:
                 continue
             ev_txt = str(f_item.get("evidence", "")).strip()
+            has_proof = bool(dedup_refs and ev_txt)
             gated_facts.append(
                 {
                     "statement": stmt,
                     "evidence": ev_txt,
-                    "evidence_refs": list(dedup_refs[:5]) if (dedup_refs and ev_txt) else [],
+                    "evidence_refs": [short_primary_ref] if (has_proof and short_primary_ref) else [],
+                    "full_evidence_refs": list(dedup_refs[:5]) if has_proof else [],
                 }
             )
 

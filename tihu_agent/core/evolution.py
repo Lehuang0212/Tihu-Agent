@@ -94,8 +94,8 @@ class ExperienceCard(BaseModel):
     verification_method: str = ""
     boundary_pattern: str = ""
     outcome: str = ""
-    corpus_version: str = "v0.4"
-    applicable_versions: list[str] = Field(default_factory=lambda: ["v0.3", "v0.4"])
+    corpus_version: str = "v0.4.1"
+    applicable_versions: list[str] = Field(default_factory=lambda: ["v0.3", "v0.4", "v0.4.1"])
     expires_at: datetime | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -286,7 +286,7 @@ class EvolutionMemory:
         challenge: ChallengeSpec,
         k: int = 3,
         *,
-        corpus_version: str | None = "v0.4",
+        corpus_version: str | None = "v0.4.1",
         now: datetime | None = None,
     ) -> list[ExperienceCard]:
         """Retrieve Top-K relevant, non-expired, version-compatible experience cards."""
@@ -332,16 +332,16 @@ class EvolutionMemory:
     @staticmethod
     def format_experiences_markdown(cards: list[ExperienceCard]) -> str:
         if not cards:
-            return "### Relevant Past Experiences\n- (none retrieved)"
-        lines = ["### Relevant Past Experiences (Top Matches)"]
+            return "### 历史相似经验\n- （暂未检索到强匹配经验）"
+        lines = ["### 历史相似经验（Top 匹配）"]
         for idx, card in enumerate(cards, 1):
-            status = "SOLVED" if card.solved else "UNSOLVED"
-            tactics = "; ".join(card.effective_tactics[:3]) or "none"
-            dead = "; ".join(card.dead_ends[:2]) or "none"
+            status = "已解出" if card.solved else "未解出"
+            tactics = "; ".join(card.effective_tactics[:3]) or "无"
+            dead = "; ".join(card.dead_ends[:2]) or "无"
             lines.append(
-                f"- **{idx}. [{card.domain} | {status}]** (from `{card.challenge_id}`): "
-                f"Tactics: {tactics} | Avoid: {dead}"
+                f"- **{idx}. [{card.domain} | {status}]**（来自 `{card.challenge_id}`）："
+                f"有效策略: {tactics} | 避坑死路: {dead}"
             )
             if card.reusable_script_paths:
-                lines.append(f"  Reusable scripts: {', '.join(card.reusable_script_paths)}")
+                lines.append(f"  可复用脚本: {', '.join(card.reusable_script_paths)}")
         return "\n".join(lines)

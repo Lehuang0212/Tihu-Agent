@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -60,6 +60,11 @@ class TaskCoverage(BaseModel):
     task_id: str
     first_start: str | None = None
     start_count: int = 0
+    dispatch_count: int = 0
+    confirmed_start_count: int = 0
+    close_requested_count: int = 0
+    close_confirmed_count: int = 0
+    close_confirmed: bool | None = None
     last_close: str | None = None
     result_state: TaskResultState = "not_started"
     absence_reason: str | None = None
@@ -70,14 +75,19 @@ class RunManifest(BaseModel):
     """Complete run-level metadata, task coverage denominator, and pending reconciliations."""
 
     run_id: str
+    git_commit: str = ""
     revision: str = ""
     image_digest: str = ""
     config_digest: str = ""
+    corpus_version: str = ""
     dataset_version: str = ""
+    timezone: str = "UTC"
     assigned_count: int = 0
     observed_until: str | None = None
     stop_reason: str | None = None
     record_complete: bool = False
+    last_event_seq: int = 0
+    config_summary: dict[str, Any] = Field(default_factory=dict)
     task_coverage: dict[str, TaskCoverage] = Field(default_factory=dict)
     pending_reconcile: list[ResourceRecord] = Field(default_factory=list)
 

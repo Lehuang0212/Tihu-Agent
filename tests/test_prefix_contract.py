@@ -66,10 +66,14 @@ class TestPrefixContract(unittest.TestCase):
         skill_prefix = f"## Domain Skill Guide (web)\n{skill.strip()}"
         self.assertTrue(m1[1]["content"].startswith(skill_prefix))
         self.assertTrue(m2[1]["content"].startswith(skill_prefix))
-        # Dynamic Challenge Brief comes AFTER shared skill guide
+        # Dynamic Chinese Challenge Brief comes AFTER shared skill guide
         self.assertLess(
             m1[1]["content"].index("## Domain Skill Guide"),
-            m1[1]["content"].index("## Challenge Brief"),
+            m1[1]["content"].index("【语言要求】"),
+        )
+        self.assertLess(
+            m1[1]["content"].index("【语言要求】"),
+            m1[1]["content"].index("## 题目简报"),
         )
 
     def test_receipt_ledger_computes_exact_sigma_hit_rate_and_unknown_rate_per_model_role(self) -> None:

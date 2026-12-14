@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 
 from config.settings import Settings
 from tihu_agent.adapters.base import ChallengeSpec
-from tihu_agent.core.receipts import ReceiptStatus, UsageReceipt, UsageRole
+from tihu_agent.core.receipts import CostEstimateBasis, ReceiptStatus, UsageReceipt, UsageRole
 
 ModelTier = Literal["fast", "pro"]
 
@@ -27,8 +27,11 @@ class LLMUsage(BaseModel):
     cached_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+    input_known: bool = True
+    output_known: bool = True
     usage_known: bool = True
     cache_known: bool = True
+    cost_estimate_basis: CostEstimateBasis = "observed"
     receipts: list[UsageReceipt] = Field(default_factory=list)
 
 
@@ -73,9 +76,17 @@ class LLMResponse(BaseModel):
     attempts: int = 1
     latency_ms: float = 0.0
     reasoning_effort_sent: str | None = None
+    input_known: bool = True
+    output_known: bool = True
     usage_known: bool = True
     cache_known: bool = True
+    cost_estimate_basis: CostEstimateBasis = "observed"
     receipts: list[UsageReceipt] = Field(default_factory=list)
+
+
+_CHINESE_LANGUAGE_DIRECTIVE = (
+    "【语言要求】无论题面或工具回包是否为英文，所有分析简述、工单字段、黑板记录及复盘输出一律使用精炼中文，严禁输出整段英文。"
+)
 
 
 def build_epoch_initial_messages(
@@ -90,26 +101,27 @@ def build_epoch_initial_messages(
     """Construct messages[0] and messages[1] maximizing static Prefix Caching reuse.
 
     - messages[0]: Byte-for-byte static system_core.md content (never modified).
-    - messages[1]: Reusable domain skill guide FIRST, followed by challenge-specific Brief/Snapshot/History.
+    - messages[1]: Reusable domain skill guide FIRST, followed by Chinese Brief/Snapshot/History.
     """
     sections: list[str] = []
     if skill_content.strip():
         sections.append(f"## Domain Skill Guide ({challenge.category})\n{skill_content.strip()}")
     conn_info = challenge.metadata.get("connection_info")
-    conn_line = f"\n- Connection Info: {json.dumps(conn_info, ensure_ascii=False)}" if conn_info else ""
+    conn_line = f"\n- 连接信息: {json.dumps(conn_info, ensure_ascii=False)}" if conn_info else ""
     sections.append(
-        f"## Challenge Brief\n"
+        f"{_CHINESE_LANGUAGE_DIRECTIVE}\n\n"
+        f"## 题目简报（Challenge Brief）\n"
         f"- ID: `{challenge.challenge_id}`\n"
-        f"- Title: {challenge.title}\n"
-        f"- Category: `{challenge.category}` | Difficulty: `{challenge.difficulty}` | Points: {challenge.points}\n"
-        f"- Target URL: {challenge.target_url or 'N/A'}{conn_line}\n"
-        f"- Attachments: {', '.join(challenge.attachments) if challenge.attachments else 'None'}\n"
-        f"\n### Description\n{challenge.description.strip()}"
+        f"- 标题: {challenge.title}\n"
+        f"- 分类: `{challenge.category}` | 难度: `{challenge.difficulty}` | 分值: {challenge.points}\n"
+        f"- 目标地址: {challenge.target_url or '暂无'}{conn_line}\n"
+        f"- 附件: {', '.join(challenge.attachments) if challenge.attachments else '无'}\n"
+        f"\n### 题目描述\n{challenge.description.strip()}"
     )
     sections.append(blackboard_snapshot.strip())
     sections.append(experiences_md.strip())
     if handoff_summary:
-        sections.append(f"## Previous CHAP Handoff Summary\n{handoff_summary.strip()}")
+        sections.append(f"## 上轮交接摘要 (Previous CHAP Handoff Summary)\n{handoff_summary.strip()}")
 
     return [
         {"role": "system", "content": system_prompt},
@@ -177,31 +189,62 @@ class LLMRouter:
     @staticmethod
     def _parse_usage_with_flags(raw_usage: dict[str, Any] | None) -> tuple[LLMUsage, bool, bool]:
         if not raw_usage or not isinstance(raw_usage, dict):
-            return LLMUsage(usage_known=False, cache_known=False), False, False
-        if "prompt_tokens" not in raw_usage and "completion_tokens" not in raw_usage:
-            return LLMUsage(usage_known=False, cache_known=False), False, False
-        prompt_tokens = int(raw_usage.get("prompt_tokens") or 0)
-        completion_tokens = int(raw_usage.get("completion_tokens") or 0)
+            return (
+                LLMUsage(
+                    input_known=False,
+                    output_known=False,
+                    usage_known=False,
+                    cache_known=False,
+                    cost_estimate_basis="unknown",
+                ),
+                False,
+                False,
+            )
+        has_input = raw_usage.get("prompt_tokens") is not None
+        has_output = raw_usage.get("completion_tokens") is not None
+        if not has_input and not has_output:
+            return (
+                LLMUsage(
+                    input_known=False,
+                    output_known=False,
+                    usage_known=False,
+                    cache_known=False,
+                    cost_estimate_basis="unknown",
+                ),
+                False,
+                False,
+            )
+        prompt_tokens = int(raw_usage["prompt_tokens"]) if has_input else 0
+        completion_tokens = int(raw_usage["completion_tokens"]) if has_output else 0
         total_tokens = int(raw_usage.get("total_tokens") or (prompt_tokens + completion_tokens))
         details = raw_usage.get("prompt_tokens_details")
         cache_known = (
-            (isinstance(details, dict) and "cached_tokens" in details)
-            or ("prompt_cache_hit_tokens" in raw_usage)
+            (isinstance(details, dict) and details.get("cached_tokens") is not None)
+            or (raw_usage.get("prompt_cache_hit_tokens") is not None)
         )
         cached_tokens = int(
-            (details.get("cached_tokens") if isinstance(details, dict) else 0)
+            (details.get("cached_tokens") if isinstance(details, dict) and details.get("cached_tokens") is not None else 0)
             or raw_usage.get("prompt_cache_hit_tokens")
             or 0
         )
+        # usage_known is strictly True ONLY when both input & output are returned!
+        usage_known = bool(has_input and has_output)
+        if usage_known:
+            basis: CostEstimateBasis = "observed" if cache_known else "upper_bound"
+        else:
+            basis = "partial"
         usage = LLMUsage(
             prompt_tokens=prompt_tokens,
             cached_tokens=cached_tokens,
             completion_tokens=completion_tokens,
             total_tokens=total_tokens,
-            usage_known=True,
+            input_known=has_input,
+            output_known=has_output,
+            usage_known=usage_known,
             cache_known=cache_known,
+            cost_estimate_basis=basis,
         )
-        return usage, True, cache_known
+        return usage, usage_known, cache_known
 
     @classmethod
     def _parse_usage(cls, raw_usage: dict[str, Any] | None) -> LLMUsage:
@@ -280,28 +323,56 @@ class LLMRouter:
         call_t0 = time.monotonic()
         attempt_receipts: list[UsageReceipt] = []
 
+        def _compute_cost_usd(usage_obj: LLMUsage | None) -> float | None:
+            if usage_obj is None or not (usage_obj.input_known and usage_obj.output_known):
+                return None
+            pricing, offpeak_discount = self.settings.get_tier_pricing(tier)
+            c_tokens = usage_obj.cached_tokens if usage_obj.cache_known else 0
+            uncached_prompt = max(0, usage_obj.prompt_tokens - c_tokens)
+            cost = (
+                (uncached_prompt / 1_000_000.0) * pricing.input
+                + (c_tokens / 1_000_000.0) * pricing.cached_input
+                + (usage_obj.completion_tokens / 1_000_000.0) * pricing.output
+            )
+            if self.settings.offpeak_mode:
+                cost *= offpeak_discount
+            return round(cost, 8)
+
         def _emit_receipt(
             *,
             attempt_num: int,
+            attempt_started_at: datetime,
             att_t0: float,
             status: ReceiptStatus,
             usage_known: bool = False,
             cache_known: bool = False,
             usage_obj: LLMUsage | None = None,
         ) -> UsageReceipt:
+            in_known = bool(usage_obj.input_known) if usage_obj else False
+            out_known = bool(usage_obj.output_known) if usage_obj else False
+            full_known = bool(in_known and out_known)
+            basis: CostEstimateBasis = (
+                usage_obj.cost_estimate_basis if usage_obj is not None else "unknown"
+            )
+            cost_val = _compute_cost_usd(usage_obj) if full_known else None
             rec = UsageReceipt(
                 scope_key=scope_key,
                 logical_call_id=lcall_id,
                 attempt_id=f"{lcall_id}:a{attempt_num}",
                 role=role,
                 model=model_name,
-                started_at=datetime.now(timezone.utc),
+                started_at=attempt_started_at,
+                finished_at=datetime.now(timezone.utc),
                 elapsed_ms=round((time.monotonic() - att_t0) * 1000.0, 2),
-                input_tokens=usage_obj.prompt_tokens if (usage_known and usage_obj) else None,
-                cached_tokens=usage_obj.cached_tokens if (usage_known and cache_known and usage_obj) else None,
-                output_tokens=usage_obj.completion_tokens if (usage_known and usage_obj) else None,
-                usage_known=usage_known,
+                input_tokens=usage_obj.prompt_tokens if (in_known and usage_obj) else None,
+                cached_tokens=usage_obj.cached_tokens if (cache_known and usage_obj) else None,
+                output_tokens=usage_obj.completion_tokens if (out_known and usage_obj) else None,
+                input_known=in_known,
+                output_known=out_known,
+                usage_known=full_known,
                 cache_known=cache_known,
+                cost_estimate_basis=basis,
+                cost_usd=cost_val,
                 status=status,
             )
             attempt_receipts.append(rec)
@@ -311,6 +382,7 @@ class LLMRouter:
 
         async with self._build_client(self.settings.llm.request_timeout_sec) as client:
             for attempt in range(max_attempts):
+                attempt_started_at = datetime.now(timezone.utc)
                 att_t0 = time.monotonic()
                 try:
                     resp = await client.post(url, headers=headers, json=payload)
@@ -324,7 +396,12 @@ class LLMRouter:
                         )
                     if 400 <= resp.status_code < 500:
                         snippet = resp.text[:500]
-                        _emit_receipt(attempt_num=attempt + 1, att_t0=att_t0, status="http_4xx")
+                        _emit_receipt(
+                            attempt_num=attempt + 1,
+                            attempt_started_at=attempt_started_at,
+                            att_t0=att_t0,
+                            status="http_4xx",
+                        )
                         raise LLMRouterError(
                             f"LLM API HTTP {resp.status_code} (model={model_name}): {snippet}",
                             error_category="http_4xx",
@@ -339,7 +416,12 @@ class LLMRouter:
                         if not choices:
                             raise ValueError("LLM response contained no choices.")
                     except (ValueError, KeyError, TypeError) as parse_exc:
-                        _emit_receipt(attempt_num=attempt + 1, att_t0=att_t0, status="parse_error")
+                        _emit_receipt(
+                            attempt_num=attempt + 1,
+                            attempt_started_at=attempt_started_at,
+                            att_t0=att_t0,
+                            status="parse_error",
+                        )
                         raise LLMRouterError(
                             f"LLM response parse error (model={model_name}): {parse_exc}",
                             error_category="parse_error",
@@ -355,6 +437,7 @@ class LLMRouter:
                     usage, usage_known, cache_known = self._parse_usage_with_flags(data.get("usage"))
                     _emit_receipt(
                         attempt_num=attempt + 1,
+                        attempt_started_at=attempt_started_at,
                         att_t0=att_t0,
                         status="ok",
                         usage_known=usage_known,
@@ -383,8 +466,11 @@ class LLMRouter:
                         attempts=attempt + 1,
                         latency_ms=round((time.monotonic() - call_t0) * 1000.0, 2),
                         reasoning_effort_sent=effort,
+                        input_known=usage.input_known,
+                        output_known=usage.output_known,
                         usage_known=usage_known,
                         cache_known=cache_known,
+                        cost_estimate_basis=usage.cost_estimate_basis,
                         receipts=attempt_receipts,
                     )
                 except LLMRouterError:
@@ -392,7 +478,12 @@ class LLMRouter:
                 except httpx.TimeoutException as exc:
                     last_exc = exc
                     last_category = "timeout"
-                    _emit_receipt(attempt_num=attempt + 1, att_t0=att_t0, status="timeout")
+                    _emit_receipt(
+                        attempt_num=attempt + 1,
+                        attempt_started_at=attempt_started_at,
+                        att_t0=att_t0,
+                        status="timeout",
+                    )
                     if attempt + 1 >= max_attempts:
                         break
                     delay = self.settings.llm.retry_backoff_sec * (2**attempt)
@@ -400,7 +491,12 @@ class LLMRouter:
                 except httpx.HTTPStatusError as exc:
                     last_exc = exc
                     status_lbl: ReceiptStatus = "rate_limit" if last_category == "rate_limit" else "http_5xx"
-                    _emit_receipt(attempt_num=attempt + 1, att_t0=att_t0, status=status_lbl)
+                    _emit_receipt(
+                        attempt_num=attempt + 1,
+                        attempt_started_at=attempt_started_at,
+                        att_t0=att_t0,
+                        status=status_lbl,
+                    )
                     if attempt + 1 >= max_attempts:
                         break
                     delay = self.settings.llm.retry_backoff_sec * (2**attempt)
@@ -408,7 +504,12 @@ class LLMRouter:
                 except httpx.TransportError as exc:
                     last_exc = exc
                     last_category = "network_error"
-                    _emit_receipt(attempt_num=attempt + 1, att_t0=att_t0, status="network_error")
+                    _emit_receipt(
+                        attempt_num=attempt + 1,
+                        attempt_started_at=attempt_started_at,
+                        att_t0=att_t0,
+                        status="network_error",
+                    )
                     if attempt + 1 >= max_attempts:
                         break
                     delay = self.settings.llm.retry_backoff_sec * (2**attempt)

@@ -85,13 +85,18 @@ class EvidenceStore:
                         logical_call_id TEXT NOT NULL,
                         role TEXT NOT NULL,
                         model TEXT NOT NULL,
+                        rate_version TEXT NOT NULL DEFAULT '2026-12',
+                        input_known INTEGER NOT NULL DEFAULT 0,
+                        output_known INTEGER NOT NULL DEFAULT 0,
                         usage_known INTEGER NOT NULL,
                         cache_known INTEGER NOT NULL,
+                        cost_estimate_basis TEXT NOT NULL DEFAULT 'unknown',
                         input_tokens INTEGER,
                         cached_tokens INTEGER,
                         output_tokens INTEGER,
                         cost_usd REAL,
                         status TEXT NOT NULL,
+                        finished_at TEXT,
                         payload_json TEXT NOT NULL,
                         created_at TEXT NOT NULL
                     );
@@ -122,6 +127,20 @@ class EvidenceStore:
                     );
                     """
                 )
+                existing_cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(usage_receipts)").fetchall()
+                }
+                migrations = (
+                    ("rate_version", "TEXT NOT NULL DEFAULT '2026-12'"),
+                    ("input_known", "INTEGER NOT NULL DEFAULT 0"),
+                    ("output_known", "INTEGER NOT NULL DEFAULT 0"),
+                    ("cost_estimate_basis", "TEXT NOT NULL DEFAULT 'unknown'"),
+                    ("finished_at", "TEXT"),
+                )
+                for col_name, col_def in migrations:
+                    if col_name not in existing_cols:
+                        conn.execute(f"ALTER TABLE usage_receipts ADD COLUMN {col_name} {col_def};")
             finally:
                 conn.close()
 
@@ -201,13 +220,15 @@ class EvidenceStore:
 
     @staticmethod
     def _insert_receipt_in_conn(conn: sqlite3.Connection, receipt: UsageReceipt) -> bool:
+        payload_s = receipt.model_dump_json()
         cur = conn.execute(
             """
             INSERT OR IGNORE INTO usage_receipts (
-                attempt_id, scope_key, logical_call_id, role, model,
-                usage_known, cache_known, input_tokens, cached_tokens, output_tokens,
-                cost_usd, status, payload_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                attempt_id, scope_key, logical_call_id, role, model, rate_version,
+                input_known, output_known, usage_known, cache_known, cost_estimate_basis,
+                input_tokens, cached_tokens, output_tokens, cost_usd, status,
+                finished_at, payload_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 receipt.attempt_id,
@@ -215,18 +236,41 @@ class EvidenceStore:
                 receipt.logical_call_id,
                 receipt.role,
                 receipt.model,
+                receipt.rate_version,
+                1 if receipt.input_known else 0,
+                1 if receipt.output_known else 0,
                 1 if receipt.usage_known else 0,
                 1 if receipt.cache_known else 0,
+                receipt.cost_estimate_basis,
                 receipt.input_tokens,
                 receipt.cached_tokens,
                 receipt.output_tokens,
                 receipt.cost_usd,
                 receipt.status,
-                receipt.model_dump_json(),
+                receipt.finished_at.isoformat() if receipt.finished_at else None,
+                payload_s,
                 receipt.started_at.isoformat(),
             ),
         )
-        return cur.rowcount > 0
+        if cur.rowcount > 0:
+            return True
+        if receipt.cost_usd is not None:
+            # Backfill cost cleanly once if earlier write lacked pricing, keeping replay idempotent (returns False)
+            conn.execute(
+                """
+                UPDATE usage_receipts
+                SET cost_usd = ?, rate_version = ?, cost_estimate_basis = ?, payload_json = ?
+                WHERE attempt_id = ? AND cost_usd IS NULL
+                """,
+                (
+                    receipt.cost_usd,
+                    receipt.rate_version,
+                    receipt.cost_estimate_basis,
+                    payload_s,
+                    receipt.attempt_id,
+                ),
+            )
+        return False
 
     def append_event(
         self,
@@ -253,6 +297,20 @@ class EvidenceStore:
             except Exception:
                 conn.execute("ROLLBACK;")
                 raise
+                existing_cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(usage_receipts)").fetchall()
+                }
+                migrations = (
+                    ("rate_version", "TEXT NOT NULL DEFAULT '2026-12'"),
+                    ("input_known", "INTEGER NOT NULL DEFAULT 0"),
+                    ("output_known", "INTEGER NOT NULL DEFAULT 0"),
+                    ("cost_estimate_basis", "TEXT NOT NULL DEFAULT 'unknown'"),
+                    ("finished_at", "TEXT"),
+                )
+                for col_name, col_def in migrations:
+                    if col_name not in existing_cols:
+                        conn.execute(f"ALTER TABLE usage_receipts ADD COLUMN {col_name} {col_def};")
             finally:
                 conn.close()
 
@@ -267,6 +325,20 @@ class EvidenceStore:
             except Exception:
                 conn.execute("ROLLBACK;")
                 raise
+                existing_cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(usage_receipts)").fetchall()
+                }
+                migrations = (
+                    ("rate_version", "TEXT NOT NULL DEFAULT '2026-12'"),
+                    ("input_known", "INTEGER NOT NULL DEFAULT 0"),
+                    ("output_known", "INTEGER NOT NULL DEFAULT 0"),
+                    ("cost_estimate_basis", "TEXT NOT NULL DEFAULT 'unknown'"),
+                    ("finished_at", "TEXT"),
+                )
+                for col_name, col_def in migrations:
+                    if col_name not in existing_cols:
+                        conn.execute(f"ALTER TABLE usage_receipts ADD COLUMN {col_name} {col_def};")
             finally:
                 conn.close()
 
@@ -305,6 +377,20 @@ class EvidenceStore:
             except Exception:
                 conn.execute("ROLLBACK;")
                 raise
+                existing_cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(usage_receipts)").fetchall()
+                }
+                migrations = (
+                    ("rate_version", "TEXT NOT NULL DEFAULT '2026-12'"),
+                    ("input_known", "INTEGER NOT NULL DEFAULT 0"),
+                    ("output_known", "INTEGER NOT NULL DEFAULT 0"),
+                    ("cost_estimate_basis", "TEXT NOT NULL DEFAULT 'unknown'"),
+                    ("finished_at", "TEXT"),
+                )
+                for col_name, col_def in migrations:
+                    if col_name not in existing_cols:
+                        conn.execute(f"ALTER TABLE usage_receipts ADD COLUMN {col_name} {col_def};")
             finally:
                 conn.close()
 
@@ -329,6 +415,20 @@ class EvidenceStore:
                     (scope_key, int(from_seq), int(through_seq), schema_version, source_digest),
                 ).fetchone()
                 return row is not None
+                existing_cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(usage_receipts)").fetchall()
+                }
+                migrations = (
+                    ("rate_version", "TEXT NOT NULL DEFAULT '2026-12'"),
+                    ("input_known", "INTEGER NOT NULL DEFAULT 0"),
+                    ("output_known", "INTEGER NOT NULL DEFAULT 0"),
+                    ("cost_estimate_basis", "TEXT NOT NULL DEFAULT 'unknown'"),
+                    ("finished_at", "TEXT"),
+                )
+                for col_name, col_def in migrations:
+                    if col_name not in existing_cols:
+                        conn.execute(f"ALTER TABLE usage_receipts ADD COLUMN {col_name} {col_def};")
             finally:
                 conn.close()
 
@@ -399,6 +499,20 @@ class EvidenceStore:
             except Exception:
                 conn.execute("ROLLBACK;")
                 raise
+                existing_cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(usage_receipts)").fetchall()
+                }
+                migrations = (
+                    ("rate_version", "TEXT NOT NULL DEFAULT '2026-12'"),
+                    ("input_known", "INTEGER NOT NULL DEFAULT 0"),
+                    ("output_known", "INTEGER NOT NULL DEFAULT 0"),
+                    ("cost_estimate_basis", "TEXT NOT NULL DEFAULT 'unknown'"),
+                    ("finished_at", "TEXT"),
+                )
+                for col_name, col_def in migrations:
+                    if col_name not in existing_cols:
+                        conn.execute(f"ALTER TABLE usage_receipts ADD COLUMN {col_name} {col_def};")
             finally:
                 conn.close()
 
@@ -424,6 +538,20 @@ class EvidenceStore:
                     }
                     for r in rows
                 ]
+                existing_cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(usage_receipts)").fetchall()
+                }
+                migrations = (
+                    ("rate_version", "TEXT NOT NULL DEFAULT '2026-12'"),
+                    ("input_known", "INTEGER NOT NULL DEFAULT 0"),
+                    ("output_known", "INTEGER NOT NULL DEFAULT 0"),
+                    ("cost_estimate_basis", "TEXT NOT NULL DEFAULT 'unknown'"),
+                    ("finished_at", "TEXT"),
+                )
+                for col_name, col_def in migrations:
+                    if col_name not in existing_cols:
+                        conn.execute(f"ALTER TABLE usage_receipts ADD COLUMN {col_name} {col_def};")
             finally:
                 conn.close()
 
@@ -436,6 +564,20 @@ class EvidenceStore:
                     (scope_key,),
                 ).fetchall()
                 return [dict(r) for r in rows]
+                existing_cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(usage_receipts)").fetchall()
+                }
+                migrations = (
+                    ("rate_version", "TEXT NOT NULL DEFAULT '2026-12'"),
+                    ("input_known", "INTEGER NOT NULL DEFAULT 0"),
+                    ("output_known", "INTEGER NOT NULL DEFAULT 0"),
+                    ("cost_estimate_basis", "TEXT NOT NULL DEFAULT 'unknown'"),
+                    ("finished_at", "TEXT"),
+                )
+                for col_name, col_def in migrations:
+                    if col_name not in existing_cols:
+                        conn.execute(f"ALTER TABLE usage_receipts ADD COLUMN {col_name} {col_def};")
             finally:
                 conn.close()
 
@@ -451,6 +593,20 @@ class EvidenceStore:
                         (scope_key,),
                     ).fetchall()
                 return [UsageReceipt.model_validate_json(r["payload_json"]) for r in rows]
+                existing_cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(usage_receipts)").fetchall()
+                }
+                migrations = (
+                    ("rate_version", "TEXT NOT NULL DEFAULT '2026-12'"),
+                    ("input_known", "INTEGER NOT NULL DEFAULT 0"),
+                    ("output_known", "INTEGER NOT NULL DEFAULT 0"),
+                    ("cost_estimate_basis", "TEXT NOT NULL DEFAULT 'unknown'"),
+                    ("finished_at", "TEXT"),
+                )
+                for col_name, col_def in migrations:
+                    if col_name not in existing_cols:
+                        conn.execute(f"ALTER TABLE usage_receipts ADD COLUMN {col_name} {col_def};")
             finally:
                 conn.close()
 
@@ -506,6 +662,20 @@ class EvidenceStore:
             except Exception:
                 conn.execute("ROLLBACK;")
                 raise
+                existing_cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(usage_receipts)").fetchall()
+                }
+                migrations = (
+                    ("rate_version", "TEXT NOT NULL DEFAULT '2026-12'"),
+                    ("input_known", "INTEGER NOT NULL DEFAULT 0"),
+                    ("output_known", "INTEGER NOT NULL DEFAULT 0"),
+                    ("cost_estimate_basis", "TEXT NOT NULL DEFAULT 'unknown'"),
+                    ("finished_at", "TEXT"),
+                )
+                for col_name, col_def in migrations:
+                    if col_name not in existing_cols:
+                        conn.execute(f"ALTER TABLE usage_receipts ADD COLUMN {col_name} {col_def};")
             finally:
                 conn.close()
 
@@ -523,5 +693,19 @@ class EvidenceStore:
                         (domain,),
                     ).fetchall()
                 return [str(r["payload_json"]) for r in rows]
+                existing_cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(usage_receipts)").fetchall()
+                }
+                migrations = (
+                    ("rate_version", "TEXT NOT NULL DEFAULT '2026-12'"),
+                    ("input_known", "INTEGER NOT NULL DEFAULT 0"),
+                    ("output_known", "INTEGER NOT NULL DEFAULT 0"),
+                    ("cost_estimate_basis", "TEXT NOT NULL DEFAULT 'unknown'"),
+                    ("finished_at", "TEXT"),
+                )
+                for col_name, col_def in migrations:
+                    if col_name not in existing_cols:
+                        conn.execute(f"ALTER TABLE usage_receipts ADD COLUMN {col_name} {col_def};")
             finally:
                 conn.close()
