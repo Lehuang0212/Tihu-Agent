@@ -145,7 +145,7 @@ class TestV04CairnAndOrchestrator(unittest.IsolatedAsyncioTestCase):
                     )
 
                 # Phase 3: Stateless IntentWorker
-                if "Intent Ticket" in user_txt:
+                if "## 探索工单" in user_txt:
                     self.assertEqual(body["model"], settings.llm.fast_model)
                     worker_sys_hashes.append(hashlib.sha256(sys_txt.encode("utf-8")).hexdigest())
                     worker_tool_hashes.append(
@@ -307,7 +307,7 @@ class TestV04CairnAndOrchestrator(unittest.IsolatedAsyncioTestCase):
                             "usage": {"prompt_tokens": 100, "completion_tokens": 30},
                         },
                     )
-                if "Intent Ticket" in user_txt:
+                if "## 探索工单" in user_txt:
                     # Emit unverified claim & hallucinated flag with NO tool calls at all
                     return httpx.Response(
                         200,

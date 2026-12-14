@@ -133,7 +133,7 @@ class TestCachePrefix(unittest.IsolatedAsyncioTestCase):
             # 3. Turn 3 is Epoch 2 after CHAP handoff -> messages reset to [system, new_user_with_handoff]
             epoch2_msgs = router.sent_payloads[3]["messages"]
             self.assertEqual(len(epoch2_msgs), 2)
-            self.assertIn("Previous CHAP Handoff Summary", epoch2_msgs[1]["content"])
+            self.assertIn("上轮交接摘要", epoch2_msgs[1]["content"])
 
     async def test_reasoning_content_roundtrip_and_dual_model_routing(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

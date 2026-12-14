@@ -171,7 +171,7 @@ class TestV041Fixes(unittest.IsolatedAsyncioTestCase):
                 tool_msgs = [m for m in msgs if m.get("role") == "tool"]
 
                 if not tools and "Reasoner" in sys_txt:
-                    self.assertIn("【语言要求】", user_txt)
+                    self.assertIn("- 输出语言: 精炼中文", user_txt)
                     reasoner_round += 1
                     if reasoner_round == 1:
                         dec = {
@@ -187,8 +187,8 @@ class TestV041Fixes(unittest.IsolatedAsyncioTestCase):
                         }
                     return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": json.dumps(dec)}}], "usage": {"prompt_tokens": 200, "completion_tokens": 50, "prompt_tokens_details": {"cached_tokens": 100}}})
 
-                if "## 探索工单（Intent Ticket）" in user_txt:
-                    self.assertIn("【语言要求】", user_txt)
+                if "## 探索工单" in user_txt:
+                    self.assertIn("- 输出语言: 精炼中文", user_txt)
                     if "w_r1" in user_txt:
                         if len(tool_msgs) == 0:
                             tc = {"id": "c1", "type": "function", "function": {"name": "mock_probe", "arguments": json.dumps({"action": "probe", "target": "/admin"})}}

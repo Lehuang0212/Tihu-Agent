@@ -287,9 +287,9 @@ class TestV03Architecture(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(bb.verified_only()), 0)
             self.assertEqual(len(bb.candidate_only()), 1)
             snap_before = bb.to_snapshot_markdown()
-            self.assertIn("Candidate Claims", snap_before)
+            self.assertIn("**待验证候选**", snap_before)
             # Statement MUST NOT sit under Verified Facts yet
-            verified_section = snap_before.split("Candidate Claims")[0]
+            verified_section = snap_before.split("**待验证候选**")[0]
             self.assertNotIn("Admin route is /admin", verified_section)
 
             # Duplicate replay of exact same handoff window MUST NOT double-charge or commit again

@@ -91,9 +91,7 @@ class LLMResponse(BaseModel):
     receipts: list[UsageReceipt] = Field(default_factory=list)
 
 
-_CHINESE_LANGUAGE_DIRECTIVE = (
-    "【语言要求】无论题面或工具回包是否为英文，所有分析简述、工单字段、黑板记录及复盘输出一律使用精炼中文，严禁输出整段英文。"
-)
+_CHINESE_LANGUAGE_DIRECTIVE = "【输出语言：精炼中文】"
 
 
 def build_epoch_initial_messages(
@@ -112,14 +110,13 @@ def build_epoch_initial_messages(
     """
     sections: list[str] = []
     if skill_content.strip():
-        sections.append(f"## Domain Skill Guide ({challenge.category})\n{skill_content.strip()}")
+        sections.append(f"## 领域技能引导（{challenge.category}）\n{skill_content.strip()}")
     conn_info = challenge.metadata.get("connection_info")
     conn_line = f"\n- 连接信息: {json.dumps(conn_info, ensure_ascii=False)}" if conn_info else ""
     sections.append(
-        f"{_CHINESE_LANGUAGE_DIRECTIVE}\n\n"
-        f"## 题目简报（Challenge Brief）\n"
-        f"- ID: `{challenge.challenge_id}`\n"
-        f"- 标题: {challenge.title}\n"
+        f"## 题目简报\n"
+        f"- 输出语言: 精炼中文\n"
+        f"- ID: `{challenge.challenge_id}` | 标题: {challenge.title}\n"
         f"- 分类: `{challenge.category}` | 难度: `{challenge.difficulty}` | 分值: {challenge.points}\n"
         f"- 目标地址: {challenge.target_url or '暂无'}{conn_line}\n"
         f"- 附件: {', '.join(challenge.attachments) if challenge.attachments else '无'}\n"
@@ -128,7 +125,7 @@ def build_epoch_initial_messages(
     sections.append(blackboard_snapshot.strip())
     sections.append(experiences_md.strip())
     if handoff_summary:
-        sections.append(f"## 上轮交接摘要 (Previous CHAP Handoff Summary)\n{handoff_summary.strip()}")
+        sections.append(f"## 上轮交接摘要\n{handoff_summary.strip()}")
 
     return [
         {"role": "system", "content": system_prompt},

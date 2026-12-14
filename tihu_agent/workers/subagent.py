@@ -716,32 +716,29 @@ class IntentWorker:
 
         sections: list[str] = []
         if skill_content.strip():
-            sections.append(f"## Domain Skill Guide ({challenge.category})\n{skill_content.strip()}")
+            sections.append(f"## 领域技能引导（{challenge.category}）\n{skill_content.strip()}")
         conn_info = challenge.metadata.get("connection_info")
         conn_line = f"\n- 连接信息: {json.dumps(conn_info, ensure_ascii=False)}" if conn_info else ""
         sections.append(
-            f"{_CHINESE_LANGUAGE_DIRECTIVE}\n\n"
-            f"## 题目简报（Challenge Brief）\n"
-            f"- ID: `{challenge.challenge_id}`\n"
-            f"- 标题: {challenge.title}\n"
-            f"- 分类: `{challenge.category}`\n"
-            f"- 目标地址: {challenge.target_url or '暂无'}{conn_line}"
+            f"## 题目简报\n"
+            f"- 输出语言: 精炼中文\n"
+            f"- ID: `{challenge.challenge_id}` | 标题: {challenge.title}\n"
+            f"- 分类: `{challenge.category}` | 目标地址: {challenge.target_url or '暂无'}{conn_line}"
         )
         constraints_txt = "\n".join(f"  - {c}" for c in ticket.constraints) if ticket.constraints else "  - 严格限定在当前目标范围内操作，禁止臆测。"
         avoid_txt = "\n".join(f"  - {a}" for a in ticket.avoid_list[:20]) if ticket.avoid_list else "  - （无）"
         mode_note = (
-            "单兵纵深连续探索（请用足 8~10 步完整上下文完成连环验证；只要响应持续推进即可继续尝试）"
+            "单兵纵深连续探索（用足 8~10 步连续验证，持续推进即可深入）"
             if (execution_mode == "deep_single" or max_steps_cap >= 8)
-            else "并行单点探索（短步快探，确认或证伪后立即收敛交回）"
+            else "并行单点探索（短步快探，确认或证伪后立即交回）"
         )
         sections.append(
-            f"## 探索工单（Intent Ticket）\n"
-            f"- 工单 ID: `{ticket.intent_id}` | 执行模式: `{execution_mode}` ({mode_note})\n"
-            f"- 目标面: `{ticket.target_surface or '主入口'}`\n"
+            f"## 探索工单\n"
+            f"- 工单 ID: `{ticket.intent_id}` | 模式: `{execution_mode}` ({mode_note})\n"
+            f"- 目标面: `{ticket.target_surface or '主入口'}` | 步数上限: {max_steps_cap}\n"
             f"- 核心目标: {ticket.goal}\n"
-            f"- 最大步数: {max_steps_cap}\n"
-            f"- 硬约束:\n{constraints_txt}\n"
-            f"- 禁试死路列表（严禁重试）:\n{avoid_txt}"
+            f"- 约束:\n{constraints_txt}\n"
+            f"- 避坑清单（勿重试）:\n{avoid_txt}"
         )
 
         # Static messages[0] + skill-first messages[1] for Prefix Caching invariance across concurrent workers

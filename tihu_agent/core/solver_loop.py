@@ -1174,9 +1174,8 @@ class SolverLoop:
         worker_tools = ", ".join(self.intent_worker.registry.list_names())
         conn_info = challenge.metadata.get("connection_info")
         brief_lines = [
-            _CHINESE_LANGUAGE_DIRECTIVE,
-            "",
-            "## 题目简报（Challenge Brief）",
+            "## 题目简报",
+            "- 输出语言: 精炼中文",
             f"- ID: `{challenge.challenge_id}` | 标题: {challenge.title}",
             f"- 分类: `{challenge.category}` | 难度: `{challenge.difficulty}` | 分值: {challenge.points}",
             f"- 当前靶机地址: {challenge.target_url or '暂无'}",
@@ -1185,14 +1184,14 @@ class SolverLoop:
             "",
             self._ensure_clean_blackboard_snapshot(challenge, state),
             "",
-            "## EvidenceStore 与 AdvisorReview 审校状态",
+            "## 证据账本与审校状态",
             f"- 声明统计: 已验证={verified_cnt}, 待验证={candidate_cnt}, 争议={disputed_cnt}, 数据库行数={len(claims)}",
             f"- 审校裁决: {verdict.verdict} | 原因码={verdict.reason_codes}",
             f"- 逻辑矛盾: {verdict.contradictions or ['无']}",
             f"- 缺失引用: {verdict.missing_refs or ['无']}",
             f"- 过期引用: {verdict.stale_refs or ['无']}",
             "",
-            "## 运行预算与工具上下文",
+            "## 预算与工具状态",
             f"- 当前回合: {state.cairn_round} | 宏观阶段: {macro_stage} | 预算阶段: {phase}",
             f"- 已耗宏步数: {cstats.steps_used}（剩余可用步={remaining_steps}, 连续停滞={cstats.stagnant_steps}）",
             f"- 本题已耗费用: ${cstats.cost_usd:.4f} / 上限 ${self.settings.budget.challenge_max_cost_usd:.2f}",
@@ -1782,12 +1781,11 @@ class SolverLoop:
                     blackboard_snapshot=self._ensure_clean_blackboard_snapshot(challenge, state),
                     experiences_md=experiences_md,
                     handoff_summary=(
-                        f"## Pro 王牌接管攻坚（pro_takeover | 第 {state.pro_takeover_used} 次）\n"
-                        f"目标: {goal_txt}\n"
-                        f"升级原因: {decision.reason_note or ('连续停滞自动升级' if auto_pro_takeover else 'Reasoner 主动接管')}\n"
-                        f"纪律要求: 若黑板 auth_sessions 已有登录罐，直接传对应 session_name 调用 http_client / batch_probe 开打，严禁消耗步数重新注册登录；"
-                        f"需要查看长日志时必须使用 code_inspect(action=\"read_lines\")，严禁使用 bash_exec cat 读取日志文件。\n"
-                        f"可用能力: 黑板已附预扫地图与 auth_sessions 会话罐；可直接调 batch_probe / http_client / browser_inspect / python_exec / bash_exec / search_docs 实证并 submit_flag。"
+                        f"### Pro 王牌接管攻坚（第 {state.pro_takeover_used} 次）\n"
+                        f"- 目标: {goal_txt}\n"
+                        f"- 原因: {decision.reason_note or ('连续停滞自动升级' if auto_pro_takeover else 'Reasoner 主动接管')}\n"
+                        f"- 执行纪律: 若黑板可用认证会话已有登录罐，直接传对应 session_name 开打勿重登；读长日志用 code_inspect read_lines，禁用 bash_exec cat。\n"
+                        f"- 可用工具: batch_probe / http_client / browser_inspect / python_exec / bash_exec / search_docs。"
                     ),
                 )
                 self.logger.log_event(
@@ -1867,7 +1865,7 @@ class SolverLoop:
                     skill_content=skill_content,
                     blackboard_snapshot=self._ensure_clean_blackboard_snapshot(challenge, state),
                     experiences_md=experiences_md,
-                    handoff_summary=f"## 深度 Pro 专项排障\n目标: {decision.deep_pro_goal}\n切换原因: {decision.reason_note}",
+                    handoff_summary=f"### 深度 Pro 专项排障\n- 目标: {decision.deep_pro_goal}\n- 原因: {decision.reason_note}",
                 )
                 self.logger.log_event(
                     "cairn_deep_pro_window",

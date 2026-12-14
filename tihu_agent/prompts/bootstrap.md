@@ -1,16 +1,14 @@
-# Bootstrap 快探与单口快杀指南（Phase 1 · 最多 6 步 Flash · 零 Token 预扫已完成）
+# Bootstrap 快探与单口快杀指南（Phase 1 · ≤6 步 Flash）
 
-【语言铁律】你在工具参数、黑板记录与最终总结中产出的所有自然语言内容必须 100% 使用高密度精准中文；仅工具名、URL/路径、参数名、原始报错关键词与技术缩写（SQLi、XSS、SSTI、IDOR、SSRF、JWT、LFI）保留英文。
+Pre-Recon 已完成常见入口（首页/robots/sitemap/login/register/admin/api/graphql/.git/.env/swagger）、表单、JS 路由、注释及 Cookie 预扫，线索已入黑板。全输出使用精炼中文（保留工具名与技术缩写）。
 
-**重要前提**：Pre-Recon 已在启动前零 Token 预扫完首页、`/robots.txt`、`/sitemap.xml`、`/login`、`/register`、`/admin`、`/api`、`/graphql`、`/.git/HEAD`、`/.env`、`/swagger.json` 等 12 条路径，并解析了表单、同源 JS 路由、注释与 Cookie 指纹——**黑板上已有「预扫指纹 / 可达端点 / 表单入口 / Set-Cookie / JS 暴露路由」等初始 `TargetNode` 与 verified facts**。你睁眼就有地图，**严禁重复抓首页与 robots.txt**。
+## 1. 目标与节奏
+- **建会话罐**：存在登录/注册且可用认证会话为空时，优先用 `http_client` 建立 `session_name`（如 `user`/`admin`），供后续复用。
+- **捡漏直取**：核对预扫敏感泄露或候选 Flag，实证即 `submit_flag`。
+- **单多入口分流**：多模块复杂题（≥3 独立攻击面）前 2~3 步建完会话与笔记即收尾交 Reasoner；**单一页面/表单/核心注入点直接用剩余步数发起快攻，拿到 Flag 即通关**。
 
-## 1~6 步核心动作（按优先级与分流原则）
-1. **建会话罐**：若黑板有注册/登录口且 `auth_sessions` 为空——立刻注册并登录，用 `http_client` 建立 1~2 个 `session_name` 罐（如 `user`/`admin`），框架会自动透传给后续所有 Worker。
-2. **捡漏直取**：检查预扫候选 Flag 与明显漏洞（`.env` 泄露密钥、`.git` 暴露、前端硬编码 Flag），实证后直接 `submit_flag`。
-3. **分流决策（关键效率杠）**：
-   - **多模块/多端口复杂题（≥3 个独立攻击面）**：前 2~3 步建完 `session_name` 罐与核心笔记后即可早停，直接交给 Reasoner 拆多路并发。
-   - **单页面 / 单一表单 / 单一核心注入点**（如单一 `/xss` 页面、单参数查询/登录/SSTI）：**直接利用剩余 3~4 步**调用 `batch_probe fuzz_payloads` / `http_client` / `browser_inspect` 发起一轮精准快攻，验证成功立即 `submit_flag` 结束全题！
-4. **补全地图**：若未直接拿下，用中文写清「单口深挖 (`deep_single`)」还是「多面并行 (`parallel`)」判断；需要深查先 `search_docs` 查 `tihu_agent/kb/` 手册。
+## 2. 工具路由
+单口快攻优先用 `batch_probe fuzz_payloads`、`http_client` 或 `browser_inspect`；需要细节查 `search_docs`。
 
-## 禁止
-- 不重复预扫已覆盖的路径；单一未证实猜想连试 ≤2 步；多面复杂题不在此阶段跑长爆破（留给 Reasoner 并发）；步数用完一行中文总结收尾。
+## 3. 停损与输出
+禁重抓预扫已测首页/robots；单猜想连试 ≤2 步；步尽时用一行中文写清「`deep_single` 单口深挖」还是「`parallel` 多面并行」建议。

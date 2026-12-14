@@ -561,11 +561,27 @@ class Blackboard(BaseModel):
         verified_items = self.verified_only()
         candidate_items = self.candidate_only()
         disputed_items = self.disputed_only()
+        active_hyps = [h for h in self.active_hypotheses if h.status == "active"]
+        active_sessions = [s for s in self.auth_sessions.values() if s.cookies or s.headers]
+        completely_empty = (
+            not verified_items
+            and not candidate_items
+            and not disputed_items
+            and not self.attack_surface
+            and not active_hyps
+            and not self.ruled_out
+            and not active_sessions
+            and not self.discovered_flags
+            and not self.unlocked_hints
+        )
 
         def _render_facts(items: list[FactEntry], stmt_cap: int = 200, ev_cap: int = 120) -> str:
-            out = ["\n**已验证事实（Verified Facts）：**"]
+            if not items and not completely_empty and not candidate_items and not self.attack_surface:
+                return ""
+            out = ["\n**已验证事实**"]
             if not items:
-                out.append("- （暂无）")
+                msg = "- （暂无记录，请先测绘关键面并写入实证）" if completely_empty else "- （暂无）"
+                out.append(msg)
                 return "\n".join(out)
             for fact in items:
                 short_ref = shorten_evidence_ref(fact.evidence_refs[0]) if fact.evidence_refs else ""
@@ -580,10 +596,9 @@ class Blackboard(BaseModel):
             return "\n".join(out)
 
         def _render_candidates(items: list[FactEntry], cap_text: int = 140) -> str:
-            out = ["\n**待验证候选（Candidate Claims）：**"]
             if not items:
-                out.append("- （无）")
-                return "\n".join(out)
+                return ""
+            out = ["\n**待验证候选**"]
             for cand in items:
                 ev_s = cand.evidence.strip()[:80]
                 ev = f"（来源: {ev_s}）" if ev_s else ""
@@ -593,61 +608,53 @@ class Blackboard(BaseModel):
 
         disputed_sec = ""
         if disputed_items:
-            d_lines = ["\n**争议条目（Disputed Claims）：**"]
+            d_lines = ["\n**争议条目**"]
             for disp in disputed_items[-5:]:
                 d_lines.append(f"- [{disp.fact_id}] {disp.statement[:140]}（{disp.evidence[:80]}）")
             disputed_sec = "\n".join(d_lines)
 
-        surface_lines = ["\n**攻击面清单（Attack Surface）：**"]
+        surface_sec = ""
         if self.attack_surface:
+            surface_lines = ["\n**攻击面清单**"]
             for node_id in sorted(self.attack_surface):
                 node = self.attack_surface[node_id]
                 note = f" — {node.notes[:100]}" if node.notes else ""
                 surface_lines.append(
                     f"- `{node.node_id}` [{node.surface_type}] {node.target} :: 状态={node.status}{note}"
                 )
-        else:
-            surface_lines.append("- （暂未测绘）")
-        surface_sec = "\n".join(surface_lines)
+            surface_sec = "\n".join(surface_lines)
 
-        active = [h for h in self.active_hypotheses if h.status == "active"]
-        hyp_lines = ["\n**有效猜想（Active Hypotheses）：**"]
-        if active:
-            for hyp in sorted(active, key=lambda h: h.priority)[:8]:
+        hyp_sec = ""
+        if active_hyps:
+            hyp_lines = ["\n**有效猜想**"]
+            for hyp in sorted(active_hyps, key=lambda h: h.priority)[:8]:
                 hyp_lines.append(f"- [{hyp.hypothesis_id} p={hyp.priority}] {hyp.statement[:160]}")
-        else:
-            hyp_lines.append("- （无）")
-        hyp_sec = "\n".join(hyp_lines)
+            hyp_sec = "\n".join(hyp_lines)
 
-        dead_lines = ["\n**已排除死路（Ruled Out — 禁止重试）：**"]
+        dead_sec = ""
         if self.ruled_out:
+            dead_lines = ["\n**已排除死路（勿重试）**"]
             for dead in self.ruled_out[-15:]:
                 dead_lines.append(f"- {dead.item}: {dead.reason[:100]}")
-        else:
-            dead_lines.append("- （无）")
-        dead_sec = "\n".join(dead_lines)
+            dead_sec = "\n".join(dead_lines)
 
         flags_sec = ""
         if self.discovered_flags:
-            f_lines = ["\n**已验收 Flag（Accepted Flags — 勿重复提交）：**"]
+            f_lines = ["\n**已验收 Flag（勿重提）**"]
             for fl in self.discovered_flags:
                 f_lines.append(f"- `{fl}`")
             flags_sec = "\n".join(f_lines)
 
         hints_sec = ""
         if self.unlocked_hints:
-            h_lines = ["\n**已解锁提示（Unlocked Hints）：**"]
+            h_lines = ["\n**已解锁提示**"]
             for idx, hint in enumerate(self.unlocked_hints, 1):
                 h_lines.append(f"- 提示 {idx}: {hint}")
             hints_sec = "\n".join(h_lines)
 
         auth_sec = ""
-        active_sessions = [
-            s for s in self.auth_sessions.values()
-            if s.cookies or s.headers
-        ]
         if active_sessions:
-            s_lines = ["\n**已存认证会话（Auth Sessions — 自动注入同名 session_name）：**"]
+            s_lines = ["\n**可用认证会话**"]
             for s in active_sessions[:8]:
                 role_tag = f"角色={s.role_hint}, " if s.role_hint else ""
                 key_names = ", ".join(list(s.cookies.keys())[:6]) or "(headers)"
@@ -657,29 +664,27 @@ class Blackboard(BaseModel):
         def _render_artifacts(items: list[str]) -> str:
             if not items:
                 return ""
-            a_lines = ["\n**产物与日志文件名（Artifacts）：**"]
+            a_lines = ["\n**产物与日志文件名**"]
             for art in items:
                 a_lines.append(f"- {Path(art).name}")
             return "\n".join(a_lines)
 
         def _assemble(v_list: list[FactEntry], c_list: list[FactEntry], art_list: list[str], ev_cap: int = 120) -> str:
-            parts = [
-                header,
+            parts = [header]
+            for blk in (
                 _render_facts(v_list, ev_cap=ev_cap),
                 _render_candidates(c_list),
-            ]
-            if disputed_sec:
-                parts.append(disputed_sec)
-            parts.extend([surface_sec, hyp_sec, dead_sec])
-            if auth_sec:
-                parts.append(auth_sec)
-            if flags_sec:
-                parts.append(flags_sec)
-            if hints_sec:
-                parts.append(hints_sec)
-            art_s = _render_artifacts(art_list)
-            if art_s:
-                parts.append(art_s)
+                disputed_sec,
+                surface_sec,
+                hyp_sec,
+                dead_sec,
+                auth_sec,
+                flags_sec,
+                hints_sec,
+                _render_artifacts(art_list),
+            ):
+                if blk:
+                    parts.append(blk)
             return "\n".join(parts)
 
         rendered = _assemble(verified_items[-15:], candidate_items[-8:], self.discovered_artifacts[-8:])

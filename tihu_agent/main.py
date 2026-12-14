@@ -110,7 +110,7 @@ def _build_offline_demo_transport(adapter: MockAdapter) -> httpx.AsyncBaseTransp
             )
 
         # 2. Phase 3: Stateless IntentWorker branch
-        if "## Intent Ticket" in user_intro or "IntentWorker" in sys_msg:
+        if "## 探索工单" in user_intro or "## Intent Ticket" in user_intro or "IntentWorker" in sys_msg or "探索 Worker" in sys_msg:
             is_docs_worker = "w2_ledger_docs" in user_intro
             if is_docs_worker:
                 if len(tool_msgs) == 0:
