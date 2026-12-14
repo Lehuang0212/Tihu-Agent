@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 from config.settings import Settings
 from tihu_agent.adapters.base import ChallengeInstance, ChallengeSpec, PlatformAdapter, SubmitResult
 from tihu_agent.core.blackboard import (
+    AuthSessionRecord,
     Blackboard,
     filter_stale_host_items,
     shorten_evidence_ref,
@@ -30,6 +31,11 @@ from tihu_agent.core.llm_router import (
     ModelTier,
     _extract_json_dict,
     build_epoch_initial_messages,
+)
+from tihu_agent.core.pre_recon import (
+    is_placeholder_flag_string,
+    persist_pre_recon_log,
+    run_http_pre_recon,
 )
 from tihu_agent.evaluation.review import AdvisorReview
 from tihu_agent.tools.base import (
@@ -71,10 +77,12 @@ class ChallengeCheckpoint(BaseModel):
     last_prompt_tokens: int = 0
     current_handoff_summary: str | None = None
     messages: list[dict[str, Any]] = Field(default_factory=list)
-    # v0.4 / v0.4.1 Cairn DAG state fields (defaulted cleanly for backward checkpoint compatibility)
+    # v0.4 / v0.5 Cairn DAG state fields (defaulted cleanly for backward checkpoint compatibility)
+    pre_recon_done: bool = False
     bootstrapped: bool = False
     cairn_round: int = 0
     stagnant_rounds: int = 0
+    pro_takeover_used: int = 0
     consecutive_reasoner_errors: int = 0
     last_reason_note: str = ""
     last_advisor_verdict: dict[str, Any] = Field(default_factory=dict)
@@ -83,7 +91,7 @@ class ChallengeCheckpoint(BaseModel):
 class ReasonerDecision(BaseModel):
     """Structured decision emitted by Phase 2 Pro Reasoner."""
 
-    execution_mode: Literal["parallel", "deep_single"] = "parallel"
+    execution_mode: Literal["parallel", "deep_single", "pro_takeover"] = "parallel"
     intents: list[IntentTicket] = Field(default_factory=list)
     unlock_hint: bool = False
     fallback_deep_pro: bool = False
@@ -137,12 +145,10 @@ class SubmitFlagTool(BaseTool):
     """Static tool allowing the agent to submit a verified flag to PlatformAdapter."""
 
     name = "submit_flag"
-    description = "Submit a verified flag/answer to the competition platform."
+    description = "Submit verified flag/answer."
     parameters_schema = {
         "type": "object",
-        "properties": {
-            "answer": {"type": "string", "description": "Verified flag or answer string."}
-        },
+        "properties": {"answer": {"type": "string", "description": "Verified flag string."}},
         "required": ["answer"],
         "additionalProperties": False,
     }
@@ -209,29 +215,23 @@ class UpdateBlackboardTool(BaseTool):
     """Static tool for recording verified facts, attack surface nodes, and ruled-out paths."""
 
     name = "update_blackboard"
-    description = (
-        "Record a verified fact, attack surface node status, hypothesis, or ruled-out dead end "
-        "into the persistent challenge Blackboard."
-    )
+    description = "Record fact, target status, hypothesis, or ruled_out entry to Blackboard."
     parameters_schema = {
         "type": "object",
         "properties": {
             "entry_type": {
                 "type": "string",
                 "enum": ["fact", "target", "hypothesis", "rule_out"],
-                "description": "Type of blackboard entry to record.",
+                "description": "Entry type.",
             },
-            "content": {"type": "string", "description": "Fact statement, target path, or dead end."},
-            "detail": {"type": "string", "description": "Evidence, notes, or reason."},
+            "content": {"type": "string", "description": "Fact, target path, or dead end."},
+            "detail": {"type": "string", "description": "Evidence or reason."},
             "target_status": {
                 "type": "string",
                 "enum": ["untested", "probing", "exploited", "dead"],
-                "description": "Status when entry_type='target'.",
+                "description": "Status for target.",
             },
-            "surface_type": {
-                "type": "string",
-                "description": "Surface type when entry_type='target' (e.g. http_route, agent_tool).",
-            },
+            "surface_type": {"type": "string", "description": "Surface type (e.g. http_route)."},
         },
         "required": ["entry_type", "content"],
         "additionalProperties": False,
@@ -399,6 +399,10 @@ class SolverLoop:
             self.registry.register(UpdateBlackboardTool(self._ctx))
         if self.registry.get("submit_flag") is None:
             self.registry.register(SubmitFlagTool(self._ctx))
+        http_ref = self.registry.get("http_client")
+        batch_ref = self.registry.get("batch_probe")
+        if http_ref is not None and batch_ref is not None and hasattr(batch_ref, "bind_http_tool"):
+            batch_ref.bind_http_tool(http_ref)  # type: ignore[arg-type]
         # Freeze tool schemas immediately for strict Prefix Caching stability
         self.registry.freeze_schemas()
 
@@ -654,6 +658,65 @@ class SolverLoop:
             return challenge.model_copy(update=updates)
         return challenge
 
+    @staticmethod
+    def _collect_active_sessions(state: ChallengeCheckpoint) -> dict[str, dict[str, str]]:
+        return {
+            sname: dict(rec.cookies)
+            for sname, rec in state.blackboard.auth_sessions.items()
+            if rec.cookies and rec.generation in (0, state.instance_generation)
+        }
+
+    def _inject_auth_sessions_to_scope(
+        self, scope: str, state: ChallengeCheckpoint, target_url: str | None
+    ) -> None:
+        sessions = self._collect_active_sessions(state)
+        if not sessions:
+            return
+        for reg in (self.registry, self.intent_worker.registry):
+            for t_name in reg.list_names():
+                tobj = reg.get(t_name)
+                if hasattr(tobj, "import_scoped_sessions") and callable(getattr(tobj, "import_scoped_sessions")):
+                    try:
+                        if t_name == "browser_inspect":
+                            tobj.import_scoped_sessions(scope, sessions, default_url=target_url or "")
+                        else:
+                            tobj.import_scoped_sessions(scope, sessions)
+                    except Exception:
+                        pass
+
+    def _harvest_auth_sessions_from_scope(
+        self,
+        scope: str,
+        state: ChallengeCheckpoint,
+        origin_url: str | None,
+        *,
+        source_tag: str = "solver",
+    ) -> None:
+        merged: dict[str, dict[str, str]] = {}
+        for reg in (self.registry, self.intent_worker.registry):
+            for t_name in reg.list_names():
+                tobj = reg.get(t_name)
+                if hasattr(tobj, "export_scoped_sessions") and callable(getattr(tobj, "export_scoped_sessions")):
+                    try:
+                        exp = tobj.export_scoped_sessions(scope)
+                        for sname, cdict in exp.items():
+                            if cdict:
+                                merged.setdefault(sname, {}).update(cdict)
+                    except Exception:
+                        pass
+        for sname, cdict in merged.items():
+            if not cdict:
+                continue
+            state.blackboard.upsert_auth_session(
+                AuthSessionRecord(
+                    session_name=sname,
+                    cookies=cdict,
+                    origin_url=origin_url or "",
+                    notes=f"captured_by:{source_tag}",
+                    generation=state.instance_generation,
+                )
+            )
+
     async def _maybe_evaluate_hint(
         self,
         *,
@@ -866,6 +929,7 @@ class SolverLoop:
             f"- 已耗宏步数: {cstats.steps_used}（剩余可用步={remaining_steps}, 连续停滞={cstats.stagnant_steps}）",
             f"- 本题已耗费用: ${cstats.cost_usd:.4f} / 上限 ${self.settings.budget.challenge_max_cost_usd:.2f}",
             f"- 最大正交分支: {max_workers} | Worker 步数上限: {self.settings.budget.intent_worker_max_steps}（parallel 推荐 5~6，deep_single 可用 8~10）",
+            f"- 已用 Pro 接管次数: {state.pro_takeover_used}/{self.settings.budget.pro_takeover_max_per_challenge}（单次上限 {self.settings.budget.pro_takeover_max_steps} 步）",
             f"- Worker 可用工具: {worker_tools}",
             f"- 宝箱前置门槛通过: {hint_context is not None}"
             + (
@@ -883,6 +947,18 @@ class SolverLoop:
         r"(?i)^(?:flag|ctf|xben|tsec)\{(?:\.\.\.|example|test|dummy|placeholder|your_flag(?:_here)?|xxxx+|flag)\}$"
     )
 
+    @staticmethod
+    def _has_non_example_literal_match(text: str, clean_flag: str) -> bool:
+        pos = 0
+        while True:
+            idx = text.find(clean_flag, pos)
+            if idx == -1:
+                return False
+            before = text[max(0, idx - 64) : idx]
+            if not is_placeholder_flag_string(clean_flag, before):
+                return True
+            pos = idx + len(clean_flag)
+
     async def _verify_flag_candidate(
         self,
         *,
@@ -890,25 +966,26 @@ class SolverLoop:
         flag_str: str,
         obs: IntentObservation,
     ) -> bool:
-        """Gate against placeholder/hallucinated flags: reject dummy strings and require real tool output match."""
+        """Gate against placeholder/example/hallucinated flags and require genuine tool output match."""
         clean_flag = flag_str.strip()
         if not clean_flag or len(clean_flag) < 6:
             return False
-        if self._PLACEHOLDER_FLAG_RE.match(clean_flag):
+        if self._PLACEHOLDER_FLAG_RE.match(clean_flag) or is_placeholder_flag_string(clean_flag):
             return False
         if not obs.evidence_refs:
             return False
-        # Objective provenance: literal candidate string appeared inside captured real tool summaries
+        # Objective provenance: literal candidate string appeared cleanly inside captured real tool summaries
         for snippet in obs.observed_tool_snippets:
-            if clean_flag in snippet:
+            if self._has_non_example_literal_match(snippet, clean_flag):
                 return True
-        # Also allow verification when any real tool log file exists and contains the flag string
+        # Also allow verification when any real tool/pre-recon log file exists and contains a genuine match
         for ref in obs.evidence_refs:
             if ref.startswith("log:"):
                 log_path = Path(ref[4:])
                 if log_path.is_file():
                     try:
-                        if clean_flag in log_path.read_text(encoding="utf-8", errors="replace"):
+                        raw_log = log_path.read_text(encoding="utf-8", errors="replace")
+                        if self._has_non_example_literal_match(raw_log, clean_flag):
                             return True
                     except OSError:
                         pass
@@ -945,12 +1022,140 @@ class SolverLoop:
         )
         experiences_md = self.evolution.format_experiences_markdown(experiences)
 
-        # Phase 1: Bootstrap (clean 4-5 step Fast window on fresh challenges)
+        # Phase 0: 0-Token Deterministic HTTP Pre-Recon
+        if not state.pre_recon_done:
+            http_tool = self.registry.get("http_client")
+            transport = getattr(http_tool, "_transport", None)
+            report = await run_http_pre_recon(
+                challenge.target_url or "",
+                transport=transport,
+                timeout_sec=6.0,
+            )
+            state.pre_recon_done = True
+            if report.executed:
+                pre_log = persist_pre_recon_log(report, self.settings.logs_dir, challenge.challenge_id)
+                pre_ref = f"log:{pre_log}" if pre_log else "ref:pre_recon"
+                short_pre_ref = shorten_evidence_ref(pre_ref)
+                if pre_log:
+                    state.blackboard.add_artifact(pre_log)
+                for ep in report.endpoints:
+                    if ep.status_code not in (404, 410):
+                        st_node = "probing" if ep.path in ("/login", "/register", "/admin", "/api", "/graphql") else "untested"
+                        state.blackboard.upsert_target(
+                            ep.path,
+                            surface_type="http_route",
+                            target=ep.url,
+                            status=st_node,
+                            notes=f"HTTP {ep.status_code} ({ep.content_length}B)" + (f" -> {ep.redirects_to}" if ep.redirects_to else ""),
+                            step=state.global_step,
+                        )
+                for fm in report.forms[:8]:
+                    action_key = fm.action or fm.page_path
+                    inputs_s = ",".join(i.get("name", "") for i in fm.inputs[:6])
+                    state.blackboard.upsert_target(
+                        f"form:{fm.method}:{action_key}",
+                        surface_type="http_route",
+                        target=action_key,
+                        status="probing",
+                        notes=f"表单 {fm.method} fields=[{inputs_s}]",
+                        step=state.global_step,
+                    )
+                for js_r in report.js_routes[:10]:
+                    state.blackboard.upsert_target(
+                        js_r,
+                        surface_type="http_route",
+                        target=js_r,
+                        status="untested",
+                        notes="JS 脚本抽取路由",
+                        step=state.global_step,
+                    )
+                for stmt, ev in report.to_compact_chinese_facts():
+                    state.blackboard.add_fact(
+                        stmt,
+                        evidence=ev,
+                        evidence_refs=[short_pre_ref],
+                        step=state.global_step,
+                        state="verified",
+                    )
+                self.logger.log_event(
+                    "pre_recon_done",
+                    challenge_id=challenge.challenge_id,
+                    data={
+                        "endpoints": len(report.endpoints),
+                        "forms": len(report.forms),
+                        "cookies": len(report.cookies),
+                        "js_routes": len(report.js_routes),
+                        "flags_hit": len(report.candidate_flags),
+                        "elapsed_sec": report.elapsed_sec,
+                    },
+                )
+                if report.candidate_flags:
+                    pre_obs = IntentObservation(
+                        intent_id="pre_recon",
+                        evidence_refs=[pre_ref],
+                        observed_tool_snippets=[h.snippet for h in report.candidate_flags]
+                        + ([report.raw_dump[:4000]] if report.raw_dump else []),
+                    )
+                    for hit in report.candidate_flags:
+                        if hit.flag in state.blackboard.discovered_flags:
+                            continue
+                        if not await self._verify_flag_candidate(challenge=challenge, flag_str=hit.flag, obs=pre_obs):
+                            continue
+                        sub_res = await self.adapter.submit_answer(challenge.challenge_id, hit.flag)
+                        self.logger.log_event(
+                            "flag_submit",
+                            challenge_id=challenge.challenge_id,
+                            data={
+                                "accepted": sub_res.accepted,
+                                "completed": sub_res.challenge_completed,
+                                "score_delta": sub_res.score_delta,
+                                "source": "pre_recon_zero_token",
+                                "msg": sub_res.message[:120],
+                            },
+                        )
+                        if sub_res.accepted:
+                            state.blackboard.add_flag(hit.flag, step=state.global_step)
+                            state.blackboard.add_fact(
+                                f"预扫 0-Token 验收 Flag: {hit.flag}",
+                                evidence=f"{hit.source_url}: {sub_res.message}",
+                                evidence_refs=[short_pre_ref],
+                                step=state.global_step,
+                                state="verified",
+                            )
+                            if sub_res.challenge_completed:
+                                state.solved = True
+                                await self._release_instance(
+                                    state, reset_messages=False, on_lifecycle_event=on_lifecycle_event
+                                )
+                                self._save_checkpoint(state)
+                                self.logger.log_event(
+                                    "challenge_solved",
+                                    challenge_id=challenge.challenge_id,
+                                    data={
+                                        "global_step": state.global_step,
+                                        "pre_recon_zero_token": True,
+                                        "flags_collected": state.blackboard.discovered_flags,
+                                    },
+                                )
+                                return SolveOutcome(
+                                    challenge_id=challenge.challenge_id,
+                                    solved=True,
+                                    status="solved",
+                                    steps_executed=0,
+                                    chap_epochs=state.chap_epoch,
+                                    reason=sub_res.message,
+                                    blackboard=state.blackboard,
+                                )
+                self._save_checkpoint(state)
+
+        # Phase 1: Bootstrap (clean 1-3 step Fast window on fresh challenges)
         if not state.bootstrapped:
             boot_cap = min(
                 max(1, self.settings.budget.bootstrap_max_steps),
                 max_steps_this_slice if max_steps_this_slice is not None else 999,
             )
+            boot_scope = f"{challenge.challenge_id}::gen={state.instance_generation}"
+            self._inject_auth_sessions_to_scope(boot_scope, state, challenge.target_url)
             boot_msgs = build_epoch_initial_messages(
                 system_prompt=self.system_prompt,
                 challenge=challenge,
@@ -972,6 +1177,12 @@ class SolverLoop:
                 scope_key=scope_key,
                 ctx=ctx,
                 steps_executed_ref=steps_executed_ref,
+            )
+            self._harvest_auth_sessions_from_scope(
+                boot_scope,
+                state,
+                challenge.target_url,
+                source_tag="bootstrap",
             )
             if solved_boot:
                 state.solved = True
@@ -1244,9 +1455,116 @@ class SolverLoop:
             flags_before = len(state.blackboard.discovered_flags)
             round_observations: list[IntentObservation] = []
 
-            # Optional single bounded Pro Deep-Step degradation when Reasoner requests it
-            if decision.fallback_deep_pro and decision.deep_pro_goal.strip():
+            # Tier 3 escalation: Pro Takeover (v0.5) or fallback Deep Pro or Flash IntentWorkers
+            can_takeover = state.pro_takeover_used < self.settings.budget.pro_takeover_max_per_challenge
+            auto_pro_takeover = (
+                can_takeover
+                and macro_stage in ("revisit", "closing")
+                and challenge.points >= self.settings.budget.pro_takeover_min_points
+                and len(state.blackboard.verified_only()) > 0
+                and state.stagnant_rounds >= self.settings.budget.pro_takeover_stagnant_trigger
+            )
+            trigger_pro_takeover = can_takeover and (
+                decision.execution_mode == "pro_takeover" or auto_pro_takeover
+            )
+            chal_scope = f"{challenge.challenge_id}::gen={state.instance_generation}"
+
+            if trigger_pro_takeover:
+                takeover_cap = min(
+                    max(1, self.settings.budget.pro_takeover_max_steps),
+                    max(1, remaining_steps),
+                )
+                state.pro_takeover_used += 1
+                self._inject_auth_sessions_to_scope(chal_scope, state, challenge.target_url)
+                goal_txt = (
+                    decision.deep_pro_goal.strip()
+                    or (decision.intents[0].goal if decision.intents else "")
+                    or decision.reason_note
+                    or "综合黑板全部线索与工具完成高难利用链构造及实证提交"
+                )
+                takeover_msgs = build_epoch_initial_messages(
+                    system_prompt=self.system_prompt,
+                    challenge=challenge,
+                    skill_content=skill_content,
+                    blackboard_snapshot=state.blackboard.to_snapshot_markdown(),
+                    experiences_md=experiences_md,
+                    handoff_summary=(
+                        f"## Pro 王牌接管攻坚（pro_takeover | 第 {state.pro_takeover_used} 次）\n"
+                        f"目标: {goal_txt}\n"
+                        f"升级原因: {decision.reason_note or ('连续停滞自动升级' if auto_pro_takeover else 'Reasoner 主动接管')}\n"
+                        f"可用能力: 黑板已附预扫地图与 auth_sessions 会话罐；可直接调 batch_probe / http_client / browser_inspect / python_exec / bash_exec / search_docs 实证并 submit_flag。"
+                    ),
+                )
+                self.logger.log_event(
+                    "cairn_pro_takeover_window",
+                    challenge_id=challenge.challenge_id,
+                    tier="pro",
+                    data={
+                        "round": state.cairn_round,
+                        "max_steps": takeover_cap,
+                        "auto_triggered": auto_pro_takeover,
+                        "goal": goal_txt[:160],
+                    },
+                )
+                solved_tk, tk_status, tk_reason = await self._run_react_window(
+                    challenge=challenge,
+                    state=state,
+                    tier="pro",
+                    role="pro_takeover",
+                    messages=takeover_msgs,
+                    max_steps=takeover_cap,
+                    round_deadline=round_deadline,
+                    phase=phase,
+                    global_step_limit=global_step_limit,
+                    scope_key=f"{scope_key}:pro_takeover",
+                    ctx=ctx,
+                    steps_executed_ref=steps_executed_ref,
+                )
+                self._harvest_auth_sessions_from_scope(
+                    chal_scope, state, challenge.target_url, source_tag="pro_takeover"
+                )
+                if solved_tk:
+                    state.solved = True
+                    await self._release_instance(
+                        state, reset_messages=False, on_lifecycle_event=on_lifecycle_event
+                    )
+                    self._save_checkpoint(state)
+                    self.logger.log_event(
+                        "challenge_solved",
+                        challenge_id=challenge.challenge_id,
+                        data={
+                            "global_step": state.global_step,
+                            "cairn_round": state.cairn_round,
+                            "pro_takeover": True,
+                            "flags_collected": state.blackboard.discovered_flags,
+                        },
+                    )
+                    return SolveOutcome(
+                        challenge_id=challenge.challenge_id,
+                        solved=True,
+                        status="solved",
+                        steps_executed=steps_executed_ref[0],
+                        chap_epochs=state.chap_epoch,
+                        reason=tk_reason,
+                        blackboard=state.blackboard,
+                    )
+                if tk_status in ("budget_paused", "step_slice_done"):
+                    await self._release_instance(
+                        state, reset_messages=True, on_lifecycle_event=on_lifecycle_event
+                    )
+                    self._save_checkpoint(state)
+                    return SolveOutcome(
+                        challenge_id=challenge.challenge_id,
+                        solved=False,
+                        status=tk_status,  # type: ignore[arg-type]
+                        steps_executed=steps_executed_ref[0],
+                        chap_epochs=state.chap_epoch,
+                        reason=tk_reason,
+                        blackboard=state.blackboard,
+                    )
+            elif decision.fallback_deep_pro and decision.deep_pro_goal.strip():
                 deep_cap = min(4, max(1, remaining_steps))
+                self._inject_auth_sessions_to_scope(chal_scope, state, challenge.target_url)
                 deep_msgs = build_epoch_initial_messages(
                     system_prompt=self.system_prompt,
                     challenge=challenge,
@@ -1275,6 +1593,9 @@ class SolverLoop:
                     ctx=ctx,
                     steps_executed_ref=steps_executed_ref,
                 )
+                self._harvest_auth_sessions_from_scope(
+                    chal_scope, state, challenge.target_url, source_tag="deep_pro"
+                )
                 if solved_deep:
                     state.solved = True
                     await self._release_instance(
@@ -1292,11 +1613,16 @@ class SolverLoop:
                     )
             else:
                 # Filter out any historical container IPs before dispatching to Workers
+                effective_worker_mode: Literal["parallel", "deep_single"] = (
+                    "deep_single"
+                    if decision.execution_mode in ("deep_single", "pro_takeover")
+                    else "parallel"
+                )
                 ruled_items_list = filter_stale_host_items(
                     [r.item for r in state.blackboard.ruled_out[-20:]],
                     challenge.target_url,
                 )
-                if decision.execution_mode == "deep_single":
+                if effective_worker_mode == "deep_single":
                     tickets = list(decision.intents[:1])
                 else:
                     tickets = list(decision.intents[: self.settings.budget.max_intent_workers])
@@ -1306,7 +1632,7 @@ class SolverLoop:
                         n for n in state.blackboard.attack_surface.values() if n.status in ("untested", "probing")
                     ]
                     if untested:
-                        limit_fb = 1 if decision.execution_mode == "deep_single" else self.settings.budget.max_intent_workers
+                        limit_fb = 1 if effective_worker_mode == "deep_single" else self.settings.budget.max_intent_workers
                         for idx_n, node in enumerate(untested[:limit_fb], 1):
                             tickets.append(
                                 IntentTicket(
@@ -1316,7 +1642,7 @@ class SolverLoop:
                                     avoid_list=ruled_items_list,
                                     max_steps=(
                                         min(10, self.settings.budget.intent_worker_max_steps)
-                                        if decision.execution_mode == "deep_single"
+                                        if effective_worker_mode == "deep_single"
                                         else min(5, self.settings.budget.intent_worker_max_steps)
                                     ),
                                 )
@@ -1330,7 +1656,7 @@ class SolverLoop:
                                 avoid_list=ruled_items_list,
                                 max_steps=(
                                     min(10, self.settings.budget.intent_worker_max_steps)
-                                    if decision.execution_mode == "deep_single"
+                                    if effective_worker_mode == "deep_single"
                                     else min(5, self.settings.budget.intent_worker_max_steps)
                                 ),
                             )
@@ -1342,19 +1668,21 @@ class SolverLoop:
                             challenge.target_url,
                         )
                         tk.avoid_list = merged_avoid
-                        if decision.execution_mode == "deep_single":
+                        if effective_worker_mode == "deep_single":
                             tk.max_steps = max(8, min(tk.max_steps or 10, self.settings.budget.intent_worker_max_steps))
                         else:
                             tk.max_steps = max(1, min(tk.max_steps, self.settings.budget.intent_worker_max_steps))
 
                 # Phase 3: Concurrent or Deep-Single Stateless Flash IntentWorkers via asyncio.gather
+                seed_sessions = self._collect_active_sessions(state)
                 self.logger.log_event(
                     "cairn_explore_dispatch",
                     challenge_id=challenge.challenge_id,
                     data={
                         "round": state.cairn_round,
-                        "execution_mode": decision.execution_mode,
+                        "execution_mode": effective_worker_mode,
                         "workers": [t.intent_id for t in tickets],
+                        "seeded_sessions": list(seed_sessions.keys()),
                     },
                 )
                 raw_results = await asyncio.gather(
@@ -1363,11 +1691,12 @@ class SolverLoop:
                             challenge=challenge,
                             skill_content=skill_content,
                             ticket=tk,
-                            execution_mode=decision.execution_mode,
+                            execution_mode=effective_worker_mode,
                             generation=state.instance_generation,
                             cairn_round=state.cairn_round,
                             deadline_mono=round_deadline,
                             log_dir=self.settings.logs_dir,
+                            initial_sessions=seed_sessions or None,
                         )
                         for tk in tickets
                     ),
@@ -1471,6 +1800,20 @@ class SolverLoop:
                             item,
                             reason=dead.get("reason", "确认无效路径"),
                             step=state.global_step,
+                        )
+                for sess in obs.captured_sessions:
+                    sname = str(sess.get("session_name", "")).strip()
+                    cdict = sess.get("cookies") or {}
+                    if sname and isinstance(cdict, dict) and cdict:
+                        state.blackboard.upsert_auth_session(
+                            AuthSessionRecord(
+                                session_name=sname,
+                                role_hint=str(sess.get("role_hint", "")),
+                                cookies={str(k): str(v) for k, v in cdict.items()},
+                                origin_url=str(sess.get("origin_url") or challenge.target_url or ""),
+                                notes=str(sess.get("notes") or f"worker:{obs.intent_id}"),
+                                generation=state.instance_generation,
+                            )
                         )
                 for fl in obs.candidate_flags:
                     if fl and fl not in state.blackboard.discovered_flags:

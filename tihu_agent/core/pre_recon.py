@@ -1,0 +1,432 @@
+"""Deterministic 0-token HTTP pre-reconnaissance engine (runs before Phase 1 Bootstrap)."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import re
+import time
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Any
+from urllib.parse import urljoin, urlsplit
+
+import httpx
+from pydantic import BaseModel, Field
+
+PRE_RECON_PATHS: tuple[str, ...] = (
+    "/",
+    "/robots.txt",
+    "/sitemap.xml",
+    "/.git/HEAD",
+    "/.env",
+    "/swagger.json",
+    "/openapi.json",
+    "/login",
+    "/register",
+    "/admin",
+    "/api",
+    "/graphql",
+)
+
+_CANDIDATE_FLAG_RE = re.compile(
+    r"(?i)\b(?:flag|ctf|xben|tsec)\{[A-Za-z0-9_!@#$%^&*()\-+=.:/?~]{4,120}\}"
+)
+_PLACEHOLDER_FLAG_INNER_RE = re.compile(
+    r"(?i)^(?:\.\.\.|example|test|dummy|placeholder|your_flag(?:_here)?|xxxx+|flag|sample|demo|redacted)$"
+)
+_EXAMPLE_PREFIX_RE = re.compile(
+    r"(?i)(?:example|sample|dummy|placeholder|fake|template|示例|伪造|占位)\s*[:=]\s*$"
+)
+_HTML_COMMENT_RE = re.compile(r"<!--(.*?)-->", re.DOTALL)
+_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+_JS_ROUTE_RE = re.compile(r"""["'](/[a-zA-Z0-9_./:-]{2,80})["']""")
+_JS_HINT_COMMENT_RE = re.compile(
+    r"(?://([^\n]{4,120})|/\*(.{4,160}?)\*/)",
+    re.DOTALL,
+)
+_JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{4,}")
+_BASE64_SERIAL_RE = re.compile(r"(?:^O:[0-9]+:|rO0AB|Tz[A-Za-z0-9]|^(?:[A-Za-z0-9+/]{4}){3,}(?:==|=)$)")
+
+
+def is_placeholder_flag_string(flag_str: str, context_before: str = "") -> bool:
+    """Return True when a flag candidate is a placeholder or preceded by example/fake marker."""
+    clean = flag_str.strip()
+    if not clean or "{" not in clean or not clean.endswith("}"):
+        return True
+    inner = clean.split("{", 1)[1][:-1].strip()
+    if _PLACEHOLDER_FLAG_INNER_RE.match(inner):
+        return True
+    if context_before and _EXAMPLE_PREFIX_RE.search(context_before[-60:]):
+        return True
+    return False
+
+
+def extract_non_placeholder_flags(text: str) -> list[tuple[str, str]]:
+    """Extract (flag_str, surrounding_snippet) pairs excluding placeholder/template flags."""
+    hits: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for match in _CANDIDATE_FLAG_RE.finditer(text):
+        flag_val = match.group(0).strip()
+        if flag_val in seen:
+            continue
+        start = match.start()
+        before = text[max(0, start - 64) : start]
+        if is_placeholder_flag_string(flag_val, before):
+            continue
+        seen.add(flag_val)
+        snippet = text[max(0, start - 60) : min(len(text), match.end() + 60)].strip()
+        hits.append((flag_val, snippet[:220]))
+    return hits
+
+
+class _HtmlFormScriptParser(HTMLParser):
+    """Fast stdlib HTML extractor for forms, inputs, and same-origin script URLs."""
+
+    def __init__(self, page_path: str) -> None:
+        super().__init__(convert_charrefs=True)
+        self.page_path = page_path
+        self.forms: list[dict[str, Any]] = []
+        self.scripts: list[str] = []
+        self._current_form: dict[str, Any] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs if k}
+        if t == "form":
+            self._current_form = {
+                "page_path": self.page_path,
+                "action": attr_map.get("action", ""),
+                "method": (attr_map.get("method", "GET") or "GET").upper(),
+                "inputs": [],
+            }
+        elif t in ("input", "textarea", "select") and self._current_form is not None:
+            name = attr_map.get("name", "").strip()
+            if name:
+                self._current_form["inputs"].append(
+                    {
+                        "name": name,
+                        "type": attr_map.get("type", "text" if t == "input" else t).lower(),
+                    }
+                )
+        elif t == "script":
+            src = attr_map.get("src", "").strip()
+            if src and src not in self.scripts:
+                self.scripts.append(src)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "form" and self._current_form is not None:
+            self.forms.append(self._current_form)
+            self._current_form = None
+
+
+class PreReconEndpoint(BaseModel):
+    path: str
+    url: str
+    status_code: int
+    content_length: int
+    content_type: str = ""
+    title: str = ""
+    server: str = ""
+    powered_by: str = ""
+    redirects_to: str = ""
+
+
+class PreReconForm(BaseModel):
+    page_path: str
+    action: str = ""
+    method: str = "GET"
+    inputs: list[dict[str, str]] = Field(default_factory=list)
+
+
+class PreReconCookie(BaseModel):
+    name: str
+    value_preview: str = ""
+    attributes: str = ""
+    has_jwt: bool = False
+    has_base64: bool = False
+
+
+class PreReconFlagHit(BaseModel):
+    flag: str
+    source_url: str
+    snippet: str = ""
+
+
+class PreReconReport(BaseModel):
+    """Structured zero-token HTTP pre-reconnaissance result."""
+
+    target_url: str
+    executed: bool = True
+    elapsed_sec: float = 0.0
+    endpoints: list[PreReconEndpoint] = Field(default_factory=list)
+    forms: list[PreReconForm] = Field(default_factory=list)
+    cookies: list[PreReconCookie] = Field(default_factory=list)
+    js_files: list[str] = Field(default_factory=list)
+    js_routes: list[str] = Field(default_factory=list)
+    js_comments: list[str] = Field(default_factory=list)
+    html_comments: list[str] = Field(default_factory=list)
+    tech_headers: dict[str, str] = Field(default_factory=dict)
+    candidate_flags: list[PreReconFlagHit] = Field(default_factory=list)
+    raw_dump: str = ""
+
+    def to_compact_chinese_facts(self) -> list[tuple[str, str]]:
+        """Generate high-density Chinese verified facts for Blackboard seeding."""
+        facts: list[tuple[str, str]] = []
+        if self.tech_headers:
+            hdr_txt = ", ".join(f"{k}={v}" for k, v in self.tech_headers.items())
+            facts.append((f"预扫指纹: {hdr_txt[:140]}", f"pre_recon 响应头采集 ({self.elapsed_sec:.2f}s)"))
+        alive = [
+            f"{e.path}({e.status_code}/{e.content_length}B)"
+            for e in self.endpoints
+            if e.status_code not in (404, 410)
+        ]
+        if alive:
+            facts.append((f"预扫可达端点: {', '.join(alive[:10])}", f"0-Token 并发探测 {len(self.endpoints)} 路由"))
+        if self.forms:
+            f_desc = "; ".join(
+                f"{fm.method} {fm.action or fm.page_path}[{','.join(i.get('name', '') for i in fm.inputs[:6])}]"
+                for fm in self.forms[:5]
+            )
+            facts.append((f"预扫表单入口: {f_desc[:180]}", "HTML 表单静态解析"))
+        if self.cookies:
+            c_desc = ", ".join(
+                f"{c.name}"
+                + ("(JWT)" if c.has_jwt else "(B64)" if c.has_base64 else "")
+                for c in self.cookies[:6]
+            )
+            facts.append((f"预扫 Set-Cookie: {c_desc}", "响应头 Cookie 特征识别"))
+        if self.js_routes:
+            facts.append((f"预扫 JS 暴露路由: {', '.join(self.js_routes[:12])}", "同源脚本静态抽取"))
+        if self.html_comments:
+            facts.append((f"预扫 HTML 注释: {' | '.join(self.html_comments[:4])[:180]}", "页面注释提取"))
+        if self.js_comments:
+            facts.append((f"预扫 JS 注释线索: {' | '.join(self.js_comments[:3])[:180]}", "脚本注释提取"))
+        return facts
+
+
+def _inspect_cookie_header(raw_header: str) -> PreReconCookie | None:
+    parts = [p.strip() for p in raw_header.split(";") if p.strip()]
+    if not parts or "=" not in parts[0]:
+        return None
+    name, val = parts[0].split("=", 1)
+    name = name.strip()
+    val = val.strip()
+    if not name:
+        return None
+    attrs = "; ".join(parts[1:4])
+    decoded_preview = val
+    has_jwt = bool(_JWT_RE.search(val))
+    has_b64 = bool(_BASE64_SERIAL_RE.search(val))
+    if not has_b64 and len(val) >= 12 and re.fullmatch(r"[A-Za-z0-9+/=_-]+", val):
+        try:
+            padded = val + "=" * ((4 - len(val) % 4) % 4)
+            raw_b = base64.b64decode(padded, validate=True)
+            if raw_b and (b"{" in raw_b or b"O:" in raw_b or b"admin" in raw_b.lower()):
+                has_b64 = True
+        except Exception:
+            pass
+    return PreReconCookie(
+        name=name,
+        value_preview=decoded_preview[:48],
+        attributes=attrs[:80],
+        has_jwt=has_jwt,
+        has_base64=has_b64,
+    )
+
+
+async def run_http_pre_recon(
+    target_url: str,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+    timeout_sec: float = 6.0,
+) -> PreReconReport:
+    """Run fast bounded 0-token HTTP pre-reconnaissance and return structured PreReconReport."""
+    url_s = str(target_url or "").strip()
+    if not url_s.startswith(("http://", "https://")):
+        return PreReconReport(target_url=url_s, executed=False)
+
+    parsed_base = urlsplit(url_s)
+    host_l = (parsed_base.hostname or "").lower()
+    if transport is None and (host_l == "mock.local" or host_l.endswith(".mock.local")):
+        return PreReconReport(target_url=url_s, executed=False)
+
+    total_budget = max(0.5, min(float(timeout_sec), 6.0))
+    per_req_timeout = min(2.5, total_budget)
+    origin = f"{parsed_base.scheme}://{parsed_base.netloc}"
+    t0 = time.monotonic()
+
+    report = PreReconReport(target_url=url_s, executed=True)
+    raw_lines: list[str] = [f"# Pre-Recon Dump: {url_s}"]
+    seen_cookies: set[str] = set()
+    seen_routes: set[str] = set()
+    seen_html_comments: set[str] = set()
+    seen_js_comments: set[str] = set()
+    seen_flags: set[str] = set()
+    same_origin_scripts: list[str] = []
+    sem = asyncio.Semaphore(6)
+
+    async def _fetch(client: httpx.AsyncClient, path_or_url: str) -> tuple[str, httpx.Response | None]:
+        full = path_or_url if path_or_url.startswith(("http://", "https://")) else urljoin(origin + "/", path_or_url.lstrip("/"))
+        async with sem:
+            try:
+                rem = total_budget - (time.monotonic() - t0)
+                if rem <= 0.2:
+                    return full, None
+                resp = await client.get(full, timeout=min(per_req_timeout, rem))
+                return full, resp
+            except Exception:
+                return full, None
+
+    try:
+        async with httpx.AsyncClient(
+            follow_redirects=False,
+            verify=False,
+            timeout=per_req_timeout,
+            transport=transport,
+        ) as client:
+            async def _run_all() -> None:
+                tasks = [_fetch(client, p) for p in PRE_RECON_PATHS]
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+
+                for path, item in zip(PRE_RECON_PATHS, results):
+                    if isinstance(item, BaseException) or item is None:
+                        continue
+                    full_u, resp = item
+                    if resp is None:
+                        continue
+
+                    body_bytes = resp.content[:131072]
+                    body_text = body_bytes.decode(resp.encoding or "utf-8", errors="replace")
+                    ctype = resp.headers.get("content-type", "")
+                    server = resp.headers.get("server", "")
+                    powered = resp.headers.get("x-powered-by", "")
+                    loc = resp.headers.get("location", "")
+                    title_m = _TITLE_RE.search(body_text[:16384]) if "html" in ctype.lower() or "<html" in body_text[:200].lower() else None
+                    title = re.sub(r"\s+", " ", title_m.group(1)).strip()[:80] if title_m else ""
+
+                    if server and "Server" not in report.tech_headers:
+                        report.tech_headers["Server"] = server[:80]
+                    if powered and "X-Powered-By" not in report.tech_headers:
+                        report.tech_headers["X-Powered-By"] = powered[:80]
+
+                    report.endpoints.append(
+                        PreReconEndpoint(
+                            path=path,
+                            url=full_u,
+                            status_code=resp.status_code,
+                            content_length=len(resp.content),
+                            content_type=ctype[:80],
+                            title=title,
+                            server=server[:80],
+                            powered_by=powered[:80],
+                            redirects_to=loc[:120],
+                        )
+                    )
+                    raw_lines.append(
+                        f"\n## {path} -> HTTP {resp.status_code} ({len(resp.content)}B) {ctype}\n{body_text[:4000]}"
+                    )
+
+                    # Set-Cookie analysis
+                    for raw_sc in resp.headers.get_list("set-cookie"):
+                        parsed_c = _inspect_cookie_header(raw_sc)
+                        if parsed_c is not None and parsed_c.name not in seen_cookies:
+                            seen_cookies.add(parsed_c.name)
+                            report.cookies.append(parsed_c)
+
+                    # Flag scan
+                    for fl_val, snip in extract_non_placeholder_flags(body_text):
+                        if fl_val not in seen_flags:
+                            seen_flags.add(fl_val)
+                            report.candidate_flags.append(
+                                PreReconFlagHit(flag=fl_val, source_url=full_u, snippet=snip)
+                            )
+
+                    # Parse HTML forms, comments, and same-origin scripts on non-404 pages
+                    if resp.status_code < 400 or resp.status_code in (401, 403):
+                        if "html" in ctype.lower() or "<form" in body_text.lower() or "<script" in body_text.lower():
+                            parser = _HtmlFormScriptParser(path)
+                            try:
+                                parser.feed(body_text)
+                            except Exception:
+                                pass
+                            for fm in parser.forms[:12]:
+                                report.forms.append(PreReconForm.model_validate(fm))
+                            for src in parser.scripts:
+                                abs_js = urljoin(full_u, src)
+                                js_parsed = urlsplit(abs_js)
+                                if js_parsed.netloc == parsed_base.netloc and abs_js not in same_origin_scripts:
+                                    same_origin_scripts.append(abs_js)
+
+                            for cm in _HTML_COMMENT_RE.findall(body_text):
+                                cleaned = re.sub(r"\s+", " ", cm).strip()
+                                if cleaned and len(cleaned) >= 4 and cleaned not in seen_html_comments and len(report.html_comments) < 10:
+                                    seen_html_comments.add(cleaned)
+                                    report.html_comments.append(cleaned[:140])
+
+                # Fetch up to 6 same-origin JS files concurrently within remaining time budget
+                if same_origin_scripts and (total_budget - (time.monotonic() - t0)) > 0.3:
+                    report.js_files = same_origin_scripts[:6]
+                    js_res = await asyncio.gather(
+                        *(_fetch(client, j) for j in report.js_files),
+                        return_exceptions=True,
+                    )
+                    for item in js_res:
+                        if isinstance(item, BaseException) or item is None:
+                            continue
+                        js_url, js_resp = item
+                        if js_resp is None or js_resp.status_code >= 400:
+                            continue
+                        js_txt = js_resp.content[:131072].decode(js_resp.encoding or "utf-8", errors="replace")
+                        raw_lines.append(f"\n## JS {js_url} -> HTTP {js_resp.status_code}\n{js_txt[:4000]}")
+                        for r_match in _JS_ROUTE_RE.findall(js_txt):
+                            if (
+                                not r_match.startswith("//")
+                                and not r_match.endswith((".png", ".jpg", ".css", ".svg", ".woff", ".woff2"))
+                                and r_match not in seen_routes
+                                and len(report.js_routes) < 30
+                            ):
+                                seen_routes.add(r_match)
+                                report.js_routes.append(r_match)
+                        for c1, c2 in _JS_HINT_COMMENT_RE.findall(js_txt):
+                            raw_c = re.sub(r"\s+", " ", (c1 or c2)).strip()
+                            if (
+                                raw_c
+                                and any(k in raw_c.lower() for k in ("api", "admin", "todo", "debug", "flag", "secret", "auth", "token", "key", "bypass"))
+                                and raw_c not in seen_js_comments
+                                and len(report.js_comments) < 8
+                            ):
+                                seen_js_comments.add(raw_c)
+                                report.js_comments.append(raw_c[:140])
+                        for fl_val, snip in extract_non_placeholder_flags(js_txt):
+                            if fl_val not in seen_flags:
+                                seen_flags.add(fl_val)
+                                report.candidate_flags.append(
+                                    PreReconFlagHit(flag=fl_val, source_url=js_url, snippet=snip)
+                                )
+
+            await asyncio.wait_for(_run_all(), timeout=total_budget + 0.5)
+    except asyncio.TimeoutError:
+        pass
+    except Exception:
+        pass
+
+    report.elapsed_sec = round(time.monotonic() - t0, 3)
+    report.raw_dump = "\n".join(raw_lines)
+    return report
+
+
+def persist_pre_recon_log(report: PreReconReport, log_dir: Path | None, challenge_id: str) -> str | None:
+    """Persist full pre_recon output to logs_dir so Blackboard facts & flag verifier hold genuine log refs."""
+    if log_dir is None or not report.raw_dump:
+        return None
+    try:
+        out_dir = Path(log_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        safe_cid = re.sub(r"[^A-Za-z0-9_.-]+", "_", challenge_id)[:48] or "chal"
+        log_path = out_dir / f"pre_recon_{safe_cid}.log"
+        log_path.write_text(report.raw_dump, encoding="utf-8")
+        return str(log_path)
+    except OSError:
+        return None

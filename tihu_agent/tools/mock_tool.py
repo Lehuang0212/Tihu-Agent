@@ -12,26 +12,17 @@ class MockTool(BaseTool):
     """Deterministic local mock tool simulating target probing, huge logs, and errors."""
 
     name = "mock_probe"
-    description = (
-        "Local mock probe tool for Milestone 1 verification. Supports actions: "
-        "'inspect', 'probe', 'huge_output', 'simulate_error', 'exploit'."
-    )
+    description = "Local mock probe tool: 'inspect', 'probe', 'huge_output', 'simulate_error', 'exploit'."
     parameters_schema = {
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
                 "enum": ["inspect", "probe", "huge_output", "simulate_error", "exploit"],
-                "description": "Action to perform against the mock target.",
+                "description": "Action.",
             },
-            "target": {
-                "type": "string",
-                "description": "Target identifier or endpoint path.",
-            },
-            "payload": {
-                "type": "string",
-                "description": "Optional probe or exploit payload.",
-            },
+            "target": {"type": "string", "description": "Target path/id."},
+            "payload": {"type": "string", "description": "Optional payload."},
         },
         "required": ["action"],
         "additionalProperties": False,

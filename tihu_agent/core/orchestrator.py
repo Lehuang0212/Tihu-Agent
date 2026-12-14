@@ -131,6 +131,10 @@ class Orchestrator:
             "coverage_round_sec": settings.budget.coverage_round_sec,
             "coverage_continue_on_signal": settings.budget.coverage_continue_on_signal,
             "coverage_max_rounds_if_promising": settings.budget.coverage_max_rounds_if_promising,
+            "pro_takeover_max_steps": settings.budget.pro_takeover_max_steps,
+            "pro_takeover_stagnant_trigger": settings.budget.pro_takeover_stagnant_trigger,
+            "pro_takeover_min_points": settings.budget.pro_takeover_min_points,
+            "pro_takeover_max_per_challenge": settings.budget.pro_takeover_max_per_challenge,
             "offpeak_mode": settings.offpeak_mode,
             "hint_mode": settings.hint_mode,
             "enable_docs_search": settings.enable_docs_search,
@@ -333,30 +337,240 @@ class Orchestrator:
         )
 
     async def run(self, *, max_cycles: int | None = None) -> OrchestratorState:
-        """Execute multi-challenge 3-stage scheduling cycles with controlled async concurrency."""
+        """Execute continuous sliding async worker pool with 3-stage real-clock pacing."""
         self.save_global_state()
         state_lock = asyncio.Lock()
 
-        cycle = 0
+        dispatch_seq = 0
         should_stop = False
         stop_reason: str | None = None
         effective_concurrency = max(1, int(self.settings.budget.max_concurrent_challenges))
         self.state.effective_concurrency = effective_concurrency
 
-        try:
-            while not should_stop and (max_cycles is None or cycle < max_cycles):
-                cycle += 1
-                cycle_t0 = time.monotonic()
-                prev_session_elapsed = self.state.budget.session_elapsed_sec
+        active_tasks: dict[asyncio.Task[None], str] = {}
+        active_cids: set[str] = set()
+        challenges: list[ChallengeSpec] = []
+        need_catalog_refresh = True
+        logged_loaded = False
+        last_wall_tick = time.monotonic()
 
-                try:
-                    can_global, global_reason = self.state.budget.can_continue_global(self.settings.budget)
-                    if not can_global:
-                        stop_reason = global_reason
-                        self.logger.log_event("orchestrator_stop", data={"reason": global_reason})
+        async def _execute_target(
+            target: ChallengeSpec,
+            *,
+            cycle_seq: int,
+            slot_phase: SchedulePhase,
+            slot_stage: MacroStage,
+        ) -> None:
+            nonlocal effective_concurrency, should_stop, stop_reason
+            cid = target.challenge_id
+            cov = self.state.manifest.task_coverage[cid]
+
+            def _lifecycle_cb(ev_type: str, ok: bool) -> None:
+                now_ts = datetime.now(timezone.utc).isoformat()
+                if ev_type == "started_confirmed" and ok:
+                    cov.confirmed_start_count += 1
+                    if cov.first_start is None:
+                        cov.first_start = now_ts
+                elif ev_type == "closed":
+                    cov.close_requested_count += 1
+                    if ok:
+                        cov.close_confirmed_count += 1
+                        cov.close_confirmed = True
+                        cov.last_close = now_ts
+                    else:
+                        cov.close_confirmed = False
+
+            if self.settings.budget.solver_mode == "react":
+                slice_limit: int | None = (
+                    self.settings.budget.scouting_step_budget if slot_phase == "scouting" else None
+                )
+                max_dur: float | None = None
+                max_rounds: int | None = None
+            else:
+                max_dur = self._allocated_duration_for_stage(cov, slot_stage)
+                if slot_stage == "coverage":
+                    max_rounds = (
+                        self.settings.budget.coverage_max_rounds_if_promising
+                        if self.settings.budget.coverage_continue_on_signal
+                        else 1
+                    )
+                else:
+                    max_rounds = None
+                slice_limit = None
+
+            try:
+                outcome = await self.solver.solve_challenge(
+                    target,
+                    phase=slot_phase,
+                    max_steps_this_slice=slice_limit,
+                    max_duration_sec=max_dur,
+                    macro_stage=slot_stage,
+                    max_cairn_rounds=max_rounds,
+                    continue_on_signal=self.settings.budget.coverage_continue_on_signal,
+                    on_lifecycle_event=_lifecycle_cb,
+                )
+            except PlatformAPIError as exc:
+                if exc.status_code == 404 and exc.code == "task_not_found":
+                    async with state_lock:
+                        stop_reason = f"task_not_found: {exc.api_message}"
+                        self.logger.log_event("orchestrator_stop", data={"reason": stop_reason})
+                        cov.result_state = "terminal_failed"
+                        cov.absence_reason = stop_reason
                         should_stop = True
-                        continue
+                    return
 
+                is_slot_409 = self._is_concurrency_slot_limit_error(exc)
+                is_transient = exc.status_code in (409, 429, 500, 502, 503, 504)
+                async with state_lock:
+                    if is_slot_409 and effective_concurrency > 1:
+                        old_c = effective_concurrency
+                        effective_concurrency = max(1, effective_concurrency - 1)
+                        self.state.effective_concurrency = effective_concurrency
+                        self.logger.log_event(
+                            "concurrency_backoff",
+                            challenge_id=cid,
+                            data={
+                                "old_concurrency": old_c,
+                                "new_concurrency": effective_concurrency,
+                                "code": exc.code,
+                            },
+                        )
+                    self.logger.log_event(
+                        "challenge_error",
+                        challenge_id=cid,
+                        data={
+                            "status": exc.status_code,
+                            "code": exc.code,
+                            "transient": is_transient,
+                            "slot_limit_409": is_slot_409,
+                            "error": str(exc)[:240],
+                        },
+                    )
+                reg = getattr(self.adapter, "resource_registry", None)
+                run_id = getattr(self.adapter, "run_id", self.logger.run_id)
+                if reg is None or reg.get_active_for_task(run_id, cid) is not None:
+                    cov.close_requested_count += 1
+                    try:
+                        await self.adapter.close_challenge(cid)
+                        cov.close_confirmed_count += 1
+                        cov.close_confirmed = True
+                        cov.last_close = datetime.now(timezone.utc).isoformat()
+                    except Exception:
+                        cov.close_confirmed = False
+                async with state_lock:
+                    if is_slot_409:
+                        self.state.transient_cooldown_until_cycle[cid] = cycle_seq + 1
+                        cov.result_state = "transient_error"
+                        cov.absence_reason = f"409_slot_backoff ({exc.code})"
+                    else:
+                        self._record_challenge_exception(
+                            cid,
+                            cov=cov,
+                            cycle=cycle_seq,
+                            is_transient=is_transient,
+                            reason=f"tsecbench_{exc.status_code}_{exc.code}",
+                        )
+                    if self.state.current_challenge_id == cid:
+                        self.state.current_challenge_id = None
+                return
+            except asyncio.CancelledError:
+                async with state_lock:
+                    if cov.result_state == "running":
+                        cov.result_state = "paused"
+                        cov.absence_reason = stop_reason or "cancelled"
+                    if self.state.current_challenge_id == cid:
+                        self.state.current_challenge_id = None
+                raise
+            except Exception as exc:
+                is_transient = (
+                    isinstance(exc, LLMRouterError)
+                    and exc.error_category in ("timeout", "http_5xx", "rate_limit", "network_error")
+                ) or isinstance(exc, TimeoutError)
+                self.logger.log_event(
+                    "challenge_error",
+                    challenge_id=cid,
+                    data={
+                        "transient": is_transient,
+                        "error": f"{type(exc).__name__}: {str(exc)[:240]}",
+                        "trace": traceback.format_exc()[-400:],
+                    },
+                )
+                reg = getattr(self.adapter, "resource_registry", None)
+                run_id = getattr(self.adapter, "run_id", self.logger.run_id)
+                if reg is None or reg.get_active_for_task(run_id, cid) is not None:
+                    cov.close_requested_count += 1
+                    try:
+                        await self.adapter.close_challenge(cid)
+                        cov.close_confirmed_count += 1
+                        cov.close_confirmed = True
+                        cov.last_close = datetime.now(timezone.utc).isoformat()
+                    except Exception:
+                        cov.close_confirmed = False
+                async with state_lock:
+                    self._record_challenge_exception(
+                        cid,
+                        cov=cov,
+                        cycle=cycle_seq,
+                        is_transient=is_transient,
+                        reason=f"{type(exc).__name__}",
+                    )
+                    if self.state.current_challenge_id == cid:
+                        self.state.current_challenge_id = None
+                return
+            finally:
+                if hasattr(self.adapter, "mark_in_flight"):
+                    self.adapter.mark_in_flight(cid, False)  # type: ignore[attr-defined]
+
+            async with state_lock:
+                if outcome.solved:
+                    if cid not in self.state.solved_ids:
+                        self.state.solved_ids.append(cid)
+                    if cid in self.state.stalled_ids:
+                        self.state.stalled_ids.remove(cid)
+                    cov.result_state = "solved"
+                    cov.absence_reason = outcome.reason[:200]
+                elif outcome.status == "budget_paused":
+                    if cid not in self.state.budget_paused_ids:
+                        self.state.budget_paused_ids.append(cid)
+                    if cid not in self.state.stalled_ids:
+                        self.state.stalled_ids.append(cid)
+                    cov.result_state = "budget_paused"
+                    cov.absence_reason = outcome.reason
+                elif outcome.status == "circuit_broken":
+                    if cid not in self.state.circuit_broken_ids:
+                        self.state.circuit_broken_ids.append(cid)
+                    if cid not in self.state.stalled_ids:
+                        self.state.stalled_ids.append(cid)
+                    cov.result_state = "circuit_broken"
+                    cov.absence_reason = outcome.reason
+                else:
+                    if (slot_phase == "scouting" or slot_stage == "coverage") and cid not in self.state.scouted_ids:
+                        self.state.scouted_ids.append(cid)
+                    cov.result_state = "paused"
+                    cov.absence_reason = outcome.reason
+                if self.state.current_challenge_id == cid:
+                    self.state.current_challenge_id = None
+
+            await self._maybe_distill(target, outcome)
+
+        try:
+            while not should_stop:
+                now_mono = time.monotonic()
+                wall_delta = max(0.0, now_mono - last_wall_tick)
+                last_wall_tick = now_mono
+                self.state.budget.session_elapsed_sec = max(
+                    self.state.budget.session_elapsed_sec + wall_delta,
+                    self.state.budget.run_clock.elapsed_sec(),
+                )
+
+                can_global, global_reason = self.state.budget.can_continue_global(self.settings.budget)
+                if not can_global:
+                    stop_reason = global_reason
+                    self.logger.log_event("orchestrator_stop", data={"reason": global_reason})
+                    should_stop = True
+                    break
+
+                if need_catalog_refresh:
                     try:
                         challenges = await self.adapter.list_challenges()
                     except PlatformAPIError as exc:
@@ -364,312 +578,185 @@ class Orchestrator:
                             stop_reason = f"platform_list_failed ({exc.status_code} {exc.code}): {exc.api_message[:120]}"
                             self.logger.log_event("orchestrator_stop", data={"reason": stop_reason})
                             should_stop = True
-                            continue
+                            break
                         raise
+                    need_catalog_refresh = False
 
-                    self.state.manifest.assigned_count = len(challenges)
-                    for chal in challenges:
-                        cov = self.state.manifest.task_coverage.get(chal.challenge_id)
-                        if cov is None:
-                            cov = TaskCoverage(run_id=self.state.manifest.run_id, task_id=chal.challenge_id)
-                            self.state.manifest.task_coverage[chal.challenge_id] = cov
-                        if chal.solved:
-                            cov.result_state = "solved"
-                            if chal.challenge_id not in self.state.solved_ids:
-                                self.state.solved_ids.append(chal.challenge_id)
+                    async with state_lock:
+                        self.state.manifest.assigned_count = len(challenges)
+                        for chal in challenges:
+                            cov = self.state.manifest.task_coverage.get(chal.challenge_id)
+                            if cov is None:
+                                cov = TaskCoverage(run_id=self.state.manifest.run_id, task_id=chal.challenge_id)
+                                self.state.manifest.task_coverage[chal.challenge_id] = cov
+                            if chal.solved:
+                                cov.result_state = "solved"
+                                if chal.challenge_id not in self.state.solved_ids:
+                                    self.state.solved_ids.append(chal.challenge_id)
 
-                    unsolved_count = sum(1 for c in challenges if not c.solved)
-                    if cycle == 1:
-                        sample_keys = getattr(self.adapter, "last_sample_keys", None) or None
+                        if not logged_loaded:
+                            logged_loaded = True
+                            unsolved_count = sum(1 for c in challenges if not c.solved)
+                            sample_keys = getattr(self.adapter, "last_sample_keys", None) or None
+                            self.logger.log_event(
+                                "challenges_loaded",
+                                data={
+                                    "total": len(challenges),
+                                    "unsolved": unsolved_count,
+                                    "effective_concurrency": effective_concurrency,
+                                    "sample_keys": sample_keys,
+                                },
+                            )
+
+                if not challenges:
+                    stop_reason = "empty_challenge_catalog"
+                    self.logger.log_event("orchestrator_stop", data={"reason": stop_reason})
+                    should_stop = True
+                    break
+
+                # Continuous sliding fill: refill every open concurrency slot immediately
+                while (
+                    not should_stop
+                    and len(active_tasks) < effective_concurrency
+                    and (max_cycles is None or dispatch_seq < max_cycles)
+                ):
+                    can_global, global_reason = self.state.budget.can_continue_global(self.settings.budget)
+                    if not can_global:
+                        stop_reason = global_reason
+                        self.logger.log_event("orchestrator_stop", data={"reason": global_reason})
+                        should_stop = True
+                        break
+
+                    async with state_lock:
+                        phase = self.state.budget.current_phase(self.settings.budget)
+                        runnable_pool = [
+                            c
+                            for c in challenges
+                            if not c.solved
+                            and c.challenge_id not in self.state.solved_ids
+                            and c.challenge_id not in self.state.stalled_ids
+                        ]
+                        macro_stage = self._determine_macro_stage(runnable_pool) if runnable_pool else "coverage"
+                        ranked_all = self._rank_challenges(
+                            challenges,
+                            phase,
+                            set(self.state.stalled_ids),
+                            set(self.state.scouted_ids),
+                            set(self.state.solved_ids),
+                            macro_stage=macro_stage if self.settings.budget.solver_mode == "cairn" else None,
+                        )
+                        idle_ranked = [c for c in ranked_all if c.challenge_id not in active_cids]
+                        next_seq = dispatch_seq + 1
+                        ready = [
+                            c
+                            for c in idle_ranked
+                            if next_seq >= self.state.transient_cooldown_until_cycle.get(c.challenge_id, 0)
+                        ] or idle_ranked
+
+                        if not ready:
+                            break
+
+                        if effective_concurrency == 1 and self.state.current_challenge_id:
+                            for idx, cand in enumerate(ready):
+                                if cand.challenge_id == self.state.current_challenge_id and idx > 0:
+                                    ready.insert(0, ready.pop(idx))
+                                    break
+
+                        target = ready[0]
+                        dispatch_seq += 1
+                        cid = target.challenge_id
+                        active_cids.add(cid)
+                        cov = self.state.manifest.task_coverage[cid]
+                        cov.dispatch_count += 1
+                        cov.start_count += 1
+                        cov.result_state = "running"
+                        if effective_concurrency == 1:
+                            self.state.current_challenge_id = cid
+
                         self.logger.log_event(
-                            "challenges_loaded",
+                            "challenge_switch",
+                            challenge_id=cid,
                             data={
-                                "total": len(challenges),
-                                "unsolved": unsolved_count,
-                                "effective_concurrency": effective_concurrency,
-                                "sample_keys": sample_keys,
+                                "phase": phase,
+                                "macro_stage": macro_stage,
+                                "concurrency": effective_concurrency,
+                                "active_slots": len(active_cids),
+                                "difficulty": target.difficulty,
+                                "points": target.points,
                             },
                         )
+                        if hasattr(self.adapter, "mark_in_flight"):
+                            self.adapter.mark_in_flight(cid, True)  # type: ignore[attr-defined]
+                        self.save_global_state()
 
-                    if not challenges:
-                        stop_reason = "empty_challenge_catalog"
-                        self.logger.log_event("orchestrator_stop", data={"reason": stop_reason})
-                        should_stop = True
-                        continue
-
-                    phase = self.state.budget.current_phase(self.settings.budget)
-                    runnable_pool = [
-                        c
-                        for c in challenges
-                        if not c.solved
-                        and c.challenge_id not in self.state.solved_ids
-                        and c.challenge_id not in self.state.stalled_ids
-                    ]
-                    macro_stage = self._determine_macro_stage(runnable_pool) if runnable_pool else "coverage"
-                    ranked_all = self._rank_challenges(
-                        challenges,
-                        phase,
-                        set(self.state.stalled_ids),
-                        set(self.state.scouted_ids),
-                        set(self.state.solved_ids),
-                        macro_stage=macro_stage if self.settings.budget.solver_mode == "cairn" else None,
+                    task = asyncio.create_task(
+                        _execute_target(
+                            target,
+                            cycle_seq=dispatch_seq,
+                            slot_phase=phase,
+                            slot_stage=macro_stage,
+                        )
                     )
-                    ranked = [
-                        c
-                        for c in ranked_all
-                        if cycle >= self.state.transient_cooldown_until_cycle.get(c.challenge_id, 0)
-                    ] or ranked_all
+                    active_tasks[task] = cid
 
-                    if not ranked:
+                if should_stop:
+                    break
+
+                if not active_tasks:
+                    async with state_lock:
                         remaining_unsolved = [
-                            c for c in challenges
+                            c
+                            for c in challenges
                             if not c.solved and c.challenge_id not in self.state.solved_ids
                         ]
-                        if not remaining_unsolved:
-                            stop_reason = "all_challenges_solved"
-                            self.logger.log_event("all_challenges_solved", data={"solved": self.state.solved_ids})
-                        else:
-                            stop_reason = "all_remaining_challenges_stalled"
-                            self.logger.log_event(
-                                "orchestrator_stop",
-                                data={"reason": stop_reason, "stalled": self.state.stalled_ids},
-                            )
-                        should_stop = True
-                        continue
-
-                    # Preserve single-target resume semantics when concurrency == 1
-                    if effective_concurrency == 1 and self.state.current_challenge_id:
-                        for idx, cand in enumerate(ranked):
-                            if cand.challenge_id == self.state.current_challenge_id and idx > 0:
-                                ranked.insert(0, ranked.pop(idx))
-                                break
-
-                    batch = ranked[:effective_concurrency]
-                    sem = asyncio.Semaphore(effective_concurrency)
-
-                    async def _execute_target(target: ChallengeSpec) -> None:
-                        nonlocal effective_concurrency, should_stop, stop_reason
-                        async with sem:
-                            async with state_lock:
-                                cov = self.state.manifest.task_coverage[target.challenge_id]
-                                cov.dispatch_count += 1
-                                cov.start_count += 1
-                                cov.result_state = "running"
-                                if effective_concurrency == 1:
-                                    self.state.current_challenge_id = target.challenge_id
-
-                                self.logger.log_event(
-                                    "challenge_switch",
-                                    challenge_id=target.challenge_id,
-                                    data={
-                                        "phase": phase,
-                                        "macro_stage": macro_stage,
-                                        "concurrency": effective_concurrency,
-                                        "difficulty": target.difficulty,
-                                        "points": target.points,
-                                    },
-                                )
-                                if hasattr(self.adapter, "mark_in_flight"):
-                                    self.adapter.mark_in_flight(target.challenge_id, True)  # type: ignore[attr-defined]
-                                self.save_global_state()
-
-                            def _lifecycle_cb(ev_type: str, ok: bool) -> None:
-                                now_ts = datetime.now(timezone.utc).isoformat()
-                                if ev_type == "started_confirmed" and ok:
-                                    cov.confirmed_start_count += 1
-                                    if cov.first_start is None:
-                                        cov.first_start = now_ts
-                                elif ev_type == "closed":
-                                    cov.close_requested_count += 1
-                                    if ok:
-                                        cov.close_confirmed_count += 1
-                                        cov.close_confirmed = True
-                                        cov.last_close = now_ts
-                                    else:
-                                        cov.close_confirmed = False
-
-                            if self.settings.budget.solver_mode == "react":
-                                slice_limit: int | None = (
-                                    self.settings.budget.scouting_step_budget if phase == "scouting" else None
-                                )
-                                max_dur: float | None = None
-                                max_rounds: int | None = None
-                            else:
-                                max_dur = self._allocated_duration_for_stage(cov, macro_stage)
-                                if macro_stage == "coverage":
-                                    max_rounds = (
-                                        self.settings.budget.coverage_max_rounds_if_promising
-                                        if self.settings.budget.coverage_continue_on_signal
-                                        else 1
-                                    )
-                                else:
-                                    max_rounds = None
-                                slice_limit = None
-
-                            try:
-                                outcome = await self.solver.solve_challenge(
-                                    target,
-                                    phase=phase,
-                                    max_steps_this_slice=slice_limit,
-                                    max_duration_sec=max_dur,
-                                    macro_stage=macro_stage,
-                                    max_cairn_rounds=max_rounds,
-                                    continue_on_signal=self.settings.budget.coverage_continue_on_signal,
-                                    on_lifecycle_event=_lifecycle_cb,
-                                )
-                            except PlatformAPIError as exc:
-                                if exc.status_code == 404 and exc.code == "task_not_found":
-                                    async with state_lock:
-                                        stop_reason = f"task_not_found: {exc.api_message}"
-                                        self.logger.log_event("orchestrator_stop", data={"reason": stop_reason})
-                                        cov.result_state = "terminal_failed"
-                                        cov.absence_reason = stop_reason
-                                        should_stop = True
-                                    return
-
-                                is_slot_409 = self._is_concurrency_slot_limit_error(exc)
-                                is_transient = exc.status_code in (409, 429, 500, 502, 503, 504)
-                                async with state_lock:
-                                    if is_slot_409 and effective_concurrency > 1:
-                                        old_c = effective_concurrency
-                                        effective_concurrency = max(1, effective_concurrency - 1)
-                                        self.state.effective_concurrency = effective_concurrency
-                                        self.logger.log_event(
-                                            "concurrency_backoff",
-                                            challenge_id=target.challenge_id,
-                                            data={
-                                                "old_concurrency": old_c,
-                                                "new_concurrency": effective_concurrency,
-                                                "code": exc.code,
-                                            },
-                                        )
-                                    self.logger.log_event(
-                                        "challenge_error",
-                                        challenge_id=target.challenge_id,
-                                        data={
-                                            "status": exc.status_code,
-                                            "code": exc.code,
-                                            "transient": is_transient,
-                                            "slot_limit_409": is_slot_409,
-                                            "error": str(exc)[:240],
-                                        },
-                                    )
-                                # Close ONLY if this run holds an active owned slot for target
-                                reg = getattr(self.adapter, "resource_registry", None)
-                                run_id = getattr(self.adapter, "run_id", self.logger.run_id)
-                                if reg is None or reg.get_active_for_task(run_id, target.challenge_id) is not None:
-                                    cov.close_requested_count += 1
-                                    try:
-                                        await self.adapter.close_challenge(target.challenge_id)
-                                        cov.close_confirmed_count += 1
-                                        cov.close_confirmed = True
-                                        cov.last_close = datetime.now(timezone.utc).isoformat()
-                                    except Exception:
-                                        cov.close_confirmed = False
-                                async with state_lock:
-                                    if is_slot_409:
-                                        self.state.transient_cooldown_until_cycle[target.challenge_id] = cycle + 1
-                                        cov.result_state = "transient_error"
-                                        cov.absence_reason = f"409_slot_backoff ({exc.code})"
-                                    else:
-                                        self._record_challenge_exception(
-                                            target.challenge_id,
-                                            cov=cov,
-                                            cycle=cycle,
-                                            is_transient=is_transient,
-                                            reason=f"tsecbench_{exc.status_code}_{exc.code}",
-                                        )
-                                    if self.state.current_challenge_id == target.challenge_id:
-                                        self.state.current_challenge_id = None
-                                return
-                            except Exception as exc:
-                                is_transient = (
-                                    isinstance(exc, LLMRouterError)
-                                    and exc.error_category in ("timeout", "http_5xx", "rate_limit", "network_error")
-                                ) or isinstance(exc, TimeoutError)
-                                self.logger.log_event(
-                                    "challenge_error",
-                                    challenge_id=target.challenge_id,
-                                    data={
-                                        "transient": is_transient,
-                                        "error": f"{type(exc).__name__}: {str(exc)[:240]}",
-                                        "trace": traceback.format_exc()[-400:],
-                                    },
-                                )
-                                reg = getattr(self.adapter, "resource_registry", None)
-                                run_id = getattr(self.adapter, "run_id", self.logger.run_id)
-                                if reg is None or reg.get_active_for_task(run_id, target.challenge_id) is not None:
-                                    cov.close_requested_count += 1
-                                    try:
-                                        await self.adapter.close_challenge(target.challenge_id)
-                                        cov.close_confirmed_count += 1
-                                        cov.close_confirmed = True
-                                        cov.last_close = datetime.now(timezone.utc).isoformat()
-                                    except Exception:
-                                        cov.close_confirmed = False
-                                async with state_lock:
-                                    self._record_challenge_exception(
-                                        target.challenge_id,
-                                        cov=cov,
-                                        cycle=cycle,
-                                        is_transient=is_transient,
-                                        reason=f"{type(exc).__name__}",
-                                    )
-                                    if self.state.current_challenge_id == target.challenge_id:
-                                        self.state.current_challenge_id = None
-                                return
-                            finally:
-                                if hasattr(self.adapter, "mark_in_flight"):
-                                    self.adapter.mark_in_flight(target.challenge_id, False)  # type: ignore[attr-defined]
-
-                            async with state_lock:
-                                if outcome.solved:
-                                    if target.challenge_id not in self.state.solved_ids:
-                                        self.state.solved_ids.append(target.challenge_id)
-                                    if target.challenge_id in self.state.stalled_ids:
-                                        self.state.stalled_ids.remove(target.challenge_id)
-                                    cov.result_state = "solved"
-                                    cov.absence_reason = outcome.reason[:200]
-                                elif outcome.status == "budget_paused":
-                                    if target.challenge_id not in self.state.budget_paused_ids:
-                                        self.state.budget_paused_ids.append(target.challenge_id)
-                                    if target.challenge_id not in self.state.stalled_ids:
-                                        self.state.stalled_ids.append(target.challenge_id)
-                                    cov.result_state = "budget_paused"
-                                    cov.absence_reason = outcome.reason
-                                elif outcome.status == "circuit_broken":
-                                    if target.challenge_id not in self.state.circuit_broken_ids:
-                                        self.state.circuit_broken_ids.append(target.challenge_id)
-                                    if target.challenge_id not in self.state.stalled_ids:
-                                        self.state.stalled_ids.append(target.challenge_id)
-                                    cov.result_state = "circuit_broken"
-                                    cov.absence_reason = outcome.reason
-                                else:
-                                    if (phase == "scouting" or macro_stage == "coverage") and target.challenge_id not in self.state.scouted_ids:
-                                        self.state.scouted_ids.append(target.challenge_id)
-                                    cov.result_state = "paused"
-                                    cov.absence_reason = outcome.reason
-                                if self.state.current_challenge_id == target.challenge_id:
-                                    self.state.current_challenge_id = None
-
-                            await self._maybe_distill(target, outcome)
-
-                    if len(batch) == 1:
-                        await _execute_target(batch[0])
+                        runnable_left = [
+                            c
+                            for c in remaining_unsolved
+                            if c.challenge_id not in self.state.stalled_ids
+                        ]
+                    if max_cycles is not None and dispatch_seq >= max_cycles and runnable_left:
+                        break
+                    if not remaining_unsolved:
+                        stop_reason = "all_challenges_solved"
+                        self.logger.log_event("all_challenges_solved", data={"solved": self.state.solved_ids})
+                    elif not runnable_left:
+                        stop_reason = "all_remaining_challenges_stalled"
+                        self.logger.log_event(
+                            "orchestrator_stop",
+                            data={"reason": stop_reason, "stalled": self.state.stalled_ids},
+                        )
                     else:
-                        await asyncio.gather(*(_execute_target(t) for t in batch))
-                finally:
-                    cycle_wall = time.monotonic() - cycle_t0
-                    self.state.budget.session_elapsed_sec = max(
-                        self.state.budget.session_elapsed_sec,
-                        self.state.budget.run_clock.elapsed_sec(),
-                        prev_session_elapsed + cycle_wall,
-                    )
-                    self.save_global_state()
+                        stop_reason = "no_runnable_challenges"
+                    should_stop = True
+                    break
+
+                done, _ = await asyncio.wait(
+                    list(active_tasks.keys()),
+                    timeout=1.0,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if done:
+                    for finished_task in done:
+                        done_cid = active_tasks.pop(finished_task, "")
+                        active_cids.discard(done_cid)
+                        try:
+                            await finished_task
+                        except asyncio.CancelledError:
+                            pass
+                    need_catalog_refresh = True
+                    async with state_lock:
+                        self.save_global_state()
         finally:
+            if active_tasks:
+                for pending_task in list(active_tasks.keys()):
+                    if not pending_task.done():
+                        pending_task.cancel()
+                await asyncio.gather(*active_tasks.keys(), return_exceptions=True)
+                active_tasks.clear()
+                active_cids.clear()
             await self._cleanup_owned_active_resources()
 
-        if stop_reason is None and max_cycles is not None and cycle >= max_cycles:
+        if stop_reason is None and max_cycles is not None and dispatch_seq >= max_cycles:
             stop_reason = f"max_cycles_reached ({max_cycles})"
         self.state.manifest.stop_reason = stop_reason
         self.state.manifest.record_complete = True

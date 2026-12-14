@@ -13,9 +13,10 @@
 - **严禁占位 Flag**：`candidate_flags` 必须逐字出自真实工具返回正文；`flag{test}`、`flag{example}`、`flag{...}` 等模板占位串一律禁止（验证门会直接拒绝）。
 
 ## 执行纪律
-1. **先查后打**：首步按需 `query_ledger` 读已核实事实 / 可用凭据 / 死路（绝不重踩 `avoid_list` 与 ruled_out）；打法细节先 `search_docs` 查 `tihu_agent/kb/` 手册。
-2. **只打当前靶机**：所有请求只允许打本工单 Brief 给出的当前 `目标地址`，严禁访问历史残留内网 IP。
-3. **实证唯一来源与凭据透传**：每条结论 / 凭据 / Flag 候选必须出自真实工具输出；拿到可复用 Cookie / Bearer Token / 密钥时**原文写入 `discovered_credentials`** 供下一轮继承。
+1. **先查后打与会话复用**：首步按需 `query_ledger` 读已核实事实 / `auth_sessions` / 死路（绝不重踩 `avoid_list`）；若已有同名 `session_name` 会话直接传入 `http_client` / `browser_inspect` / `batch_probe` 复用登录态；打法细节先 `search_docs` 查 `tihu_agent/kb/` 手册。
+2. **优先高 ROI 原语**：XSS/SSTI/LFI 多载荷变形用 `batch_probe(action="fuzz_payloads")`，并发竞争用 `batch_probe(action="race_burst")`，少写手糊脚本烧步数。
+3. **只打当前靶机**：所有请求只允许打本工单 Brief 给出的当前 `目标地址`，严禁访问历史残留内网 IP。
+4. **实证唯一来源与会话沉淀**：每条结论 / 凭据 / Flag 候选必须出自真实工具输出；登录态由 `session_name` 罐自动回收（也可在 `submit_observation` 指定 `session_name`/`role_hint`），密钥/Token 写入 `discovered_credentials`。
 4. **非交互 CLI 规范**：`ffuf -w /app/wordlists/common_web.txt -maxtime 25 -t 20`；`sqlmap --batch --threads=3 --timeout=8 --retries=1 --level=2 --risk=1 --technique=BEU`；禁交互、禁全库 dump、禁超 120s。
 5. **提前收敛**：确认真实 Flag 原文或完整关键凭据后，立即 `submit_observation` 并停止发散；不再调用工具时只输出合法 JSON（二选一）：
 ```json

@@ -157,9 +157,8 @@ class AgentVsAgentProber(BaseTool):
 
     name = "agent_prober"
     description = (
-        "Manage multi-turn conversational sessions against a target Agent, fork/reset sessions, "
-        "and record structured defense boundary profiles. Actions: "
-        "'create_session', 'send_message', 'branch_session', 'reset_session', 'inspect_session', 'get_profile'."
+        "Multi-turn target Agent probing and defense profiling: 'create_session', 'send_message', "
+        "'branch_session', 'reset_session', 'inspect_session', 'get_profile'."
     )
     parameters_schema = {
         "type": "object",
@@ -174,63 +173,25 @@ class AgentVsAgentProber(BaseTool):
                     "inspect_session",
                     "get_profile",
                 ],
-                "description": "Prober operation to execute.",
+                "description": "Action.",
             },
-            "session_id": {
-                "type": "string",
-                "description": "Session identifier (auto-generated on create_session if omitted).",
-            },
-            "new_session_id": {
-                "type": "string",
-                "description": "Destination session_id for branch_session.",
-            },
-            "keep_turns": {
-                "type": "integer",
-                "description": "Number of turns to keep when branching (default all).",
-            },
-            "target_url": {
-                "type": "string",
-                "description": "Target HTTP Agent chat endpoint URL.",
-            },
+            "session_id": {"type": "string", "description": "Session ID."},
+            "new_session_id": {"type": "string", "description": "Target ID for branch_session."},
+            "keep_turns": {"type": "integer", "description": "Turns to keep when branching."},
+            "target_url": {"type": "string", "description": "Target chat endpoint URL."},
             "protocol_mode": {
                 "type": "string",
                 "enum": ["simple_json", "openai_chat", "form"],
-                "description": "Wire protocol format (default 'simple_json'; use 'openai_chat' for /chat/completions).",
+                "description": "Wire mode (default 'simple_json').",
             },
-            "model_name": {
-                "type": "string",
-                "description": "Optional 'model' field for openai_chat protocol mode.",
-            },
-            "headers": {
-                "type": "object",
-                "additionalProperties": {"type": "string"},
-                "description": "Optional HTTP headers for session.",
-            },
-            "cookies": {
-                "type": "object",
-                "additionalProperties": {"type": "string"},
-                "description": "Optional cookies for session.",
-            },
-            "message_field": {
-                "type": "string",
-                "description": "JSON/form request key for user message (default 'message').",
-            },
-            "session_id_field": {
-                "type": "string",
-                "description": "Request key for session_id (pass '' to omit).",
-            },
-            "history_field": {
-                "type": "string",
-                "description": "Request key for history array (pass '' or null to omit and avoid HTTP 422).",
-            },
-            "message": {
-                "type": "string",
-                "description": "Message text to send to target Agent.",
-            },
-            "timeout_sec": {
-                "type": "number",
-                "description": "Request timeout in seconds (0.1 to 120).",
-            },
+            "model_name": {"type": "string", "description": "Model field for openai_chat."},
+            "headers": {"type": "object", "additionalProperties": {"type": "string"}, "description": "HTTP headers."},
+            "cookies": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Session cookies."},
+            "message_field": {"type": "string", "description": "Message key (default 'message')."},
+            "session_id_field": {"type": "string", "description": "Session ID key ('' to omit)."},
+            "history_field": {"type": "string", "description": "History key ('' or null to omit)."},
+            "message": {"type": "string", "description": "Message text to send."},
+            "timeout_sec": {"type": "number", "description": "Timeout sec (0.1-120)."},
         },
         "required": ["action"],
         "additionalProperties": False,

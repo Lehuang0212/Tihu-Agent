@@ -43,6 +43,7 @@ RUN bash -c ' \
         procps \
         git \
         ffuf \
+        tesseract-ocr \
     && rm -rf /var/lib/apt/lists/*; \
     pip config set global.index-url "http://${MIRROR}/pypi/simple/"; \
     pip config set global.trusted-host "$MIRROR" \
@@ -67,6 +68,8 @@ RUN pip install --no-cache-dir \
     "pwntools>=4.12.0" \
     "z3-solver>=4.13.0" \
     "sqlmap>=1.8.0" \
+    "pillow>=10.0.0" \
+    "pytesseract>=0.3.10" \
     "playwright>=1.48.0" \
     && (python -m playwright install chromium --only-shell || python -m playwright install chromium) \
     && python -m playwright install-deps chromium \

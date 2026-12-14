@@ -304,24 +304,14 @@ class SubagentTool(BaseTool):
 
     name = "run_subagent"
     default_timeout_sec = 120.0
-    description = (
-        "Delegate a focused, context-isolated audit or single-target verification sub-task "
-        "to a lightweight worker and receive only its concise conclusion."
-    )
+    description = "Run an isolated audit/verification sub-task and return a concise conclusion."
     parameters_schema = {
         "type": "object",
         "properties": {
-            "task": {"type": "string", "description": "Specific investigation task."},
-            "context": {"type": "string", "description": "Relevant file paths, URLs, or facts."},
-            "tier": {
-                "type": "string",
-                "enum": ["fast", "pro"],
-                "description": "Model tier for the subagent (default fast).",
-            },
-            "max_steps": {
-                "type": "integer",
-                "description": "Max steps for the subagent (1 to 12, default 6).",
-            },
+            "task": {"type": "string", "description": "Investigation task."},
+            "context": {"type": "string", "description": "Paths, URLs, or facts."},
+            "tier": {"type": "string", "enum": ["fast", "pro"], "description": "Model tier (default fast)."},
+            "max_steps": {"type": "integer", "description": "Max steps (1-12, default 6)."},
         },
         "required": ["task"],
         "additionalProperties": False,
@@ -412,6 +402,7 @@ class IntentObservation(BaseModel):
     new_surfaces: list[dict[str, str]] = Field(default_factory=list)
     ruled_out_paths: list[dict[str, str]] = Field(default_factory=list)
     candidate_flags: list[str] = Field(default_factory=list)
+    captured_sessions: list[dict[str, Any]] = Field(default_factory=list)
     evidence_refs: list[str] = Field(default_factory=list)
     observed_tool_snippets: list[str] = Field(default_factory=list)
     steps_used: int = 0
@@ -431,6 +422,8 @@ class _ObservationBuffer:
         self.new_surfaces: list[dict[str, str]] = []
         self.ruled_out_paths: list[dict[str, str]] = []
         self.candidate_flags: list[str] = []
+        self.session_name: str = ""
+        self.role_hint: str = ""
 
 
 _ACTIVE_OBS_BUF: contextvars.ContextVar[_ObservationBuffer | None] = contextvars.ContextVar(
@@ -443,14 +436,11 @@ class SubmitObservationTool(BaseTool):
 
     name = "submit_observation"
     default_timeout_sec = 5.0
-    description = (
-        "Report structured findings, verified credentials, new attack surfaces, ruled-out dead ends, "
-        "or candidate flags back to the main verifier and conclude this branch early."
-    )
+    description = "Report verified facts, credentials, surfaces, ruled-out paths, sessions, or candidate flags."
     parameters_schema = {
         "type": "object",
         "properties": {
-            "summary": {"type": "string", "description": "Concise factual summary of findings."},
+            "summary": {"type": "string", "description": "Concise Chinese factual summary."},
             "discovered_facts": {
                 "type": "array",
                 "items": {
@@ -463,6 +453,14 @@ class SubmitObservationTool(BaseTool):
                 },
             },
             "discovered_credentials": {"type": "array", "items": {"type": "string"}},
+            "session_name": {
+                "type": "string",
+                "description": "Active http/browser session_name to persist (optional).",
+            },
+            "role_hint": {
+                "type": "string",
+                "description": "Role label for saved session (e.g. admin, user).",
+            },
             "new_surfaces": {
                 "type": "array",
                 "items": {
@@ -533,6 +531,10 @@ class SubmitObservationTool(BaseTool):
             f_str = str(fl).strip()
             if f_str and f_str not in buf.candidate_flags:
                 buf.candidate_flags.append(f_str)
+        if kwargs.get("session_name"):
+            buf.session_name = str(kwargs["session_name"]).strip()
+        if kwargs.get("role_hint"):
+            buf.role_hint = str(kwargs["role_hint"]).strip()
         if buf.candidate_flags or buf.discovered_credentials:
             buf.should_stop_early = True
         return ToolResult(
@@ -590,6 +592,7 @@ class IntentWorker:
         cairn_round: int = 1,
         deadline_mono: float | None = None,
         log_dir: Path | None = None,
+        initial_sessions: dict[str, dict[str, str]] | None = None,
     ) -> IntentObservation:
         """Execute a bounded stateless exploration branch inside an isolated ContextVar scope."""
         max_steps_cap = max(1, min(int(ticket.max_steps), int(self.settings.budget.intent_worker_max_steps), 10))
@@ -648,9 +651,25 @@ class IntentWorker:
         pruned_for_error = False
         final_status: SubagentStatus = "completed"
         final_ok = True
+        captured_sessions: list[dict[str, Any]] = []
 
         try:
             with scoped_tool_context(worker_scope):
+                if initial_sessions:
+                    for t_name in self.registry.list_names():
+                        tobj = self.registry.get(t_name)
+                        if hasattr(tobj, "import_scoped_sessions") and callable(getattr(tobj, "import_scoped_sessions")):
+                            try:
+                                if t_name == "browser_inspect":
+                                    tobj.import_scoped_sessions(
+                                        worker_scope,
+                                        initial_sessions,
+                                        default_url=challenge.target_url or "",
+                                    )
+                                else:
+                                    tobj.import_scoped_sessions(worker_scope, initial_sessions)
+                            except Exception:
+                                pass
                 for step in range(1, max_steps_cap + 1):
                     if deadline_mono is not None and (deadline_mono - time.monotonic()) <= 1.5:
                         final_status = "timeout"
@@ -761,6 +780,10 @@ class IntentWorker:
                                 fl_s = str(fl).strip()
                                 if fl_s and fl_s not in obs_buf.candidate_flags:
                                     obs_buf.candidate_flags.append(fl_s)
+                            if parsed.get("session_name") and not obs_buf.session_name:
+                                obs_buf.session_name = str(parsed["session_name"]).strip()
+                            if parsed.get("role_hint") and not obs_buf.role_hint:
+                                obs_buf.role_hint = str(parsed["role_hint"]).strip()
                         elif not current_text and not obs_buf.submitted:
                             final_status = "inconclusive"
                             final_ok = False
@@ -861,6 +884,34 @@ class IntentWorker:
                     final_status = "inconclusive"
                     final_ok = bool(real_evidence_refs)
 
+                # Auto-harvest any new/updated non-empty cookie jars before leaving worker_scope
+                merged_exports: dict[str, dict[str, str]] = {}
+                for t_name in self.registry.list_names():
+                    tobj = self.registry.get(t_name)
+                    if hasattr(tobj, "export_scoped_sessions") and callable(getattr(tobj, "export_scoped_sessions")):
+                        try:
+                            exp = tobj.export_scoped_sessions(worker_scope)
+                            for s_k, c_dict in exp.items():
+                                if c_dict:
+                                    merged_exports.setdefault(s_k, {}).update(c_dict)
+                        except Exception:
+                            pass
+                seed_map = initial_sessions or {}
+                for s_k, c_dict in merged_exports.items():
+                    if not c_dict:
+                        continue
+                    if s_k in seed_map and seed_map[s_k] == c_dict and obs_buf.session_name != s_k:
+                        continue
+                    captured_sessions.append(
+                        {
+                            "session_name": s_k,
+                            "role_hint": obs_buf.role_hint if (not obs_buf.session_name or obs_buf.session_name == s_k) else "",
+                            "cookies": c_dict,
+                            "origin_url": challenge.target_url or "",
+                            "notes": f"worker:{ticket.intent_id}",
+                        }
+                    )
+
         except asyncio.CancelledError:
             final_status = "cancelled"
             final_ok = False
@@ -904,6 +955,7 @@ class IntentWorker:
             new_surfaces=obs_buf.new_surfaces,
             ruled_out_paths=obs_buf.ruled_out_paths,
             candidate_flags=obs_buf.candidate_flags,
+            captured_sessions=captured_sessions,
             evidence_refs=dedup_refs,
             observed_tool_snippets=tool_snippets[-10:],
             steps_used=steps_used,

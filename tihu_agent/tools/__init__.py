@@ -15,6 +15,7 @@ from tihu_agent.tools.base import (
     truncate_output,
 )
 from tihu_agent.tools.bash_tool import BashTool
+from tihu_agent.tools.batch_probe import BatchProbeTool
 from tihu_agent.tools.binary_tool import BinaryTool
 from tihu_agent.tools.browser_tool import BrowserTool
 from tihu_agent.tools.callback_listener import CallbackListenerTool
@@ -29,6 +30,7 @@ __all__ = [
     "AgentVsAgentProber",
     "BaseTool",
     "BashTool",
+    "BatchProbeTool",
     "BinaryTool",
     "BrowserTool",
     "CallbackListenerTool",

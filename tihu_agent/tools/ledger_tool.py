@@ -24,8 +24,7 @@ class LedgerQueryTool(BaseTool):
     name = "query_ledger"
     default_timeout_sec = 5.0
     description = (
-        "Read-only query of the current challenge's verified facts, candidate claims, "
-        "discovered attack surfaces, accepted flags, and ruled-out dead ends."
+        "Read-only query of current challenge's verified facts, candidates, attack surface, auth sessions, flags, and ruled-out paths."
     )
     parameters_schema = {
         "type": "object",
@@ -37,16 +36,14 @@ class LedgerQueryTool(BaseTool):
                     "verified_facts",
                     "candidates",
                     "attack_surface",
+                    "auth_sessions",
                     "ruled_out",
                     "flags",
                     "hypotheses",
                 ],
-                "description": "Ledger section to inspect (default 'all').",
+                "description": "Ledger section (default 'all').",
             },
-            "keyword": {
-                "type": "string",
-                "description": "Optional substring filter.",
-            },
+            "keyword": {"type": "string", "description": "Optional substring filter."},
         },
         "additionalProperties": False,
     }
@@ -129,6 +126,18 @@ class LedgerQueryTool(BaseTool):
                 lines.append(f"- `{n.node_id}` [{n.surface_type}] {n.target} 状态={n.status} {n.notes[:80]}")
             if not nodes:
                 lines.append("- （暂未测绘）")
+
+        if section in ("all", "auth_sessions"):
+            sessions = [
+                s for s in bb.auth_sessions.values()
+                if (s.cookies or s.headers) and _match(f"{s.session_name} {s.role_hint} {' '.join(s.cookies.keys())}")
+            ]
+            lines.append(f"\n已存认证会话（Auth Sessions, {len(sessions)}）：")
+            for s in sessions[:10]:
+                keys_s = ", ".join(list(s.cookies.keys())[:6]) or "(headers)"
+                lines.append(f"- `{s.session_name}` 角色={s.role_hint or '默认'} cookie键=[{keys_s}] gen={s.generation}")
+            if not sessions:
+                lines.append("- （无）")
 
         if section in ("all", "ruled_out"):
             dead = [r for r in bb.ruled_out if _match(f"{r.item} {r.reason}")]

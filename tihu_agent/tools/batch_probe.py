@@ -1,0 +1,542 @@
+"""High-ROI batch HTTP fuzzer and synchronized TOCTOU race-condition burst tool."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
+from uuid import uuid4
+
+import httpx
+
+from tihu_agent.core.pre_recon import extract_non_placeholder_flags
+from tihu_agent.tools.base import (
+    MAX_TOOL_SUMMARY_CHARS,
+    BaseTool,
+    ToolResult,
+    get_active_tool_scope,
+    truncate_output,
+)
+
+if TYPE_CHECKING:
+    from tihu_agent.tools.http_tool import HttpTool
+
+_MAX_PAYLOADS = 30
+_MAX_CONCURRENCY = 16
+_MAX_TOTAL_TIMEOUT_SEC = 30.0
+_DEFAULT_PER_REQ_TIMEOUT_SEC = 5.0
+_HINT_KEYWORDS = (
+    "sql",
+    "syntax",
+    "sqlite",
+    "mysql",
+    "postgres",
+    "traceback",
+    "exception",
+    "blocked",
+    "waf",
+    "forbidden",
+    "error",
+    "admin",
+)
+
+
+def _substitute_fuzz(obj: Any, payload: str) -> Any:
+    if isinstance(obj, str):
+        return obj.replace("{FUZZ}", payload)
+    if isinstance(obj, dict):
+        return {k: _substitute_fuzz(v, payload) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_substitute_fuzz(v, payload) for v in obj]
+    return obj
+
+
+def _extract_hint_signature(body_text: str, payload: str) -> str:
+    low = body_text[:16384].lower()
+    tags: list[str] = []
+    if payload and len(payload) >= 3 and payload in body_text:
+        tags.append("reflected")
+    for kw in _HINT_KEYWORDS:
+        if kw in low:
+            tags.append(kw)
+            if len(tags) >= 3:
+                break
+    return ",".join(tags)
+
+
+class BatchProbeTool(BaseTool):
+    """Concurrent payload fuzzer with response clustering and Barrier race-burst execution."""
+
+    name = "batch_probe"
+    default_timeout_sec = 30.0
+    description = (
+        "Batch HTTP probe: 'fuzz_payloads' (<=30 payloads, smart response clustering) and "
+        "'race_burst' (<=30 synchronized TOCTOU requests). Auto-reuses HttpTool 'session_name' cookies."
+    )
+    parameters_schema = {
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["fuzz_payloads", "race_burst"],
+                "description": "Batch operation mode.",
+            },
+            "url": {
+                "type": "string",
+                "description": "Target HTTP/HTTPS URL (supports '{FUZZ}' placeholder).",
+            },
+            "method": {
+                "type": "string",
+                "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
+                "description": "HTTP method (default GET).",
+            },
+            "payloads": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Payload list for fuzz_payloads (max 30).",
+            },
+            "param_name": {
+                "type": "string",
+                "description": "Parameter name when injecting without '{FUZZ}'.",
+            },
+            "param_in": {
+                "type": "string",
+                "enum": ["query", "form", "json", "header", "path"],
+                "description": "Injection position for param_name (default 'query').",
+            },
+            "burst": {
+                "type": "integer",
+                "description": "Concurrent request count for race_burst (2-30, default 15).",
+            },
+            "concurrency": {
+                "type": "integer",
+                "description": "Max concurrent fuzz requests (1-16, default 8).",
+            },
+            "session_name": {
+                "type": "string",
+                "description": "Optional HttpTool session_name to load cookies from active scope.",
+            },
+            "headers": {
+                "type": "object",
+                "additionalProperties": {"type": "string"},
+                "description": "HTTP headers.",
+            },
+            "params": {
+                "type": "object",
+                "additionalProperties": {"type": "string"},
+                "description": "Query params.",
+            },
+            "data": {"type": "string", "description": "Raw body or form string."},
+            "json_body": {"type": "object", "description": "JSON request body."},
+            "follow_redirects": {"type": "boolean", "description": "Follow 3xx redirects (default false)."},
+            "timeout_sec": {"type": "number", "description": "Total timeout sec (<=30)."},
+        },
+        "required": ["action", "url"],
+        "additionalProperties": False,
+    }
+
+    def __init__(
+        self,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+        http_tool: HttpTool | None = None,
+    ) -> None:
+        self._transport = transport
+        self._http_tool = http_tool
+
+    def bind_http_tool(self, http_tool: HttpTool | None) -> None:
+        self._http_tool = http_tool
+
+    def _resolve_session_cookies(self, session_name: str) -> httpx.Cookies | None:
+        if not session_name or self._http_tool is None:
+            return None
+        scope = get_active_tool_scope()
+        sessions = self._http_tool.export_scoped_sessions(scope)
+        cookie_map = sessions.get(session_name)
+        if not cookie_map:
+            return None
+        jar = httpx.Cookies()
+        for k, v in cookie_map.items():
+            jar.set(str(k), str(v))
+        return jar
+
+    @staticmethod
+    def _persist_raw_log(raw_text: str, log_dir: Path | None) -> str | None:
+        if log_dir is None:
+            return None
+        try:
+            out_dir = Path(log_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            path = out_dir / f"batch_probe_{stamp}_{uuid4().hex[:8]}.log"
+            path.write_text(raw_text, encoding="utf-8")
+            return str(path)
+        except OSError:
+            return None
+
+    async def execute(self, *, log_dir: Path | None = None, **kwargs: Any) -> ToolResult:
+        action = str(kwargs.get("action", "")).strip()
+        url = str(kwargs.get("url", "")).strip()
+        if not url or not url.startswith(("http://", "https://")):
+            return ToolResult(ok=False, summary=f"Invalid HTTP/HTTPS url: {url}", error="invalid_url")
+        if action not in ("fuzz_payloads", "race_burst"):
+            return ToolResult(ok=False, summary=f"Unsupported action: {action}", error="invalid_action")
+
+        method = str(kwargs.get("method", "GET") or "GET").upper()
+        session_name = str(kwargs.get("session_name") or "").strip()
+        cookies = self._resolve_session_cookies(session_name)
+        base_headers = dict(kwargs.get("headers") or {})
+        base_params = dict(kwargs.get("params") or {})
+        base_data = kwargs.get("data")
+        base_json = kwargs.get("json_body")
+        follow_redirects = bool(kwargs.get("follow_redirects", False))
+        total_timeout = max(0.5, min(float(kwargs.get("timeout_sec") or _MAX_TOTAL_TIMEOUT_SEC), _MAX_TOTAL_TIMEOUT_SEC))
+        per_req_timeout = min(_DEFAULT_PER_REQ_TIMEOUT_SEC, total_timeout)
+
+        if action == "fuzz_payloads":
+            raw_payloads = kwargs.get("payloads") or []
+            if not isinstance(raw_payloads, list) or not raw_payloads:
+                return ToolResult(ok=False, summary="Non-empty 'payloads' list required.", error="empty_payloads")
+            payloads = [str(p) for p in raw_payloads[:_MAX_PAYLOADS]]
+            concurrency = max(1, min(int(kwargs.get("concurrency") or 8), _MAX_CONCURRENCY))
+            param_name = str(kwargs.get("param_name") or "").strip()
+            param_in = str(kwargs.get("param_in") or "query").strip()
+
+            return await self._run_fuzz(
+                url=url,
+                method=method,
+                payloads=payloads,
+                param_name=param_name,
+                param_in=param_in,
+                concurrency=concurrency,
+                cookies=cookies,
+                session_name=session_name,
+                base_headers=base_headers,
+                base_params=base_params,
+                base_data=base_data,
+                base_json=base_json,
+                follow_redirects=follow_redirects,
+                per_req_timeout=per_req_timeout,
+                total_timeout=total_timeout,
+                log_dir=log_dir,
+            )
+
+        burst = max(2, min(int(kwargs.get("burst") or 15), _MAX_PAYLOADS))
+        return await self._run_race(
+            url=url,
+            method=method,
+            burst=burst,
+            cookies=cookies,
+            session_name=session_name,
+            base_headers=base_headers,
+            base_params=base_params,
+            base_data=base_data,
+            base_json=base_json,
+            follow_redirects=follow_redirects,
+            per_req_timeout=per_req_timeout,
+            total_timeout=total_timeout,
+            log_dir=log_dir,
+        )
+
+    async def _run_fuzz(
+        self,
+        *,
+        url: str,
+        method: str,
+        payloads: list[str],
+        param_name: str,
+        param_in: str,
+        concurrency: int,
+        cookies: httpx.Cookies | None,
+        session_name: str,
+        base_headers: dict[str, Any],
+        base_params: dict[str, Any],
+        base_data: Any,
+        base_json: Any,
+        follow_redirects: bool,
+        per_req_timeout: float,
+        total_timeout: float,
+        log_dir: Path | None,
+    ) -> ToolResult:
+        sem = asyncio.Semaphore(concurrency)
+        records: list[dict[str, Any]] = []
+        t0 = time.monotonic()
+
+        async def _probe_one(client: httpx.AsyncClient, idx: int, payload: str) -> dict[str, Any]:
+            req_url = url.replace("{FUZZ}", payload) if "{FUZZ}" in url else url
+            req_headers = _substitute_fuzz(dict(base_headers), payload)
+            req_params = _substitute_fuzz(dict(base_params), payload)
+            req_data = _substitute_fuzz(base_data, payload) if base_data is not None else None
+            req_json = _substitute_fuzz(dict(base_json), payload) if isinstance(base_json, dict) else None
+
+            if "{FUZZ}" not in url and param_name:
+                if param_in == "query":
+                    req_params[param_name] = payload
+                elif param_in == "form":
+                    form_map = req_data if isinstance(req_data, dict) else {}
+                    form_map[param_name] = payload
+                    req_data = form_map
+                elif param_in == "json":
+                    req_json = req_json if isinstance(req_json, dict) else {}
+                    req_json[param_name] = payload
+                elif param_in == "header":
+                    req_headers[param_name] = payload
+                elif param_in == "path":
+                    if f"{{{param_name}}}" in req_url:
+                        req_url = req_url.replace(f"{{{param_name}}}", quote(payload, safe="/._-"))
+                    else:
+                        req_url = f"{req_url.rstrip('/')}/{quote(payload, safe='._-')}"
+
+            req_kwargs: dict[str, Any] = {
+                "headers": req_headers or None,
+                "params": req_params or None,
+            }
+            if req_json is not None:
+                req_kwargs["json"] = req_json
+            elif isinstance(req_data, dict):
+                req_kwargs["data"] = req_data
+            elif req_data is not None:
+                req_kwargs["content"] = req_data if isinstance(req_data, (str, bytes)) else str(req_data)
+
+            async with sem:
+                try:
+                    resp = await client.request(method, req_url, **req_kwargs)
+                    body_txt = resp.content[:131072].decode(resp.encoding or "utf-8", errors="replace")
+                    flags = [fl for fl, _ in extract_non_placeholder_flags(body_txt)]
+                    return {
+                        "idx": idx,
+                        "payload": payload,
+                        "status": resp.status_code,
+                        "length": len(resp.content),
+                        "location": resp.headers.get("location", ""),
+                        "hint": _extract_hint_signature(body_txt, payload),
+                        "snippet": body_txt[:220].replace("\n", " "),
+                        "body_full": body_txt[:2000],
+                        "flags": flags,
+                        "error": None,
+                    }
+                except Exception as exc:
+                    return {
+                        "idx": idx,
+                        "payload": payload,
+                        "status": 0,
+                        "length": 0,
+                        "location": "",
+                        "hint": f"err:{type(exc).__name__}",
+                        "snippet": str(exc)[:180],
+                        "body_full": str(exc)[:400],
+                        "flags": [],
+                        "error": type(exc).__name__,
+                    }
+
+        async with httpx.AsyncClient(
+            cookies=cookies,
+            follow_redirects=follow_redirects,
+            verify=False,
+            timeout=per_req_timeout,
+            transport=self._transport,
+        ) as client:
+            try:
+                results = await asyncio.wait_for(
+                    asyncio.gather(*(_probe_one(client, i, p) for i, p in enumerate(payloads))),
+                    timeout=total_timeout,
+                )
+                records = list(results)
+            except asyncio.TimeoutError:
+                return ToolResult(
+                    ok=False,
+                    summary=f"batch_probe fuzz_payloads timed out after {total_timeout:.1f}s.",
+                    error="timeout",
+                )
+
+        elapsed = round(time.monotonic() - t0, 3)
+        raw_dump_lines = [
+            f"# batch_probe fuzz_payloads {method} {url} ({len(records)} payloads, {elapsed}s, session={session_name or 'none'})"
+        ]
+        flag_hits: list[tuple[str, str]] = []
+        seen_flag_vals: set[str] = set()
+        for r in records:
+            raw_dump_lines.append(
+                f"[{r['idx']}] payload={r['payload']!r} -> status={r['status']} len={r['length']} "
+                f"loc={r['location']!r} hint={r['hint']!r}\n{r['body_full']}\n---"
+            )
+            for fl in r["flags"]:
+                if fl not in seen_flag_vals:
+                    seen_flag_vals.add(fl)
+                    flag_hits.append((fl, r["payload"]))
+
+        full_log_path = self._persist_raw_log("\n".join(raw_dump_lines), log_dir)
+
+        # Smart clustering: exact length when <=8 distinct lengths, else 100-byte buckets
+        exact_sigs = {(r["status"], r["length"], r["location"], r["hint"]) for r in records}
+        use_exact = len(exact_sigs) <= 8
+        clusters: dict[tuple[int, int, str, str], list[dict[str, Any]]] = {}
+        for r in records:
+            len_key = r["length"] if use_exact else (r["length"] // 100) * 100
+            ckey = (r["status"], len_key, r["location"], r["hint"])
+            clusters.setdefault(ckey, []).append(r)
+
+        summary_lines: list[str] = []
+        if flag_hits:
+            hit_s = ", ".join(f"{fl} (payload={p!r})" for fl, p in flag_hits[:4])
+            summary_lines.append(f"[FLAG_HIT] 实测命中 Flag: {hit_s}")
+        summary_lines.append(
+            f"batch_probe fuzz_payloads: {method} {url} | 载荷={len(records)} | 聚类数={len(clusters)} | 耗时={elapsed}s"
+            + (f" | session={session_name}" if session_name else "")
+        )
+        sorted_clusters = sorted(clusters.items(), key=lambda kv: len(kv[1]), reverse=True)
+        for idx_c, ((st, l_key, loc, hint), items) in enumerate(sorted_clusters[:10], 1):
+            lens = [x["length"] for x in items]
+            len_desc = f"{lens[0]}" if min(lens) == max(lens) else f"{min(lens)}..{max(lens)} (bucket~{l_key})"
+            samples = ", ".join(repr(x["payload"]) for x in items[:3])
+            loc_tag = f" loc={loc}" if loc else ""
+            hint_tag = f" 特征=[{hint}]" if hint else ""
+            snip = items[0]["snippet"][:140]
+            summary_lines.append(
+                f"C{idx_c}(n={len(items)}): HTTP {st} len={len_desc}{loc_tag}{hint_tag} | 代表={samples} | 样本={snip}"
+            )
+        if full_log_path:
+            summary_lines.append(f"[full_log_path={full_log_path}]")
+
+        summary, truncated, trunc_log = truncate_output(
+            "\n".join(summary_lines),
+            max_chars=MAX_TOOL_SUMMARY_CHARS,
+            log_dir=log_dir,
+            tool_name=self.name,
+        )
+        return ToolResult(
+            ok=True,
+            summary=summary,
+            full_log_path=full_log_path or trunc_log,
+            truncated=truncated,
+        )
+
+    async def _run_race(
+        self,
+        *,
+        url: str,
+        method: str,
+        burst: int,
+        cookies: httpx.Cookies | None,
+        session_name: str,
+        base_headers: dict[str, Any],
+        base_params: dict[str, Any],
+        base_data: Any,
+        base_json: Any,
+        follow_redirects: bool,
+        per_req_timeout: float,
+        total_timeout: float,
+        log_dir: Path | None,
+    ) -> ToolResult:
+        ready = 0
+        go_event = asyncio.Event()
+        t0 = time.monotonic()
+
+        async def _fire(client: httpx.AsyncClient, idx: int) -> dict[str, Any]:
+            nonlocal ready
+            ready += 1
+            if ready >= burst:
+                go_event.set()
+            await asyncio.wait_for(go_event.wait(), timeout=min(5.0, total_timeout))
+
+            req_kwargs: dict[str, Any] = {
+                "headers": base_headers or None,
+                "params": base_params or None,
+            }
+            if isinstance(base_json, dict):
+                req_kwargs["json"] = base_json
+            elif base_data is not None:
+                req_kwargs["content"] = base_data if isinstance(base_data, (str, bytes)) else str(base_data)
+
+            try:
+                resp = await client.request(method, url, **req_kwargs)
+                body_txt = resp.content[:65536].decode(resp.encoding or "utf-8", errors="replace")
+                flags = [fl for fl, _ in extract_non_placeholder_flags(body_txt)]
+                return {
+                    "idx": idx,
+                    "status": resp.status_code,
+                    "length": len(resp.content),
+                    "snippet": body_txt[:220].replace("\n", " "),
+                    "body_full": body_txt[:1500],
+                    "flags": flags,
+                    "error": None,
+                }
+            except Exception as exc:
+                return {
+                    "idx": idx,
+                    "status": 0,
+                    "length": 0,
+                    "snippet": str(exc)[:180],
+                    "body_full": str(exc)[:400],
+                    "flags": [],
+                    "error": type(exc).__name__,
+                }
+
+        async with httpx.AsyncClient(
+            cookies=cookies,
+            follow_redirects=follow_redirects,
+            verify=False,
+            timeout=per_req_timeout,
+            transport=self._transport,
+        ) as client:
+            try:
+                results = list(
+                    await asyncio.wait_for(
+                        asyncio.gather(*(_fire(client, i) for i in range(burst))),
+                        timeout=total_timeout,
+                    )
+                )
+            except asyncio.TimeoutError:
+                return ToolResult(
+                    ok=False,
+                    summary=f"batch_probe race_burst timed out after {total_timeout:.1f}s.",
+                    error="timeout",
+                )
+
+        elapsed = round(time.monotonic() - t0, 3)
+        status_counts: dict[int, int] = {}
+        diff_groups: dict[tuple[int, int, str], int] = {}
+        flag_hits: list[str] = []
+        raw_lines = [f"# batch_probe race_burst {method} {url} burst={burst} elapsed={elapsed}s"]
+
+        for r in results:
+            st = int(r["status"])
+            status_counts[st] = status_counts.get(st, 0) + 1
+            key = (st, int(r["length"]), str(r["snippet"])[:100])
+            diff_groups[key] = diff_groups.get(key, 0) + 1
+            for fl in r["flags"]:
+                if fl not in flag_hits:
+                    flag_hits.append(fl)
+            raw_lines.append(f"[{r['idx']}] status={st} len={r['length']} -> {r['body_full']}\n---")
+
+        full_log_path = self._persist_raw_log("\n".join(raw_lines), log_dir)
+        lines: list[str] = []
+        if flag_hits:
+            lines.append(f"[FLAG_HIT] 并发竞态命中 Flag: {', '.join(flag_hits[:4])}")
+        dist_s = ", ".join(f"{st}:{cnt}" for st, cnt in sorted(status_counts.items()))
+        lines.append(
+            f"batch_probe race_burst: {method} {url} | 并发={burst} | 状态分布=[{dist_s}] | 耗时={elapsed}s"
+            + (f" | session={session_name}" if session_name else "")
+        )
+        for idx_g, ((st, ln, snip), cnt) in enumerate(
+            sorted(diff_groups.items(), key=lambda kv: kv[1], reverse=True)[:6], 1
+        ):
+            lines.append(f"G{idx_g}(x{cnt}): HTTP {st} len={ln} | {snip}")
+        if full_log_path:
+            lines.append(f"[full_log_path={full_log_path}]")
+
+        summary, truncated, trunc_log = truncate_output(
+            "\n".join(lines),
+            max_chars=MAX_TOOL_SUMMARY_CHARS,
+            log_dir=log_dir,
+            tool_name=self.name,
+        )
+        return ToolResult(
+            ok=True,
+            summary=summary,
+            full_log_path=full_log_path or trunc_log,
+            truncated=truncated,
+        )

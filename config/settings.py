@@ -95,17 +95,23 @@ class BudgetConfig(BaseModel):
     pro_escalate_cooldown_steps: int = 4
     max_transient_retries: int = 3
 
-    # v0.4 / v0.4.1 Cairn DAG + controlled multi-slot + 3-stage wall-clock settings
+    # v0.4 / v0.5 Cairn DAG + controlled multi-slot + 3-stage wall-clock settings
     solver_mode: Literal["cairn", "react"] = "cairn"
     max_concurrent_challenges: int = 1
     max_intent_workers: int = 3
-    bootstrap_max_steps: int = 5
+    bootstrap_max_steps: int = 3
     intent_worker_max_steps: int = 10
     coverage_round_sec: float = 360.0
     coverage_continue_on_signal: bool = True
     coverage_max_rounds_if_promising: int = 2
     revisit_round_escalate_sec: list[float] = Field(default_factory=lambda: [900.0, 1800.0])
     closing_phase_ratio: float = 0.20
+
+    # v0.5 Three-tier escalation (Flash -> Pro Takeover)
+    pro_takeover_max_steps: int = 9
+    pro_takeover_stagnant_trigger: int = 2
+    pro_takeover_min_points: int = 200
+    pro_takeover_max_per_challenge: int = 1
 
     hint_min_steps_before_unlock: int = 10
     hint_stagnant_steps: int = 4
@@ -170,7 +176,7 @@ class Settings(BaseSettings):
     offpeak_mode: bool = False
     enable_docs_search: bool = True
     enable_advisor_review: bool = True
-    corpus_version: str = "v0.4.1"
+    corpus_version: str = "v0.5"
     max_concurrent_challenges: int | None = Field(
         default=None,
         validation_alias=AliasChoices("TIHU_MAX_CONCURRENT_CHALLENGES", "MAX_CONCURRENT_CHALLENGES"),

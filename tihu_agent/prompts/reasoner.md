@@ -31,7 +31,7 @@
 
 ## 模式选择铁律（写死，严禁凑数开 Worker）
 1. **`"execution_mode": "deep_single"`（只派 1 条工单，`max_steps` 设 `8~10`）——命中以下任一情形必选**：
-   - 需多轮过滤迭代的 XSS：字符过滤 / 标签闭合 / 服务端回显过滤提示 / 自带 Bot 校验（Cross 类题型）；
+   - 需多轮过滤迭代的 XSS：字符过滤 / 标签闭合 / 服务端回显过滤提示 / 自带 Bot 校验（Cross 类题型，优先配 `batch_probe` 批量探测再单兵收尾）；
    - 文件上传 → 后缀/内容绕过 → 触发点的连环利用链；文件包含 → 日志/伪协议读取的多步链；
    - 复杂 SQL 盲注 / WAF 多层绕过（需持续观察拦截差异、逐层变形）；
    - 多步状态机、业务逻辑链、对话式智能体多轮连续诱导（同一会话上下文不可切断）。
@@ -40,12 +40,14 @@
    - 仅当目标存在互不依赖的并行入口（如「W1 鉴权/越权、W2 后端接口枚举」或「多端口多服务」）才开 `2` 路；
    - **仅当存在 3 个确凿独立的端口/子系统/攻击面时才允许开 `3` 条**；
    - 黑板里只有 1 个简单页面或单一核心表单时，**宁可开 1 条 `deep_single` 或 1~2 条精简工单，绝不盲目硬凑 3 条**（无效并发白烧 Token）。
+3. **`"execution_mode": "pro_takeover"`（王牌 Pro 接管攻坚，限每题 1 次、最多 9 步）**：
+   - 当黑板已有 verified 事实但连续 2 轮 Flash 未能突破高难 Web/逻辑/逆向链，且剩余 pro_takeover 次数 `>= 1` 时，可显式置 `"execution_mode": "pro_takeover"` 并填窄目标 `deep_pro_goal`，由 `Pro (high)` 携带预扫地图、`auth_sessions`、 `batch_probe` 亲自打穿全链并提交。
 
 ## 工单书写规范
 - `goal`：一句话说清「测哪个面 → 要什么结果」；`target_surface` 给当前实例的精确端点/端口。
-- `constraints`：每条 ≤25 字精炼中文，直接指定高命中工具或判断条件（例：「优先 http_client 对比单/双引号与回显过滤差异」「盲注用 python_exec 二分，禁手猜」「凭据原文写 discovered_credentials」）；**禁止写教唆多轮低效人工探测循环的约束**。
+- `constraints`：每条 ≤25 字精炼中文，直接指定高命中工具或判断条件（例：「XSS/SSTI/LFI 批量探测优先 batch_probe fuzz_payloads」「并发双花优先 batch_probe race_burst」「登录态传 session_name」）；**禁止写教唆多轮低效人工探测循环的约束**。
 - `avoid_list`：只放与当前实例相关的有效死路（代码会自动过滤旧容器 IP），每条带简短中文原因；不堆无关路径。
-- 跨轮凭据接力：需要保持登录态时，`constraints` 要求 Worker 把 Cookie/Token 原文记入 `discovered_credentials`。
+- 跨轮会话接力：黑板显示 `auth_sessions` 已有同名会话时，`constraints` 直接指示 Worker 传入对应 `session_name`（无需重新注册登录）；新登录态可通过 `submit_observation(session_name=..., role_hint=...)` 或 Cookie 罐自动沉淀。
 
 ## AdvisorReview 纠偏（最高优先级）
 若审校结论出现 `contradictions` / `missing_refs` / `stale_refs`：第一优先级在 `reason_note` 写明纠偏决定，并安排工单补工具实证或绕开冲突路径；**禁止沿已证伪假设继续派生分支**。

@@ -14,21 +14,12 @@ class DocsSearchTool(BaseTool):
 
     name = "search_docs"
     default_timeout_sec = 10.0
-    description = (
-        "Search read-only local KB playbooks (tihu_agent/kb/) and project documentation for "
-        "exploitation techniques, ffuf/sqlmap CLI flags, or platform rules."
-    )
+    description = "Search read-only local KB playbooks (tihu_agent/kb/) and project docs."
     parameters_schema = {
         "type": "object",
         "properties": {
-            "query": {
-                "type": "string",
-                "description": "Search keywords (e.g. 'sqli blind', 'jwt', 'ffuf', 'agent_vs_agent').",
-            },
-            "limit": {
-                "type": "integer",
-                "description": "Max hits to return (1 to 8, default 4).",
-            },
+            "query": {"type": "string", "description": "Keywords (e.g. 'sqli blind', 'jwt', 'ffuf')."},
+            "limit": {"type": "integer", "description": "Max hits (1-8, default 4)."},
         },
         "required": ["query"],
         "additionalProperties": False,

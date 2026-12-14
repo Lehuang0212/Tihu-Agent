@@ -28,8 +28,7 @@ class BrowserTool(BaseTool):
 
     name = "browser_inspect"
     description = (
-        "Render a web page in a headless Chromium browser to inspect post-JS DOM text, console logs, "
-        "cookies, or fill/submit interactive HTML forms. Actions: 'navigate', 'fill_form', 'get_state'."
+        "Headless Chromium for JS DOM, console logs, cookies, and form submit. Actions: 'navigate', 'fill_form', 'get_state'."
     )
     parameters_schema = {
         "type": "object",
@@ -37,60 +36,36 @@ class BrowserTool(BaseTool):
             "action": {
                 "type": "string",
                 "enum": ["navigate", "fill_form", "get_state"],
-                "description": "Browser operation to perform.",
+                "description": "Browser action.",
             },
-            "url": {
-                "type": "string",
-                "description": "Target HTTP/HTTPS URL (required for 'navigate' and 'fill_form').",
-            },
-            "session_name": {
-                "type": "string",
-                "description": "Optional scoped cookie session name (default 'default') persisted across turns.",
-            },
-            "reset_session": {
-                "type": "boolean",
-                "description": "Clear stored browser cookies for 'session_name' before executing.",
-            },
+            "url": {"type": "string", "description": "Target URL."},
+            "session_name": {"type": "string", "description": "Cookie session name (default 'default')."},
+            "reset_session": {"type": "boolean", "description": "Clear session cookies first."},
             "wait_until": {
                 "type": "string",
                 "enum": ["load", "domcontentloaded", "networkidle"],
-                "description": "Page readiness event (default 'networkidle').",
+                "description": "Wait event (default 'networkidle').",
             },
-            "wait_ms": {
-                "type": "integer",
-                "description": "Extra milliseconds to wait after load/submit for client-side scripts (0-10000, default 500).",
-            },
+            "wait_ms": {"type": "integer", "description": "Post-load wait ms (0-10000, default 500)."},
             "form_fields": {
                 "type": "object",
                 "additionalProperties": {"type": "string"},
-                "description": "Mapping of CSS selector -> value to fill when action='fill_form'.",
+                "description": "CSS selector -> value map for fill_form.",
             },
-            "submit_selector": {
-                "type": "string",
-                "description": "Optional CSS selector to click to submit a form (or press Enter on last field if omitted).",
-            },
-            "click_selector": {
-                "type": "string",
-                "description": "Optional CSS selector to click after page load.",
-            },
-            "js_expr": {
-                "type": "string",
-                "description": "Optional read-only JavaScript expression to evaluate on the page.",
-            },
+            "submit_selector": {"type": "string", "description": "CSS selector to submit form."},
+            "click_selector": {"type": "string", "description": "CSS selector to click after load."},
+            "js_expr": {"type": "string", "description": "Read-only JS expression to evaluate."},
             "headers": {
                 "type": "object",
                 "additionalProperties": {"type": "string"},
-                "description": "Optional extra HTTP headers for the browser context.",
+                "description": "Extra HTTP headers.",
             },
             "cookies": {
                 "type": "object",
                 "additionalProperties": {"type": "string"},
-                "description": "Optional cookie key-value pairs injected for the target URL origin.",
+                "description": "Cookies injected for target origin.",
             },
-            "timeout_sec": {
-                "type": "number",
-                "description": "Execution timeout in seconds (0.1 to 120, default 30).",
-            },
+            "timeout_sec": {"type": "number", "description": "Timeout sec (0.1-120, default 30)."},
         },
         "required": ["action"],
         "additionalProperties": False,
@@ -139,6 +114,59 @@ class BrowserTool(BaseTool):
         self._scoped_cookies.setdefault(curr, {})[session_name] = cookies
         if url:
             self._last_url_by_scope.setdefault(curr, {})[session_name] = url
+
+    def export_scoped_sessions(self, scope: str | None = None) -> dict[str, dict[str, str]]:
+        """Export non-empty {session_name: {name: value}} cookies for the requested scope."""
+        target_scope = scope or self._current_scope()
+        sess_map = self._scoped_cookies.get(target_scope, {})
+        exported: dict[str, dict[str, str]] = {}
+        for sess_name, cookie_list in sess_map.items():
+            cookies_dict = {
+                str(c["name"]): str(c.get("value", ""))
+                for c in cookie_list
+                if c.get("name")
+            }
+            if cookies_dict:
+                exported[sess_name] = cookies_dict
+        return exported
+
+    def import_scoped_sessions(
+        self,
+        scope: str | None,
+        sessions: dict[str, dict[str, str]],
+        default_url: str = "",
+    ) -> int:
+        """Seed scoped browser cookies from {session_name: {name: value}} cleanly."""
+        if not sessions:
+            return 0
+        target_scope = scope or self._current_scope()
+        sess_map = self._scoped_cookies.setdefault(target_scope, {})
+        url_map = self._last_url_by_scope.setdefault(target_scope, {})
+        while len(self._scoped_cookies) > self._MAX_SCOPES:
+            oldest = next((k for k in self._scoped_cookies if k != target_scope), None)
+            if oldest is None:
+                break
+            self._scoped_cookies.pop(oldest, None)
+            self._last_url_by_scope.pop(oldest, None)
+        loaded = 0
+        for sess_name, cookies_dict in sessions.items():
+            sname = str(sess_name).strip()
+            if not sname or not cookies_dict:
+                continue
+            existing = list(sess_map.get(sname, []))
+            by_name: dict[str, dict[str, Any]] = {
+                str(c["name"]): dict(c) for c in existing if c.get("name")
+            }
+            for k, v in cookies_dict.items():
+                c_obj: dict[str, Any] = {"name": str(k), "value": str(v)}
+                if default_url:
+                    c_obj["url"] = default_url
+                by_name[str(k)] = c_obj
+            sess_map[sname] = list(by_name.values())
+            if default_url:
+                url_map.setdefault(sname, default_url)
+            loaded += 1
+        return loaded
 
     async def execute(self, *, log_dir: Path | None = None, **kwargs: Any) -> ToolResult:
         action = str(kwargs.get("action", "")).strip()
@@ -211,7 +239,12 @@ class BrowserTool(BaseTool):
                         ctx_kwargs["extra_http_headers"] = {str(k): str(v) for k, v in headers.items()}
                     context = await browser.new_context(**ctx_kwargs)
 
-                    seed_cookies = list(self._get_session_cookies(session_name))
+                    seed_cookies: list[dict[str, Any]] = []
+                    for c_item in self._get_session_cookies(session_name):
+                        c_copy = dict(c_item)
+                        if "url" not in c_copy and "domain" not in c_copy:
+                            c_copy["url"] = url
+                        seed_cookies.append(c_copy)
                     if isinstance(explicit_cookies, dict):
                         for k, v in explicit_cookies.items():
                             seed_cookies.append({"name": str(k), "value": str(v), "url": url})

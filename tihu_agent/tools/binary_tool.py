@@ -59,36 +59,20 @@ class BinaryTool(BaseTool):
     """Read-only binary static inspection tool with graceful fallback when utilities are absent."""
 
     name = "binary_inspect"
-    description = (
-        "Run read-only static inspection on a binary file. Actions: "
-        "'file', 'checksec', 'strings', 'readelf', 'objdump', 'nm', 'overview'."
-    )
+    description = "Static binary analysis: 'file', 'checksec', 'strings', 'readelf', 'objdump', 'nm', 'overview'."
     parameters_schema = {
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
                 "enum": ["file", "checksec", "strings", "readelf", "objdump", "nm", "overview"],
-                "description": "Static inspection command to run.",
+                "description": "Static command.",
             },
-            "binary_path": {"type": "string", "description": "Path to target binary file."},
-            "min_str_len": {
-                "type": "integer",
-                "description": "Minimum string length for action='strings' (default 4).",
-            },
-            "filter_pattern": {
-                "type": "string",
-                "description": "Optional substring filter applied to strings/symbols output.",
-            },
-            "extra_args": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": "Optional safe CLI flags (e.g. ['-h'] for readelf, ['-d'] for objdump).",
-            },
-            "timeout_sec": {
-                "type": "number",
-                "description": "Execution timeout in seconds (0.1 to 120).",
-            },
+            "binary_path": {"type": "string", "description": "Binary path."},
+            "min_str_len": {"type": "integer", "description": "Min string len (default 4)."},
+            "filter_pattern": {"type": "string", "description": "Substring filter."},
+            "extra_args": {"type": "array", "items": {"type": "string"}, "description": "Safe CLI flags."},
+            "timeout_sec": {"type": "number", "description": "Timeout sec (0.1-120)."},
         },
         "required": ["action", "binary_path"],
         "additionalProperties": False,

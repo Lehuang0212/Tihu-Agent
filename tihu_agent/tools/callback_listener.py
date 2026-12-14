@@ -101,46 +101,22 @@ class CallbackListenerTool(BaseTool):
     """Manage scoped ephemeral HTTP callback listeners with automatic port reclamation."""
 
     name = "callback_listener"
-    description = (
-        "Start, poll, or stop a lightweight local HTTP callback receiver bound to a random high port "
-        "to verify out-of-band HTTP requests or webhook callbacks. Actions: 'start', 'poll', 'stop', 'status'."
-    )
+    description = "Local HTTP callback receiver on ephemeral high port for OOB/webhook verification: 'start', 'poll', 'stop', 'status'."
     parameters_schema = {
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
                 "enum": ["start", "poll", "stop", "status"],
-                "description": "Listener lifecycle action.",
+                "description": "Action.",
             },
-            "listener_id": {
-                "type": "string",
-                "description": "Optional listener identifier (default 'default').",
-            },
-            "bind_host": {
-                "type": "string",
-                "description": "Host interface to bind (default '0.0.0.0'; use '127.0.0.1' for local-only).",
-            },
-            "port": {
-                "type": "integer",
-                "description": "Optional TCP port (default 0 for OS-assigned ephemeral high port).",
-            },
-            "response_status": {
-                "type": "integer",
-                "description": "HTTP status code returned to incoming requests (default 200).",
-            },
-            "response_body": {
-                "type": "string",
-                "description": "Optional HTTP response body returned to incoming requests (default 'ok').",
-            },
-            "clear_after_poll": {
-                "type": "boolean",
-                "description": "If true on action='poll', clear buffered requests after reading.",
-            },
-            "timeout_sec": {
-                "type": "number",
-                "description": "Optional timeout in seconds.",
-            },
+            "listener_id": {"type": "string", "description": "Listener ID (default 'default')."},
+            "bind_host": {"type": "string", "description": "Bind IP (default '0.0.0.0')."},
+            "port": {"type": "integer", "description": "TCP port (default 0=auto)."},
+            "response_status": {"type": "integer", "description": "Response HTTP status (default 200)."},
+            "response_body": {"type": "string", "description": "Response body (default 'ok')."},
+            "clear_after_poll": {"type": "boolean", "description": "Clear buffered requests after poll."},
+            "timeout_sec": {"type": "number", "description": "Timeout sec."},
         },
         "required": ["action"],
         "additionalProperties": False,

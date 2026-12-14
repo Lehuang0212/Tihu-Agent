@@ -21,28 +21,15 @@ class PythonTool(BaseTool):
     """Execute Python code in an isolated temporary script with timeout and truncation."""
 
     name = "python_exec"
-    description = (
-        "Run a Python script in an isolated temporary directory (for data decoding, "
-        "crypto routines, or PoC verification) with hard timeout and output truncation."
-    )
+    description = "Run Python script in isolated temp dir with hard timeout and truncated output."
     parameters_schema = {
         "type": "object",
         "properties": {
-            "code": {"type": "string", "description": "Python source code to execute."},
-            "args": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": "Optional CLI arguments passed to the script.",
-            },
-            "timeout_sec": {
-                "type": "number",
-                "description": "Execution timeout in seconds (0.1 to 120).",
-            },
-            "cwd": {"type": "string", "description": "Optional working directory."},
-            "save_name": {
-                "type": "string",
-                "description": "Optional filename (e.g. helper.py) to persist in custom_scripts_dir.",
-            },
+            "code": {"type": "string", "description": "Python code."},
+            "args": {"type": "array", "items": {"type": "string"}, "description": "CLI args."},
+            "timeout_sec": {"type": "number", "description": "Timeout sec (0.1-120)."},
+            "cwd": {"type": "string", "description": "Working directory."},
+            "save_name": {"type": "string", "description": "Optional filename to save in custom_scripts_dir."},
         },
         "required": ["code"],
         "additionalProperties": False,

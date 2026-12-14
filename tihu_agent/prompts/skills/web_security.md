@@ -1,6 +1,6 @@
 # Web Security Skill Checklist（Web 触发器 + Top 6 检查清单）
 
-**触发器**：目标为 HTTP(S) 应用（题面含 URL/登录/接口/前端页面）。优先工具：`http_client`（`session_name` 分罐，默认不跟随重定向）、`browser_inspect`（JS/DOM/Bot）、`callback_listener`（盲打回连）、`python_exec`（盲注二分/JWT/并发竞争）、`bash_exec`（`ffuf`/`sqlmap` 限速参数）、`query_ledger`/`search_docs`。
+**触发器**：目标为 HTTP(S) 应用（题面含 URL/登录/接口/前端页面）。优先工具：`http_client`（`session_name` 分罐，自动跨轮继承）、`batch_probe`（`fuzz_payloads` 批量聚类探 WAF/XSS/SSTI；`race_burst` 同步并发竞争）、`browser_inspect`（JS/DOM/Bot）、`callback_listener`（盲打回连）、`python_exec`（盲注二分/JWT/pytesseract）、`bash_exec`（`ffuf`/`sqlmap` 限速参数）、`query_ledger`/`search_docs`。
 
 **Top 6 高命中检查清单**
 1. **测绘与隐藏入口**：GET `/` 记 `Server`/`X-Powered-By`/`Set-Cookie`/框架特征；第一时间核查 `robots.txt`、JS 硬编码端点与注释（`curl -s <js> | grep -oE '"/[a-zA-Z0-9_/.-]+"'`）、注释版本号、隐藏注册/密码重置参数、Cookie 字段签名与序列规律（可伪造/预测的会话字段）；目录枚举交给 `ffuf -w /app/wordlists/common_web.txt -maxtime 25 -t 20`；每个端点立黑板 `target`（`surface_type=http_route`）。

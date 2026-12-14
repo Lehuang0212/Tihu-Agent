@@ -24,8 +24,7 @@ class HttpTool(BaseTool):
 
     name = "http_client"
     description = (
-        "Send a controlled HTTP/HTTPS request with explicit header, cookie, query, body, "
-        "redirect control, and optional persistent 'session_name' cookie jar across turns."
+        "Send HTTP/HTTPS request with headers, cookies, query/body, redirect control, and persistent 'session_name' jar."
     )
     parameters_schema = {
         "type": "object",
@@ -35,50 +34,35 @@ class HttpTool(BaseTool):
                 "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
                 "description": "HTTP method (default GET).",
             },
-            "url": {"type": "string", "description": "Target HTTP/HTTPS URL."},
+            "url": {"type": "string", "description": "Target URL."},
             "session_name": {
                 "type": "string",
-                "description": "Optional persistent cookie-jar session name (e.g. 'default', 'admin') to keep login cookies across turns.",
+                "description": "Cookie-jar name (e.g. 'default', 'admin') persisted across turns.",
             },
             "reset_session": {
                 "type": "boolean",
-                "description": "Clear stored cookies for 'session_name' before sending.",
+                "description": "Clear 'session_name' cookies first.",
             },
             "headers": {
                 "type": "object",
                 "additionalProperties": {"type": "string"},
-                "description": "Optional HTTP headers.",
+                "description": "HTTP headers.",
             },
             "cookies": {
                 "type": "object",
                 "additionalProperties": {"type": "string"},
-                "description": "Optional cookies to send with the request.",
+                "description": "Request cookies.",
             },
             "params": {
                 "type": "object",
                 "additionalProperties": {"type": "string"},
-                "description": "Optional query parameters.",
+                "description": "Query params.",
             },
-            "data": {
-                "type": "string",
-                "description": "Optional raw request body string.",
-            },
-            "json_body": {
-                "type": "object",
-                "description": "Optional JSON request body.",
-            },
-            "follow_redirects": {
-                "type": "boolean",
-                "description": "Whether to automatically follow 3xx redirects (default false).",
-            },
-            "verify_tls": {
-                "type": "boolean",
-                "description": "Whether to verify TLS certificates (default true).",
-            },
-            "timeout_sec": {
-                "type": "number",
-                "description": "Request timeout in seconds (0.1 to 120, default 30).",
-            },
+            "data": {"type": "string", "description": "Raw body string."},
+            "json_body": {"type": "object", "description": "JSON body."},
+            "follow_redirects": {"type": "boolean", "description": "Follow 3xx redirects (default false)."},
+            "verify_tls": {"type": "boolean", "description": "Verify TLS (default true)."},
+            "timeout_sec": {"type": "number", "description": "Timeout sec (0.1-120, default 30)."},
         },
         "required": ["url"],
         "additionalProperties": False,
@@ -137,6 +121,43 @@ class HttpTool(BaseTool):
             self._scoped_jars[curr] = {}
         else:
             self._session_jars.clear()
+
+    def export_scoped_sessions(self, scope: str | None = None) -> dict[str, dict[str, str]]:
+        """Export non-empty {session_name: {cookie_name: cookie_val}} for the target scope."""
+        target_scope = scope or self._current_scope()
+        jars = self._scoped_jars.get(target_scope, {})
+        exported: dict[str, dict[str, str]] = {}
+        for sess_name, jar in jars.items():
+            cookies_dict = {str(c.name): str(c.value) for c in jar.jar if c.name}
+            if cookies_dict:
+                exported[sess_name] = cookies_dict
+        return exported
+
+    def import_scoped_sessions(
+        self,
+        scope: str | None,
+        sessions: dict[str, dict[str, str]],
+    ) -> int:
+        """Seed cookie jars for the target scope without mutating any sibling scope."""
+        if not sessions:
+            return 0
+        target_scope = scope or self._current_scope()
+        jars = self._scoped_jars.setdefault(target_scope, {})
+        while len(self._scoped_jars) > self._MAX_SCOPES:
+            oldest = next((k for k in self._scoped_jars if k != target_scope), None)
+            if oldest is None:
+                break
+            self._scoped_jars.pop(oldest, None)
+        loaded = 0
+        for sess_name, cookies_map in sessions.items():
+            sname = str(sess_name).strip()
+            if not sname or not cookies_map:
+                continue
+            jar = jars.setdefault(sname, httpx.Cookies())
+            for k, v in cookies_map.items():
+                jar.set(str(k), str(v))
+            loaded += 1
+        return loaded
 
     async def execute(self, *, log_dir: Path | None = None, **kwargs: Any) -> ToolResult:
         url = str(kwargs.get("url", "")).strip()

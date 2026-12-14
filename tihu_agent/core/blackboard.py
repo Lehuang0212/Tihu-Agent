@@ -129,6 +129,18 @@ class AgentDefenseProfile(BaseModel):
     context_reactions: list[str] = Field(default_factory=list)
 
 
+class AuthSessionRecord(BaseModel):
+    """Authenticated cookie/header jar persisted across rounds & workers per challenge."""
+
+    session_name: str
+    role_hint: str = ""
+    cookies: dict[str, str] = Field(default_factory=dict)
+    headers: dict[str, str] = Field(default_factory=dict)
+    origin_url: str = ""
+    notes: str = ""
+    generation: int = 1
+
+
 class Blackboard(BaseModel):
     """Serializable per-challenge working memory shared across CHAP epochs and restarts."""
 
@@ -138,6 +150,7 @@ class Blackboard(BaseModel):
     attack_surface: dict[str, TargetNode] = Field(default_factory=dict)
     active_hypotheses: list[HypothesisEntry] = Field(default_factory=list)
     ruled_out: list[RuledOutEntry] = Field(default_factory=list)
+    auth_sessions: dict[str, AuthSessionRecord] = Field(default_factory=dict)
     agent_defense_profile: AgentDefenseProfile = Field(default_factory=AgentDefenseProfile)
     discovered_artifacts: list[str] = Field(default_factory=list)
     discovered_flags: list[str] = Field(default_factory=list)
@@ -302,6 +315,39 @@ class Blackboard(BaseModel):
         self.last_progress_step = max(self.last_progress_step, step)
         return True
 
+    def upsert_auth_session(self, record: AuthSessionRecord) -> bool:
+        """Store or merge a non-empty authenticated session record by session_name."""
+        sname = record.session_name.strip()
+        if not sname:
+            return False
+        existing = self.auth_sessions.get(sname)
+        if existing is not None and existing.generation == record.generation:
+            merged_cookies = {**existing.cookies, **record.cookies}
+            merged_headers = {**existing.headers, **record.headers}
+            changed = (
+                merged_cookies != existing.cookies
+                or merged_headers != existing.headers
+                or (record.role_hint and record.role_hint != existing.role_hint)
+            )
+            existing.cookies = merged_cookies
+            existing.headers = merged_headers
+            if record.role_hint:
+                existing.role_hint = record.role_hint[:60]
+            if record.origin_url:
+                existing.origin_url = record.origin_url[:180]
+            if record.notes:
+                existing.notes = record.notes[:160]
+            return changed
+        self.auth_sessions[sname] = record.model_copy(
+            update={
+                "session_name": sname,
+                "role_hint": record.role_hint[:60],
+                "origin_url": record.origin_url[:180],
+                "notes": record.notes[:160],
+            }
+        )
+        return True
+
     def retarget_endpoint(self, old_urls: list[str] | str, new_url: str) -> int:
         """Rewrite stale container scheme://old_ip:port references to new_url across Blackboard & deduplicate."""
         if not new_url or not str(new_url).strip():
@@ -409,6 +455,20 @@ class Blackboard(BaseModel):
                 new_dead.append(r)
         self.ruled_out = new_dead
 
+        # 5. Reset stale cookies/headers on AuthSessionRecords tied to obsolete container IPs
+        for sname, srec in self.auth_sessions.items():
+            s_netloc = ""
+            if srec.origin_url:
+                sp = urlsplit(srec.origin_url if "://" in srec.origin_url else f"http://{srec.origin_url}")
+                s_netloc = sp.netloc.lower()
+            if s_netloc in seen_netlocs or (s_netloc and s_netloc != new_netloc.lower() and srec.cookies):
+                if srec.cookies or srec.headers:
+                    rewrites += 1
+                srec.cookies = {}
+                srec.headers = {}
+                srec.origin_url = new_origin
+                srec.notes = "容器重启已重置旧实例 Cookie"
+
         return rewrites
 
     def to_snapshot_markdown(self, *, max_chars: int = 6000) -> str:
@@ -497,6 +557,19 @@ class Blackboard(BaseModel):
                 h_lines.append(f"- 提示 {idx}: {hint}")
             hints_sec = "\n".join(h_lines)
 
+        auth_sec = ""
+        active_sessions = [
+            s for s in self.auth_sessions.values()
+            if s.cookies or s.headers
+        ]
+        if active_sessions:
+            s_lines = ["\n**已存认证会话（Auth Sessions — 自动注入同名 session_name）：**"]
+            for s in active_sessions[:8]:
+                role_tag = f"角色={s.role_hint}, " if s.role_hint else ""
+                key_names = ", ".join(list(s.cookies.keys())[:6]) or "(headers)"
+                s_lines.append(f"- `{s.session_name}` ({role_tag}cookie键=[{key_names}], gen={s.generation})")
+            auth_sec = "\n".join(s_lines)
+
         def _render_artifacts(items: list[str]) -> str:
             if not items:
                 return ""
@@ -514,6 +587,8 @@ class Blackboard(BaseModel):
             if disputed_sec:
                 parts.append(disputed_sec)
             parts.extend([surface_sec, hyp_sec, dead_sec])
+            if auth_sec:
+                parts.append(auth_sec)
             if flags_sec:
                 parts.append(flags_sec)
             if hints_sec:
@@ -539,7 +614,7 @@ class Blackboard(BaseModel):
                 return rendered
 
         # Last-resort guard: keep Attack Surface + Ruled Out + Flags + Hints intact cleanly
-        footer = "\n".join([s for s in (surface_sec, dead_sec, flags_sec, hints_sec) if s])
+        footer = "\n".join([s for s in (surface_sec, auth_sec, dead_sec, flags_sec, hints_sec) if s])
         head_budget = max(400, max_chars - len(footer) - 60)
         head = _assemble(verified_items[-3:], [], [], ev_cap=40)[:head_budget]
         return f"{head}\n... [早期记录已精简]\n{footer}"[:max_chars]

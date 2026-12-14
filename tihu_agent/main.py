@@ -25,6 +25,7 @@ from tihu_agent.tools import (
     AgentVsAgentProber,
     BaseTool,
     BashTool,
+    BatchProbeTool,
     BinaryTool,
     BrowserTool,
     CallbackListenerTool,
@@ -378,13 +379,15 @@ async def run_agent(args: argparse.Namespace) -> int:
         logger=logger,
     )
     active_challenge_ref: dict[str, str] = {"id": "subagent"}
+    main_http_tool = HttpTool()
     tools: list[BaseTool] = [
         BashTool(default_cwd=settings.workspace_dir),
         PythonTool(
             default_cwd=settings.workspace_dir,
             custom_scripts_dir=settings.custom_scripts_dir,
         ),
-        HttpTool(),
+        main_http_tool,
+        BatchProbeTool(http_tool=main_http_tool),
         BrowserTool(),
         CallbackListenerTool(),
         CodeTool(root_dir=settings.workspace_dir, restrict_to_root=True),

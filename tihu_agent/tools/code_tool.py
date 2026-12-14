@@ -22,50 +22,23 @@ class CodeTool(BaseTool):
     """Read-only source navigation, regex/keyword search, and line-numbered file/log reader."""
 
     name = "code_inspect"
-    description = (
-        "Inspect source directories or truncated full_log_path files. Actions: "
-        "'tree' (directory overview), 'search' (regex/substring match), 'read_lines' (1-indexed line slice)."
-    )
+    description = "Read-only file/log inspection: 'tree', 'search', 'read_lines'."
     parameters_schema = {
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
                 "enum": ["tree", "search", "read_lines"],
-                "description": "Inspection action.",
+                "description": "Action.",
             },
-            "path": {
-                "type": "string",
-                "description": "File or directory path (supports absolute full_log_path).",
-            },
-            "pattern": {
-                "type": "string",
-                "description": "Search pattern (required for action='search').",
-            },
-            "regex": {
-                "type": "boolean",
-                "description": "Interpret pattern as regex when true (default true).",
-            },
-            "include_glob": {
-                "type": "string",
-                "description": "Optional filename glob filter for search (e.g. '*.py').",
-            },
-            "start_line": {
-                "type": "integer",
-                "description": "1-indexed start line for read_lines (default 1).",
-            },
-            "end_line": {
-                "type": "integer",
-                "description": "1-indexed end line for read_lines (default start_line + 120).",
-            },
-            "max_depth": {
-                "type": "integer",
-                "description": "Maximum directory traversal depth for tree (default 3).",
-            },
-            "max_results": {
-                "type": "integer",
-                "description": "Maximum search matches to return (default 60).",
-            },
+            "path": {"type": "string", "description": "File/dir path (supports full_log_path)."},
+            "pattern": {"type": "string", "description": "Search pattern (for 'search')."},
+            "regex": {"type": "boolean", "description": "Regex mode (default true)."},
+            "include_glob": {"type": "string", "description": "Filename glob (e.g. '*.py')."},
+            "start_line": {"type": "integer", "description": "1-indexed start line (default 1)."},
+            "end_line": {"type": "integer", "description": "1-indexed end line (default start+120)."},
+            "max_depth": {"type": "integer", "description": "Tree depth (default 3)."},
+            "max_results": {"type": "integer", "description": "Max search hits (default 60)."},
         },
         "required": ["action", "path"],
         "additionalProperties": False,
