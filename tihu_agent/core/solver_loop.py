@@ -1402,16 +1402,13 @@ class SolverLoop:
                         model=r_resp.model,
                     )
                 parsed_dec = _extract_json_dict(r_resp.content)
-                reasoner_keys = {
-                    "execution_mode",
-                    "intents",
-                    "unlock_hint",
-                    "fallback_deep_pro",
-                    "deep_pro_goal",
-                    "reason_note",
-                    "stop_challenge",
-                }
-                if isinstance(parsed_dec, dict) and (set(parsed_dec.keys()) & reasoner_keys):
+                has_core_decision = isinstance(parsed_dec, dict) and (
+                    "execution_mode" in parsed_dec
+                    or bool(parsed_dec.get("intents"))
+                    or bool(str(parsed_dec.get("deep_pro_goal") or "").strip())
+                    or bool(parsed_dec.get("stop_challenge"))
+                )
+                if has_core_decision:
                     decision = ReasonerDecision.model_validate(parsed_dec)
                     reasoner_raw_ok = True
                     state.consecutive_reasoner_errors = 0
@@ -1447,7 +1444,7 @@ class SolverLoop:
                     data={"error": f"{type(exc).__name__}: {str(exc)[:200]}"},
                 )
 
-            if state.consecutive_reasoner_errors >= 3 or decision.stop_challenge:
+            if state.consecutive_reasoner_errors >= 5 or decision.stop_challenge:
                 await self._release_instance(
                     state, reset_messages=True, on_lifecycle_event=on_lifecycle_event
                 )
@@ -1734,6 +1731,7 @@ class SolverLoop:
                             deadline_mono=round_deadline,
                             log_dir=self.settings.logs_dir,
                             initial_sessions=seed_sessions or None,
+                            blackboard=state.blackboard,
                         )
                         for tk in tickets
                     ),
@@ -1983,7 +1981,7 @@ class SolverLoop:
                 state.stagnant_rounds += 1
             self._save_checkpoint(state)
 
-            if state.stagnant_rounds >= 5:
+            if state.stagnant_rounds >= 5 and not last_round_promising:
                 await self._release_instance(
                     state, reset_messages=True, on_lifecycle_event=on_lifecycle_event
                 )

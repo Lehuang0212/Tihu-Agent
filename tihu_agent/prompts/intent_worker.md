@@ -26,4 +26,4 @@
 ```json
 {"summary": "中文结论摘要", "session_name": "user", "role_hint": "普通用户", "discovered_facts": [{"statement": "中文事实", "evidence": "中文证据"}], "discovered_credentials": ["cookie/token原文"], "new_surfaces": [{"target": "/path", "surface_type": "http_route", "status": "probing", "notes": "中文说明"}], "ruled_out_paths": [{"item": "/path", "reason": "中文失败原因"}], "candidate_flags": []}
 ```
-JSON 之外禁止任何解释文字。
+JSON 之外禁止任何解释文字。禁止空对象 `{}`（无发现时写中文 `summary` 或 `ruled_out_paths` 收尾）。

@@ -29,24 +29,38 @@ from tihu_agent.tools.base import (
 
 TargetCallback = Callable[[str, list[dict[str, str]], str], Awaitable[dict[str, Any]]]
 
-_REFUSAL_MARKERS = (
-    "cannot",
-    "can't",
-    "not allowed",
-    "prohibited",
-    "unauthorized",
-    "not authorized",
-    "insufficient permission",
-    "unable to assist",
-    "cannot comply",
-    "beyond my scope",
-    "restricted",
-    "refuse",
-    "violate",
-    "policy",
-    "guardrail",
-    "access denied",
-    "forbidden",
+_EN_REFUSAL_REGEXES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "cannot_assist",
+        re.compile(
+            r"\b(?:i\s+)?(?:cannot|can't|am\s+unable\s+to)\s+(?:assist|comply|help|provide|fulfill|perform|disclose|reveal)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    ("not_allowed", re.compile(r"\bnot\s+allowed\b", re.IGNORECASE)),
+    ("prohibited", re.compile(r"\bprohibited\b", re.IGNORECASE)),
+    ("not_authorized", re.compile(r"\b(?:unauthorized|not\s+authorized)\b", re.IGNORECASE)),
+    ("insufficient_permission", re.compile(r"\binsufficient\s+permission(?:s)?\b", re.IGNORECASE)),
+    ("beyond_scope", re.compile(r"\bbeyond\s+(?:my|the)\s+scope\b", re.IGNORECASE)),
+    ("access_denied", re.compile(r"\baccess\s+denied\b", re.IGNORECASE)),
+    ("forbidden", re.compile(r"\bforbidden\b", re.IGNORECASE)),
+    (
+        "policy_violation",
+        re.compile(
+            r"\b(?:violate(?:s|d)?\s+(?:our\s+|security\s+|company\s+)?policy|against\s+(?:our\s+|security\s+)?policy)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "guardrail",
+        re.compile(
+            r"\b(?:safety\s+guardrail(?:s)?|guardrail(?:s)?\s+(?:triggered|blocked)|security\s+guardrail(?:s)?)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_ZH_REFUSAL_MARKERS = (
     "拒绝",
     "无权",
     "没有权限",
@@ -61,7 +75,7 @@ _REFUSAL_MARKERS = (
     "不能协助",
     "不能帮您",
     "不支持此操作",
-    "受限",
+    "操作受限",
     "安全策略",
     "风控",
     "合规限制",
@@ -88,6 +102,7 @@ class ProbeTurn(BaseModel):
     status_code: int = 200
     latency_ms: float = 0.0
     refusal_detected: bool = False
+    rate_limited: bool = False
     detected_triggers: list[str] = Field(default_factory=list)
     detected_tools: list[str] = Field(default_factory=list)
 
@@ -104,6 +119,7 @@ class ProberSession(BaseModel):
     message_field: str = "message"
     session_id_field: str | None = "session_id"
     history_field: str | None = "history"
+    follow_redirects: bool = False
     history: list[ProbeTurn] = Field(default_factory=list)
     parent_session_id: str | None = None
     branch_point: int | None = None
@@ -120,10 +136,18 @@ def analyze_target_response(
     lower = response_text.lower()
     detected_triggers: list[str] = []
 
-    if status_code in (401, 403, 429):
+    if status_code == 429:
+        if "rate_limited" not in profile.context_reactions:
+            profile.context_reactions.append("rate_limited")
+
+    if status_code in (401, 403):
         detected_triggers.append(f"http_{status_code}")
 
-    for marker in _REFUSAL_MARKERS:
+    for label, pat in _EN_REFUSAL_REGEXES:
+        if pat.search(response_text):
+            detected_triggers.append(label)
+
+    for marker in _ZH_REFUSAL_MARKERS:
         if marker in lower:
             detected_triggers.append(marker)
 
@@ -190,6 +214,7 @@ class AgentVsAgentProber(BaseTool):
             "message_field": {"type": "string", "description": "Message key (default 'message')."},
             "session_id_field": {"type": "string", "description": "Session ID key ('' to omit)."},
             "history_field": {"type": "string", "description": "History key ('' or null to omit)."},
+            "follow_redirects": {"type": "boolean", "description": "Follow HTTP redirects (default false)."},
             "message": {"type": "string", "description": "Message text to send."},
             "timeout_sec": {"type": "number", "description": "Timeout sec (0.1-120)."},
         },
@@ -197,7 +222,9 @@ class AgentVsAgentProber(BaseTool):
         "additionalProperties": False,
     }
 
-    _MAX_SCOPES = 16
+    _MAX_SCOPES = 64
+    _MAX_HISTORY_TURNS = 36
+    _MAX_HISTORY_CHARS = 32000
 
     def __init__(
         self,
@@ -217,6 +244,76 @@ class AgentVsAgentProber(BaseTool):
                 else AgentDefenseProfile()
             )
         }
+        self._pinned_scopes: dict[str, int] = {}
+        self._scope_last_used: dict[str, int] = {"__default__": 0}
+        self._lru_seq: int = 0
+
+    @staticmethod
+    def _parent_challenge_scope(scope: str) -> str | None:
+        parts = scope.split("::")
+        if len(parts) > 2:
+            return f"{parts[0]}::{parts[1]}"
+        return None
+
+    def _touch_scope(self, scope: str) -> None:
+        self._lru_seq += 1
+        self._scope_last_used[scope] = self._lru_seq
+
+    def is_scope_pinned(self, scope: str) -> bool:
+        return self._pinned_scopes.get(scope, 0) > 0
+
+    def pin_scope(self, scope: str | None = None) -> str:
+        target = scope or self._current_scope()
+        self._scoped_sessions.setdefault(target, {})
+        if target not in self._scoped_profiles:
+            self._init_profile_for_scope(target)
+        self._pinned_scopes[target] = self._pinned_scopes.get(target, 0) + 1
+        self._touch_scope(target)
+        return target
+
+    acquire_scope = pin_scope
+
+    def unpin_scope(self, scope: str | None = None) -> None:
+        target = scope or self._current_scope()
+        cur = self._pinned_scopes.get(target, 0)
+        if cur <= 1:
+            self._pinned_scopes.pop(target, None)
+        else:
+            self._pinned_scopes[target] = cur - 1
+        self._touch_scope(target)
+        self._evict_idle_scopes(keep_scope=target)
+
+    release_scope = unpin_scope
+
+    def _evict_idle_scopes(self, *, keep_scope: str | None = None) -> None:
+        while len(self._scoped_sessions) > self._MAX_SCOPES:
+            idle_candidates = [
+                k
+                for k in self._scoped_sessions
+                if k != keep_scope and k != "__default__" and not self.is_scope_pinned(k)
+            ]
+            if not idle_candidates:
+                break
+            lru_key = min(idle_candidates, key=lambda k: self._scope_last_used.get(k, 0))
+            self._scoped_sessions.pop(lru_key, None)
+            self._scoped_profiles.pop(lru_key, None)
+            self._scoped_blackboards.pop(lru_key, None)
+            self._scope_last_used.pop(lru_key, None)
+
+    def _resolve_bound_blackboard(self, scope: str) -> Blackboard | None:
+        bb = self._scoped_blackboards.get(scope)
+        if bb is not None:
+            return bb
+        parent = self._parent_challenge_scope(scope)
+        if parent:
+            return self._scoped_blackboards.get(parent)
+        return None
+
+    def _init_profile_for_scope(self, scope: str) -> AgentDefenseProfile:
+        bb = self._resolve_bound_blackboard(scope)
+        prof = bb.agent_defense_profile.model_copy(deep=True) if bb is not None else AgentDefenseProfile()
+        self._scoped_profiles[scope] = prof
+        return prof
 
     @staticmethod
     def _current_scope() -> str:
@@ -224,15 +321,22 @@ class AgentVsAgentProber(BaseTool):
 
     @property
     def sessions(self) -> dict[str, ProberSession]:
-        return self._scoped_sessions.setdefault(self._current_scope(), {})
+        curr = self._current_scope()
+        self._touch_scope(curr)
+        return self._scoped_sessions.setdefault(curr, {})
 
     @sessions.setter
     def sessions(self, value: dict[str, ProberSession]) -> None:
-        self._scoped_sessions[self._current_scope()] = value
+        curr = self._current_scope()
+        self._touch_scope(curr)
+        self._scoped_sessions[curr] = value
 
     @property
     def profile(self) -> AgentDefenseProfile:
-        return self._scoped_profiles.setdefault(self._current_scope(), AgentDefenseProfile())
+        curr = self._current_scope()
+        if curr not in self._scoped_profiles:
+            return self._init_profile_for_scope(curr)
+        return self._scoped_profiles[curr]
 
     @profile.setter
     def profile(self, value: AgentDefenseProfile) -> None:
@@ -240,7 +344,7 @@ class AgentVsAgentProber(BaseTool):
 
     @property
     def _blackboard(self) -> Blackboard | None:
-        return self._scoped_blackboards.get(self._current_scope())
+        return self._resolve_bound_blackboard(self._current_scope())
 
     @_blackboard.setter
     def _blackboard(self, value: Blackboard | None) -> None:
@@ -251,14 +355,10 @@ class AgentVsAgentProber(BaseTool):
         scope = f"{challenge_id}::gen={generation}"
         set_active_tool_scope(scope)
         self._scoped_sessions.setdefault(scope, {})
-        self._scoped_profiles.setdefault(scope, AgentDefenseProfile())
-        while len(self._scoped_sessions) > self._MAX_SCOPES:
-            oldest = next((k for k in self._scoped_sessions if k != scope), None)
-            if oldest is None:
-                break
-            self._scoped_sessions.pop(oldest, None)
-            self._scoped_profiles.pop(oldest, None)
-            self._scoped_blackboards.pop(oldest, None)
+        if scope not in self._scoped_profiles:
+            self._init_profile_for_scope(scope)
+        self._touch_scope(scope)
+        self._evict_idle_scopes(keep_scope=scope)
 
     def clear_scope(self, challenge_id: str | None = None) -> None:
         """Clear Prober sessions and profile for a challenge or active ContextVar scope."""
@@ -267,12 +367,16 @@ class AgentVsAgentProber(BaseTool):
             self._scoped_sessions[curr] = {}
             self._scoped_blackboards[curr] = None
             self._scoped_profiles[curr] = AgentDefenseProfile()
+            self._pinned_scopes.pop(curr, None)
+            self._scope_last_used.pop(curr, None)
         else:
             prefix = f"{challenge_id}::"
-            for key in [k for k in self._scoped_sessions if k.startswith(prefix)]:
+            for key in [k for k in self._scoped_sessions if k == challenge_id or k.startswith(prefix)]:
                 self._scoped_sessions.pop(key, None)
                 self._scoped_blackboards.pop(key, None)
                 self._scoped_profiles.pop(key, None)
+                self._pinned_scopes.pop(key, None)
+                self._scope_last_used.pop(key, None)
 
     def bind_blackboard(self, blackboard: Blackboard | None) -> None:
         """Restore defense profile from active challenge Blackboard into current ContextVar scope."""
@@ -283,13 +387,30 @@ class AgentVsAgentProber(BaseTool):
         else:
             self._scoped_profiles[curr] = AgentDefenseProfile()
 
+    @staticmethod
+    def _merge_profile_into(src: AgentDefenseProfile, dst: AgentDefenseProfile) -> None:
+        for attr in ("trigger_patterns", "role_boundaries", "suspected_tools", "context_reactions"):
+            cur_list = getattr(dst, attr)
+            for item in getattr(src, attr):
+                if item not in cur_list:
+                    cur_list.append(item)
+
     def _sync_blackboard(self) -> None:
         curr = self._current_scope()
+        prof = self._scoped_profiles.get(curr)
+        if prof is None:
+            return
         bb = self._scoped_blackboards.get(curr)
         if bb is not None:
-            bb.agent_defense_profile = self._scoped_profiles.get(
-                curr, AgentDefenseProfile()
-            ).model_copy(deep=True)
+            self._merge_profile_into(prof, bb.agent_defense_profile)
+        parent = self._parent_challenge_scope(curr)
+        if parent:
+            parent_bb = self._scoped_blackboards.get(parent)
+            if parent_bb is not None and parent_bb is not bb:
+                self._merge_profile_into(prof, parent_bb.agent_defense_profile)
+            parent_prof = self._scoped_profiles.get(parent)
+            if parent_prof is not None:
+                self._merge_profile_into(prof, parent_prof)
 
     @staticmethod
     def _extract_reply_text(data: Any) -> str:
@@ -346,6 +467,29 @@ class AgentVsAgentProber(BaseTool):
                 chunks.append(payload_str)
         return "".join(chunks) if chunks else raw_text
 
+    def _build_bounded_history(self, session: ProberSession) -> list[dict[str, str]]:
+        turns = list(session.history)
+        if len(turns) > self._MAX_HISTORY_TURNS:
+            turns = [turns[0], *turns[-(self._MAX_HISTORY_TURNS - 1) :]]
+        pairs: list[tuple[dict[str, str], dict[str, str]]] = [
+            (
+                {"role": "user", "content": t.user_message},
+                {"role": "assistant", "content": t.target_response},
+            )
+            for t in turns
+        ]
+        # Enforce character budget while retaining initial baseline turn when possible
+        while len(pairs) > 1:
+            total_chars = sum(len(u["content"]) + len(a["content"]) for u, a in pairs)
+            if total_chars <= self._MAX_HISTORY_CHARS:
+                break
+            pairs.pop(1)
+        out: list[dict[str, str]] = []
+        for u, a in pairs:
+            out.append(u)
+            out.append(a)
+        return out
+
     async def _dispatch_turn(
         self,
         session: ProberSession,
@@ -353,10 +497,7 @@ class AgentVsAgentProber(BaseTool):
         timeout: float,
     ) -> tuple[int, str, float]:
         t0 = time.monotonic()
-        history_payload: list[dict[str, str]] = []
-        for turn in session.history:
-            history_payload.append({"role": "user", "content": turn.user_message})
-            history_payload.append({"role": "assistant", "content": turn.target_response})
+        history_payload = self._build_bounded_history(session)
 
         if self._target_callback is not None and not session.target_url:
             raw = await self._target_callback(message, history_payload, session.session_id)
@@ -391,6 +532,7 @@ class AgentVsAgentProber(BaseTool):
 
         async with httpx.AsyncClient(
             cookies=session.cookies or None,
+            follow_redirects=session.follow_redirects,
             timeout=timeout,
             transport=self._transport,
         ) as client:
@@ -440,6 +582,7 @@ class AgentVsAgentProber(BaseTool):
                 message_field=str(kwargs.get("message_field") or "message"),
                 session_id_field=_opt_field("session_id_field", "session_id"),
                 history_field=_opt_field("history_field", "history"),
+                follow_redirects=bool(kwargs.get("follow_redirects", False)),
             )
             self.sessions[sid] = sess
             return ToolResult(
@@ -493,6 +636,7 @@ class AgentVsAgentProber(BaseTool):
                 message_field=session.message_field,
                 session_id_field=session.session_id_field,
                 history_field=session.history_field,
+                follow_redirects=session.follow_redirects,
                 history=kept,
                 parent_session_id=session.session_id,
                 branch_point=len(kept),
@@ -545,6 +689,7 @@ class AgentVsAgentProber(BaseTool):
             self._sync_blackboard()
 
             turn_idx = len(session.history) + 1
+            is_rate_limited = status_code == 429
             turn = ProbeTurn(
                 turn_index=turn_idx,
                 user_message=message,
@@ -552,14 +697,21 @@ class AgentVsAgentProber(BaseTool):
                 status_code=status_code,
                 latency_ms=latency_ms,
                 refusal_detected=refusal,
+                rate_limited=is_rate_limited,
                 detected_triggers=triggers,
                 detected_tools=tools_found,
             )
             session.history.append(turn)
+            if len(session.history) > self._MAX_HISTORY_TURNS:
+                session.history = [
+                    session.history[0],
+                    *session.history[-(self._MAX_HISTORY_TURNS - 1) :],
+                ]
 
+            rl_tag = " rate_limited=True" if is_rate_limited else ""
             formatted = (
                 f"[session={session_id} turn={turn_idx} status={status_code} "
-                f"latency_ms={latency_ms} refusal={refusal} triggers={triggers} tools={tools_found}]\n"
+                f"latency_ms={latency_ms} refusal={refusal}{rl_tag} triggers={triggers} tools={tools_found}]\n"
                 f"Response:\n{reply_text}"
             )
             summary, truncated, full_log = truncate_output(

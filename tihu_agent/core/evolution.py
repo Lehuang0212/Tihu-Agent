@@ -244,14 +244,22 @@ class EvolutionMemory:
                                 "cost_usd": cost if usage.usage_known else None,
                             },
                         )
-                if distilled is not None:
+                if distilled is not None and isinstance(distilled, dict) and len(distilled) > 0:
                     validated = PostMortemPayload.model_validate(distilled)
-                    effective_tactics = [
-                        _sanitize_cross_challenge_text(s)[:200] for s in validated.effective_tactics[:8]
+                    sanitized_tactics = [
+                        clean
+                        for s in validated.effective_tactics[:8]
+                        if (clean := _sanitize_cross_challenge_text(s)[:200])
                     ]
-                    dead_ends = [
-                        _sanitize_cross_challenge_text(s)[:200] for s in validated.dead_ends[:8]
+                    if sanitized_tactics:
+                        effective_tactics = sanitized_tactics
+                    sanitized_dead_ends = [
+                        clean
+                        for s in validated.dead_ends[:8]
+                        if (clean := _sanitize_cross_challenge_text(s)[:200])
                     ]
+                    if sanitized_dead_ends:
+                        dead_ends = sanitized_dead_ends
                     if validated.target_signatures:
                         signatures = [
                             _sanitize_cross_challenge_text(s)[:80] for s in validated.target_signatures[:12]

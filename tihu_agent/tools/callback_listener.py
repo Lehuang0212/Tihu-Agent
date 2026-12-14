@@ -127,14 +127,65 @@ class CallbackListenerTool(BaseTool):
 
     def __init__(self) -> None:
         self._scoped_listeners: dict[str, dict[str, _ScopedListener]] = {"__default__": {}}
+        self._pinned_scopes: dict[str, int] = {}
+        self._scope_last_used: dict[str, int] = {"__default__": 0}
+        self._lru_seq: int = 0
 
     @staticmethod
     def _current_scope() -> str:
         return get_active_tool_scope()
 
+    def _touch_scope(self, scope: str) -> None:
+        self._lru_seq += 1
+        self._scope_last_used[scope] = self._lru_seq
+
+    def is_scope_pinned(self, scope: str) -> bool:
+        return self._pinned_scopes.get(scope, 0) > 0
+
+    def pin_scope(self, scope: str | None = None) -> str:
+        target = scope or self._current_scope()
+        self._scoped_listeners.setdefault(target, {})
+        self._pinned_scopes[target] = self._pinned_scopes.get(target, 0) + 1
+        self._touch_scope(target)
+        return target
+
+    acquire_scope = pin_scope
+
+    def unpin_scope(self, scope: str | None = None) -> None:
+        target = scope or self._current_scope()
+        cur = self._pinned_scopes.get(target, 0)
+        if cur <= 1:
+            self._pinned_scopes.pop(target, None)
+        else:
+            self._pinned_scopes[target] = cur - 1
+        self._touch_scope(target)
+        self._evict_idle_scopes(keep_scope=target)
+
+    release_scope = unpin_scope
+
+    def _evict_idle_scopes(self, *, keep_scope: str | None = None) -> None:
+        while len(self._scoped_listeners) > self._MAX_SCOPES:
+            idle_candidates = [
+                k
+                for k in self._scoped_listeners
+                if k != keep_scope
+                and k != "__default__"
+                and not self.is_scope_pinned(k)
+                and not self._scoped_listeners.get(k)
+            ]
+            if not idle_candidates:
+                break
+            lru_key = min(idle_candidates, key=lambda k: self._scope_last_used.get(k, 0))
+            removed = self._scoped_listeners.pop(lru_key, {})
+            self._scope_last_used.pop(lru_key, None)
+            for entry in removed.values():
+                self._close_listener_entry(entry)
+
     @property
     def _listeners(self) -> dict[str, _ScopedListener]:
-        return self._scoped_listeners.setdefault(self._current_scope(), {})
+        curr = self._current_scope()
+        self._touch_scope(curr)
+        return self._scoped_listeners.setdefault(curr, {})
 
     @staticmethod
     def _close_listener_entry(entry: _ScopedListener) -> None:
@@ -148,26 +199,25 @@ class CallbackListenerTool(BaseTool):
         scope = f"{challenge_id}::gen={generation}"
         set_active_tool_scope(scope)
         self._scoped_listeners.setdefault(scope, {})
-        while len(self._scoped_listeners) > self._MAX_SCOPES:
-            oldest = next((k for k in self._scoped_listeners if k != scope), None)
-            if oldest is None:
-                break
-            removed = self._scoped_listeners.pop(oldest, {})
-            for entry in removed.values():
-                self._close_listener_entry(entry)
+        self._touch_scope(scope)
+        self._evict_idle_scopes(keep_scope=scope)
 
     def clear_scope(self, challenge_id: str | None = None) -> None:
         """Stop and remove all callback listeners for a challenge or active ContextVar scope."""
         if challenge_id is None:
             curr = self._current_scope()
             removed = self._scoped_listeners.pop(curr, {})
+            self._pinned_scopes.pop(curr, None)
+            self._scope_last_used.pop(curr, None)
             for entry in removed.values():
                 self._close_listener_entry(entry)
             self._scoped_listeners[curr] = {}
             return
         prefix = f"{challenge_id}::"
-        for key in [k for k in self._scoped_listeners if k.startswith(prefix)]:
+        for key in [k for k in self._scoped_listeners if k == challenge_id or k.startswith(prefix)]:
             removed = self._scoped_listeners.pop(key, {})
+            self._pinned_scopes.pop(key, None)
+            self._scope_last_used.pop(key, None)
             for entry in removed.values():
                 self._close_listener_entry(entry)
 
@@ -285,6 +335,12 @@ class CallbackListenerTool(BaseTool):
                 ent = holder.get("entry")
                 if ent is not None:
                     await self._handle_connection(ent, reader, writer)
+                    return
+                try:
+                    writer.close()
+                    await writer.wait_closed()
+                except Exception:
+                    pass
 
             try:
                 server = await asyncio.start_server(_cb, host=bind_host, port=requested_port)
@@ -308,7 +364,7 @@ class CallbackListenerTool(BaseTool):
             holder["entry"] = entry
             self._listeners[listener_id] = entry
 
-            ips = detect_reachable_ips()
+            ips = await asyncio.to_thread(detect_reachable_ips)
             primary_ip = ips[0] if ips else "127.0.0.1"
             urls = [f"http://{ip}:{actual_port}" for ip in ips[:4]]
             return ToolResult(

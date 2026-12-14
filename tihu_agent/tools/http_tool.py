@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -184,10 +185,31 @@ class HttpTool(BaseTool):
                 exported[sess_name] = cookies_dict
         return exported
 
+    def export_scoped_cookie_details(self, scope: str | None = None) -> dict[str, list[dict[str, str]]]:
+        """Export non-empty {session_name: [{name, value, domain, path}]} preserving Cookie domain/path."""
+        target_scope = scope or self._current_scope()
+        jars = self._scoped_jars.get(target_scope, {})
+        exported: dict[str, list[dict[str, str]]] = {}
+        for sess_name, jar in jars.items():
+            items = [
+                {
+                    "name": str(c.name),
+                    "value": str(c.value or ""),
+                    "domain": str(getattr(c, "domain", "") or ""),
+                    "path": str(getattr(c, "path", "/") or "/"),
+                }
+                for c in jar.jar
+                if c.name
+            ]
+            if items:
+                exported[sess_name] = items
+        return exported
+
     def import_scoped_sessions(
         self,
         scope: str | None,
         sessions: dict[str, dict[str, str]],
+        default_url: str = "",
     ) -> int:
         """Seed cookie jars for the target scope without mutating any sibling scope."""
         if not sessions:
@@ -196,6 +218,7 @@ class HttpTool(BaseTool):
         jars = self._scoped_jars.setdefault(target_scope, {})
         self._touch_scope(target_scope)
         self._evict_idle_scopes(keep_scope=target_scope)
+        default_domain = urlsplit(default_url).hostname or None if default_url else None
         loaded = 0
         for sess_name, cookies_map in sessions.items():
             sname = str(sess_name).strip()
@@ -203,7 +226,7 @@ class HttpTool(BaseTool):
                 continue
             jar = jars.setdefault(sname, httpx.Cookies())
             for k, v in cookies_map.items():
-                jar.set(str(k), str(v))
+                jar.set(str(k), str(v), domain=default_domain, path="/")
             loaded += 1
         return loaded
 
@@ -235,16 +258,20 @@ class HttpTool(BaseTool):
         if session_name and kwargs.get("reset_session"):
             self._session_jars.pop(session_name, None)
 
+        target_domain = urlsplit(url).hostname or None
         jar: httpx.Cookies | None = None
         if session_name:
             jar = self._session_jars.setdefault(session_name, httpx.Cookies())
             for k, v in explicit_cookies.items():
-                jar.set(str(k), str(v))
+                jar.set(str(k), str(v), domain=target_domain, path="/")
         elif explicit_cookies:
             jar = httpx.Cookies()
             for k, v in explicit_cookies.items():
-                jar.set(str(k), str(v))
+                jar.set(str(k), str(v), domain=target_domain, path="/")
 
+        bytes_capped = False
+        raw_chunks: list[bytes] = []
+        total_read = 0
         try:
             async with httpx.AsyncClient(
                 cookies=jar,
@@ -259,10 +286,33 @@ class HttpTool(BaseTool):
                 }
                 if json_body is not None:
                     req_kwargs["json"] = json_body
+                elif isinstance(data, dict):
+                    req_kwargs["data"] = data
                 elif data is not None:
                     req_kwargs["content"] = data if isinstance(data, (str, bytes)) else str(data)
 
-                resp = await client.request(method, url, **req_kwargs)
+                async with client.stream(method, url, **req_kwargs) as resp:
+                    status_code = resp.status_code
+                    reason_phrase = resp.reason_phrase
+                    final_url = str(resp.url)
+                    redirect_count = len(resp.history)
+                    resp_headers = list(resp.headers.items())
+                    resp_encoding = resp.encoding or "utf-8"
+                    resp_cookies = resp.cookies
+                    async for chunk in resp.aiter_bytes(65536):
+                        if not chunk:
+                            continue
+                        rem = self.max_response_bytes - total_read
+                        if rem <= 0:
+                            bytes_capped = True
+                            break
+                        if len(chunk) > rem:
+                            raw_chunks.append(chunk[:rem])
+                            total_read = self.max_response_bytes
+                            bytes_capped = True
+                            break
+                        raw_chunks.append(chunk)
+                        total_read += len(chunk)
                 if session_name:
                     self._session_jars[session_name] = client.cookies
         except httpx.TimeoutException:
@@ -278,25 +328,22 @@ class HttpTool(BaseTool):
                 error=type(exc).__name__,
             )
 
-        header_lines = "\n".join(f"  {k}: {v}" for k, v in resp.headers.items())
-        jar_obj = self._session_jars[session_name] if session_name else resp.cookies
+        header_lines = "\n".join(f"  {k}: {v}" for k, v in resp_headers)
+        jar_obj = self._session_jars[session_name] if session_name else resp_cookies
         cookie_entries = [
-            f"{c.name}={c.value} (path={c.path or '/'})"
+            f"{c.name}={c.value} (domain={c.domain or target_domain or ''}, path={c.path or '/'})"
             for c in jar_obj.jar
         ]
         cookie_summary = "; ".join(cookie_entries) if cookie_entries else "(none)"
-        raw_bytes = resp.content
-        if len(raw_bytes) > self.max_response_bytes:
-            encoding = resp.encoding or "utf-8"
-            body_text = raw_bytes[: self.max_response_bytes].decode(encoding, errors="replace")
-            body_text += f"\n... [RESPONSE_BYTES_CAPPED {len(raw_bytes)} -> {self.max_response_bytes}]"
-        else:
-            body_text = resp.text
+        raw_bytes = b"".join(raw_chunks)
+        body_text = raw_bytes.decode(resp_encoding, errors="replace")
+        if bytes_capped:
+            body_text += f"\n... [RESPONSE_BYTES_CAPPED >{self.max_response_bytes}]"
         session_tag = f"Session: {session_name}\n" if session_name else ""
         formatted = (
-            f"HTTP {resp.status_code} {resp.reason_phrase}\n"
-            f"Final-URL: {resp.url}\n"
-            f"Redirects: {len(resp.history)}\n"
+            f"HTTP {status_code} {reason_phrase}\n"
+            f"Final-URL: {final_url}\n"
+            f"Redirects: {redirect_count}\n"
             f"{session_tag}"
             f"Headers:\n{header_lines}\n"
             f"Cookies: {cookie_summary}\n"

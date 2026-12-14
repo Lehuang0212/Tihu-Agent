@@ -7,7 +7,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import parse_qsl, quote
+from urllib.parse import parse_qsl, quote, urlsplit
 from uuid import uuid4
 
 import httpx
@@ -150,17 +150,33 @@ class BatchProbeTool(BaseTool):
     def bind_http_tool(self, http_tool: HttpTool | None) -> None:
         self._http_tool = http_tool
 
-    def _resolve_session_cookies(self, session_name: str) -> httpx.Cookies | None:
+    def _resolve_session_cookies(self, session_name: str, url: str = "") -> httpx.Cookies | None:
         if not session_name or self._http_tool is None:
             return None
         scope = get_active_tool_scope()
+        target_host = urlsplit(url).hostname or "" if url else ""
+        jar = httpx.Cookies()
+        if hasattr(self._http_tool, "export_scoped_cookie_details"):
+            details = self._http_tool.export_scoped_cookie_details(scope)
+            cookie_items = details.get(session_name)
+            if not cookie_items:
+                return None
+            for item in cookie_items:
+                c_dom = str(item.get("domain") or target_host)
+                c_path = str(item.get("path") or "/")
+                jar.set(
+                    str(item["name"]),
+                    str(item["value"]),
+                    domain=c_dom or None,
+                    path=c_path,
+                )
+            return jar
         sessions = self._http_tool.export_scoped_sessions(scope)
         cookie_map = sessions.get(session_name)
         if not cookie_map:
             return None
-        jar = httpx.Cookies()
         for k, v in cookie_map.items():
-            jar.set(str(k), str(v))
+            jar.set(str(k), str(v), domain=target_host or None, path="/")
         return jar
 
     @staticmethod
@@ -187,7 +203,7 @@ class BatchProbeTool(BaseTool):
 
         method = str(kwargs.get("method", "GET") or "GET").upper()
         session_name = str(kwargs.get("session_name") or "").strip()
-        cookies = self._resolve_session_cookies(session_name)
+        cookies = self._resolve_session_cookies(session_name, url)
         base_headers = dict(kwargs.get("headers") or {})
         base_params = dict(kwargs.get("params") or {})
         base_data = kwargs.get("data")
@@ -266,7 +282,16 @@ class BatchProbeTool(BaseTool):
         t0 = time.monotonic()
 
         async def _probe_one(client: httpx.AsyncClient, idx: int, payload: str) -> dict[str, Any]:
-            req_url = url.replace("{FUZZ}", payload) if "{FUZZ}" in url else url
+            if "{FUZZ}" in url:
+                q_pos = url.find("?")
+                if q_pos != -1:
+                    base_part = url[:q_pos].replace("{FUZZ}", payload)
+                    query_part = url[q_pos:].replace("{FUZZ}", quote(payload, safe=""))
+                    req_url = base_part + query_part
+                else:
+                    req_url = url.replace("{FUZZ}", payload)
+            else:
+                req_url = url
             req_headers = _substitute_fuzz(dict(base_headers), payload)
             req_params = _substitute_fuzz(dict(base_params), payload)
             req_data = _substitute_fuzz(base_data, payload) if base_data is not None else None
@@ -310,7 +335,11 @@ class BatchProbeTool(BaseTool):
                 try:
                     resp = await client.request(method, req_url, **req_kwargs)
                     body_txt = resp.content[:131072].decode(resp.encoding or "utf-8", errors="replace")
-                    flags = [fl for fl, _ in extract_non_placeholder_flags(body_txt)]
+                    flags = [
+                        fl
+                        for fl, _ in extract_non_placeholder_flags(body_txt)
+                        if fl not in payload and fl not in req_url
+                    ]
                     return {
                         "idx": idx,
                         "payload": payload,
@@ -337,6 +366,7 @@ class BatchProbeTool(BaseTool):
                         "error": type(exc).__name__,
                     }
 
+        timed_out = False
         async with httpx.AsyncClient(
             cookies=cookies,
             follow_redirects=follow_redirects,
@@ -344,22 +374,30 @@ class BatchProbeTool(BaseTool):
             timeout=per_req_timeout,
             transport=self._transport,
         ) as client:
+            tasks = [asyncio.create_task(_probe_one(client, i, p)) for i, p in enumerate(payloads)]
             try:
-                results = await asyncio.wait_for(
-                    asyncio.gather(*(_probe_one(client, i, p) for i, p in enumerate(payloads))),
-                    timeout=total_timeout,
-                )
-                records = list(results)
+                for fut in asyncio.as_completed(tasks, timeout=total_timeout):
+                    records.append(await fut)
             except asyncio.TimeoutError:
-                return ToolResult(
-                    ok=False,
-                    summary=f"batch_probe fuzz_payloads timed out after {total_timeout:.1f}s.",
-                    error="timeout",
-                )
+                timed_out = True
+            finally:
+                for t in tasks:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
 
+        if timed_out and not records:
+            return ToolResult(
+                ok=False,
+                summary=f"batch_probe fuzz_payloads timed out after {total_timeout:.1f}s (partial: 0/{len(payloads)}).",
+                error="timeout",
+            )
+
+        records.sort(key=lambda r: int(r["idx"]))
         elapsed = round(time.monotonic() - t0, 3)
+        partial_tag = f" (partial: {len(records)}/{len(payloads)})" if timed_out else ""
         raw_dump_lines = [
-            f"# batch_probe fuzz_payloads {method} {url} ({len(records)} payloads, {elapsed}s, session={session_name or 'none'})"
+            f"# batch_probe fuzz_payloads {method} {url} ({len(records)}/{len(payloads)} payloads{partial_tag}, {elapsed}s, session={session_name or 'none'})"
         ]
         flag_hits: list[tuple[str, str]] = []
         seen_flag_vals: set[str] = set()
@@ -389,11 +427,17 @@ class BatchProbeTool(BaseTool):
             hit_s = ", ".join(f"{fl} (payload={p!r})" for fl, p in flag_hits[:4])
             summary_lines.append(f"[FLAG_HIT] 实测命中 Flag: {hit_s}")
         summary_lines.append(
-            f"batch_probe fuzz_payloads: {method} {url} | 载荷={len(records)} | 聚类数={len(clusters)} | 耗时={elapsed}s"
+            f"batch_probe fuzz_payloads: {method} {url} | 载荷={len(records)}{partial_tag} | 聚类数={len(clusters)} | 耗时={elapsed}s"
             + (f" | session={session_name}" if session_name else "")
         )
         sorted_clusters = sorted(clusters.items(), key=lambda kv: len(kv[1]), reverse=True)
-        for idx_c, ((st, l_key, loc, hint), items) in enumerate(sorted_clusters[:10], 1):
+        top_large = sorted_clusters[:6]
+        top_keys = {k for k, _ in top_large}
+        small_anomalies = [
+            (k, items) for k, items in sorted_clusters if len(items) <= 2 and k not in top_keys
+        ]
+        selected_clusters = top_large + small_anomalies
+        for idx_c, ((st, l_key, loc, hint), items) in enumerate(selected_clusters, 1):
             lens = [x["length"] for x in items]
             len_desc = f"{lens[0]}" if min(lens) == max(lens) else f"{min(lens)}..{max(lens)} (bucket~{l_key})"
             samples = ", ".join(repr(x["payload"]) for x in items[:3])
@@ -453,13 +497,21 @@ class BatchProbeTool(BaseTool):
             }
             if isinstance(base_json, dict):
                 req_kwargs["json"] = base_json
+            elif isinstance(base_data, dict):
+                req_kwargs["data"] = base_data
             elif base_data is not None:
                 req_kwargs["content"] = base_data if isinstance(base_data, (str, bytes)) else str(base_data)
 
             try:
                 resp = await client.request(method, url, **req_kwargs)
                 body_txt = resp.content[:65536].decode(resp.encoding or "utf-8", errors="replace")
-                flags = [fl for fl, _ in extract_non_placeholder_flags(body_txt)]
+                raw_data_str = str(base_data or "")
+                raw_json_str = str(base_json or "")
+                flags = [
+                    fl
+                    for fl, _ in extract_non_placeholder_flags(body_txt)
+                    if fl not in url and fl not in raw_data_str and fl not in raw_json_str
+                ]
                 return {
                     "idx": idx,
                     "status": resp.status_code,
@@ -480,6 +532,8 @@ class BatchProbeTool(BaseTool):
                     "error": type(exc).__name__,
                 }
 
+        results: list[dict[str, Any]] = []
+        timed_out = False
         async with httpx.AsyncClient(
             cookies=cookies,
             follow_redirects=follow_redirects,
@@ -487,25 +541,32 @@ class BatchProbeTool(BaseTool):
             timeout=per_req_timeout,
             transport=self._transport,
         ) as client:
+            tasks = [asyncio.create_task(_fire(client, i)) for i in range(burst)]
             try:
-                results = list(
-                    await asyncio.wait_for(
-                        asyncio.gather(*(_fire(client, i) for i in range(burst))),
-                        timeout=total_timeout,
-                    )
-                )
+                for fut in asyncio.as_completed(tasks, timeout=total_timeout):
+                    results.append(await fut)
             except asyncio.TimeoutError:
-                return ToolResult(
-                    ok=False,
-                    summary=f"batch_probe race_burst timed out after {total_timeout:.1f}s.",
-                    error="timeout",
-                )
+                timed_out = True
+            finally:
+                for t in tasks:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
 
+        if timed_out and not results:
+            return ToolResult(
+                ok=False,
+                summary=f"batch_probe race_burst timed out after {total_timeout:.1f}s (partial: 0/{burst}).",
+                error="timeout",
+            )
+
+        results.sort(key=lambda r: int(r["idx"]))
         elapsed = round(time.monotonic() - t0, 3)
+        partial_tag = f" (partial: {len(results)}/{burst})" if timed_out else ""
         status_counts: dict[int, int] = {}
         diff_groups: dict[tuple[int, int, str], int] = {}
         flag_hits: list[str] = []
-        raw_lines = [f"# batch_probe race_burst {method} {url} burst={burst} elapsed={elapsed}s"]
+        raw_lines = [f"# batch_probe race_burst {method} {url} burst={len(results)}/{burst}{partial_tag} elapsed={elapsed}s"]
 
         for r in results:
             st = int(r["status"])
@@ -523,12 +584,14 @@ class BatchProbeTool(BaseTool):
             lines.append(f"[FLAG_HIT] 并发竞态命中 Flag: {', '.join(flag_hits[:4])}")
         dist_s = ", ".join(f"{st}:{cnt}" for st, cnt in sorted(status_counts.items()))
         lines.append(
-            f"batch_probe race_burst: {method} {url} | 并发={burst} | 状态分布=[{dist_s}] | 耗时={elapsed}s"
+            f"batch_probe race_burst: {method} {url} | 并发={len(results)}{partial_tag} | 状态分布=[{dist_s}] | 耗时={elapsed}s"
             + (f" | session={session_name}" if session_name else "")
         )
-        for idx_g, ((st, ln, snip), cnt) in enumerate(
-            sorted(diff_groups.items(), key=lambda kv: kv[1], reverse=True)[:6], 1
-        ):
+        sorted_groups = sorted(diff_groups.items(), key=lambda kv: kv[1], reverse=True)
+        top_groups = sorted_groups[:6]
+        top_gkeys = {k for k, _ in top_groups}
+        small_groups = [(k, cnt) for k, cnt in sorted_groups if cnt <= 2 and k not in top_gkeys]
+        for idx_g, ((st, ln, snip), cnt) in enumerate(top_groups + small_groups, 1):
             lines.append(f"G{idx_g}(x{cnt}): HTTP {st} len={ln} | {snip}")
         if full_log_path:
             lines.append(f"[full_log_path={full_log_path}]")

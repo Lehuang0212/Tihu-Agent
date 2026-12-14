@@ -5,7 +5,7 @@ FROM --platform=linux/amd64 python:3.12-slim
 
 ARG USE_CN_MIRROR=1
 ARG GIT_COMMIT=unknown
-ARG APP_VERSION=0.5.2
+ARG APP_VERSION=0.5.3
 
 LABEL org.opencontainers.image.revision="${GIT_COMMIT}" \
       org.opencontainers.image.version="${APP_VERSION}"
@@ -34,8 +34,7 @@ RUN bash -c ' \
                 sed -i "s|deb.debian.org|$MIRROR|g; s|security.debian.org|$MIRROR|g" "$f"; \
             fi; \
         done; \
-        pip config set global.index-url "http://${MIRROR}/pypi/simple/"; \
-        pip config set global.trusted-host "$MIRROR"; \
+        pip config set global.index-url "https://${MIRROR}/pypi/simple/"; \
     else \
         echo "Using official Debian/PyPI sources (USE_CN_MIRROR=${USE_CN_MIRROR})"; \
     fi; \
@@ -58,7 +57,11 @@ RUN bash -c ' \
         procps \
         git \
         ffuf \
+        php-cli \
+        libcap2-bin \
+        cron \
         tesseract-ocr \
+        tesseract-ocr-chi-sim \
     && rm -rf /var/lib/apt/lists/* \
 '
 
@@ -89,7 +92,7 @@ RUN pip install --no-cache-dir \
     && chmod -R a+rX /ms-playwright \
     && rm -rf /var/lib/apt/lists/*
 
-COPY pyproject.toml README.md ./
+COPY pyproject.toml README.md CHALLENGES_API.md SDK_API.md Global-Plan.md ./
 COPY config/ ./config/
 COPY tihu_agent/ ./tihu_agent/
 COPY wordlists/ ./wordlists/
@@ -99,8 +102,8 @@ RUN pip install --no-cache-dir --no-deps --no-build-isolation . \
     && mkdir -p /app/workspace_data/checkpoints \
                 /app/workspace_data/evolution_db/custom_scripts \
                 /app/workspace_data/logs \
-    && chown -R root:root /app/config /app/tihu_agent /app/wordlists /app/pyproject.toml /app/README.md \
-    && chmod -R a-w /app/config /app/tihu_agent /app/wordlists /app/pyproject.toml /app/README.md \
+    && chown -R root:root /app/config /app/tihu_agent /app/wordlists /app/pyproject.toml /app/README.md /app/CHALLENGES_API.md /app/SDK_API.md /app/Global-Plan.md \
+    && chmod -R a-w /app/config /app/tihu_agent /app/wordlists /app/pyproject.toml /app/README.md /app/CHALLENGES_API.md /app/SDK_API.md /app/Global-Plan.md \
     && chown -R tihu:tihu /app/workspace_data
 
 USER tihu

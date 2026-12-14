@@ -596,6 +596,7 @@ class IntentWorker:
         deadline_mono: float | None = None,
         log_dir: Path | None = None,
         initial_sessions: dict[str, dict[str, str]] | None = None,
+        blackboard: Any = None,
     ) -> IntentObservation:
         """Execute a bounded stateless exploration branch inside an isolated ContextVar scope."""
         max_steps_cap = max(1, min(int(ticket.max_steps), int(self.settings.budget.intent_worker_max_steps), 10))
@@ -660,6 +661,11 @@ class IntentWorker:
             with scoped_tool_context(worker_scope):
                 for t_name in self.registry.list_names():
                     tobj = self.registry.get(t_name)
+                    if blackboard is not None and hasattr(tobj, "bind_blackboard") and callable(getattr(tobj, "bind_blackboard")):
+                        try:
+                            tobj.bind_blackboard(blackboard)
+                        except Exception:
+                            pass
                     if hasattr(tobj, "pin_scope") and callable(getattr(tobj, "pin_scope")):
                         try:
                             tobj.pin_scope(worker_scope)
@@ -670,7 +676,7 @@ class IntentWorker:
                         tobj = self.registry.get(t_name)
                         if hasattr(tobj, "import_scoped_sessions") and callable(getattr(tobj, "import_scoped_sessions")):
                             try:
-                                if t_name == "browser_inspect":
+                                if t_name in ("browser_inspect", "http_client"):
                                     tobj.import_scoped_sessions(
                                         worker_scope,
                                         initial_sessions,

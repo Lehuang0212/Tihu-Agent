@@ -23,14 +23,41 @@ class DocSearchHit(BaseModel):
     snippet: str
 
 
+_SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("xss", "跨站脚本", "跨站"),
+    ("ssti", "模板注入"),
+    ("lfi", "文件包含"),
+    ("sqli", "sql注入", "sql"),
+    ("race", "竞态", "并发竞争"),
+    ("prompt", "提示注入"),
+    ("injection", "注入"),
+)
+
+
 def _tokenize(text: str) -> set[str]:
     tokens: set[str] = set()
     for m in _TOKEN_RE.findall(text.lower()):
         tokens.add(m)
+        if "_" in m:
+            for part in m.split("_"):
+                if len(part) >= 2:
+                    tokens.add(part)
         if re.match(r"^[\u4e00-\u9fff]{3,}$", m):
             for i in range(len(m) - 1):
                 tokens.add(m[i : i + 2])
     return tokens
+
+
+def _expand_query_synonyms(query: str, core_tokens: set[str]) -> set[str]:
+    q_low = query.lower()
+    expanded: set[str] = set()
+    for grp in _SYNONYM_GROUPS:
+        if any(term in core_tokens or term in q_low for term in grp):
+            for term in grp:
+                expanded |= _tokenize(term)
+    if "prompt injection" in q_low or "提示注入" in q_low:
+        expanded |= {"prompt", "injection", "提示注入", "提示", "注入"}
+    return expanded - core_tokens
 
 
 def _collect_safe_doc_files(
@@ -117,26 +144,37 @@ def _extract_keyword_centered_snippet(
 def _split_markdown_chunks(lines: list[str]) -> list[tuple[int, int, str, str, bool]]:
     """Split Markdown by `## ` level-2 headings into complete intact sections.
 
-    Ignores `## ` lines inside fenced code blocks (``` or ~~~).
+    Uses a CommonMark-compliant fence state machine (records opening char/length,
+    requires matching char with length >= opening and no info string to close,
+    resets at EOF per call).
     Returns list of (start_1idx, end_1idx, heading_line, chunk_text, is_intro).
     """
     h2_indices: list[int] = []
-    fence_marker: str | None = None
+    fence_char: str | None = None
+    fence_len: int = 0
     for i, line in enumerate(lines):
         stripped = line.lstrip()
-        if fence_marker is None:
-            if stripped.startswith("```"):
-                fence_marker = "```"
-                continue
-            if stripped.startswith("~~~"):
-                fence_marker = "~~~"
-                continue
+        if fence_char is None:
+            m_open = re.match(r"^(`{3,}|~{3,})(.*)$", stripped)
+            if m_open:
+                seq = m_open.group(1)
+                info = m_open.group(2)
+                if not (seq[0] == "`" and "`" in info):
+                    fence_char = seq[0]
+                    fence_len = len(seq)
+                    continue
         else:
-            if stripped.startswith(fence_marker):
-                fence_marker = None
+            m_close = re.match(r"^(`{3,}|~{3,})\s*$", stripped)
+            if m_close:
+                seq = m_close.group(1)
+                if seq[0] == fence_char and len(seq) >= fence_len:
+                    fence_char = None
+                    fence_len = 0
             continue
         if line.startswith("## "):
             h2_indices.append(i)
+    fence_char = None
+    fence_len = 0
     if not h2_indices:
         # Plain/unsectioned doc: sliding 8-line windows
         out: list[tuple[int, int, str, str, bool]] = []
@@ -194,6 +232,7 @@ def search_docs(
     q_tokens = _tokenize(query)
     if not q_tokens:
         return []
+    syn_tokens = _expand_query_synonyms(query, q_tokens)
 
     root = (project_root or PROJECT_ROOT).resolve()
     scored_hits: list[tuple[tuple[float, int, int, int], DocSearchHit]] = []
@@ -205,25 +244,29 @@ def search_docs(
         file_rev = f"{corpus_version}:{hashlib.sha256(text.encode('utf-8')).hexdigest()[:10]}"
         lines = text.splitlines()
 
-        best_key: tuple[float, int, int, int] | None = None
-        best_span = "L1-L1"
-        best_snippet = ""
+        doc_candidates: list[tuple[tuple[float, int, int, int], str, DocSearchHit]] = []
+        seen_spans: set[str] = set()
 
         for s_line, e_line, heading, chunk, is_intro in _split_markdown_chunks(lines):
             c_tokens = _tokenize(chunk)
-            matched = q_tokens & c_tokens
-            overlap = len(matched)
-            if overlap == 0:
+            core_matched = q_tokens & c_tokens
+            syn_matched = syn_tokens & c_tokens
+            matched = core_matched | syn_matched
+            if not matched:
                 continue
 
+            overlap_weight = float(len(core_matched)) + 0.7 * float(len(syn_matched))
             h_tokens = _tokenize(heading) if heading else set()
-            heading_hits = len(q_tokens & h_tokens)
+            heading_hits = float(len(q_tokens & h_tokens)) + 0.7 * float(len(syn_tokens & h_tokens))
             chunk_low = chunk.lower()
             tf_hits = sum(chunk_low.count(tok) for tok in matched)
 
-            score = float(overlap) / (len(q_tokens) ** 0.5)
-            score += 1.5 * float(heading_hits)
+            score = overlap_weight / (len(q_tokens) ** 0.5)
+            score += 0.6 * heading_hits
             score += min(0.8, 0.08 * float(tf_hits))
+            # Mild length normalization so bloated chunks do not crowd out crisp KB blocks
+            len_norm = 1.0 / (1.0 + 0.06 * max(0.0, (len(chunk) / 400.0) - 1.0))
+            score *= len_norm
             if is_intro:
                 score *= 0.5
             if is_kb:
@@ -231,28 +274,41 @@ def search_docs(
             elif is_prompt:
                 score *= 1.1
 
-            rank_key = (round(score, 6), overlap, tf_hits, 1 if is_kb else 0)
-            if best_key is None or rank_key > best_key:
-                best_key = rank_key
-                best_span = f"L{s_line}-L{e_line}"
-                cap = 1200 if is_kb else 800
-                best_snippet = _extract_keyword_centered_snippet(
-                    chunk, heading, matched, query, cap
-                )
-
-        if best_key is not None:
-            scored_hits.append(
+            span_str = f"L{s_line}-L{e_line}"
+            if span_str in seen_spans:
+                continue
+            seen_spans.add(span_str)
+            cap = 1200 if is_kb else 800
+            snippet = _extract_keyword_centered_snippet(
+                chunk, heading, matched, query, cap
+            )
+            rank_key = (round(score, 6), len(core_matched), tf_hits, 1 if is_kb else 0)
+            sec_key = heading if heading else span_str
+            doc_candidates.append(
                 (
-                    best_key,
+                    rank_key,
+                    sec_key,
                     DocSearchHit(
                         doc_id=doc_id,
                         revision=file_rev,
-                        span=best_span,
-                        score=round(best_key[0], 4),
-                        snippet=best_snippet,
+                        span=span_str,
+                        score=round(rank_key[0], 4),
+                        snippet=snippet,
                     ),
                 )
             )
+
+        doc_candidates.sort(key=lambda item: item[0], reverse=True)
+        selected_doc_hits: list[tuple[tuple[float, int, int, int], DocSearchHit]] = []
+        seen_section_keys: set[str] = set()
+        for rkey, sec_key, hit in doc_candidates:
+            if sec_key in seen_section_keys:
+                continue
+            seen_section_keys.add(sec_key)
+            selected_doc_hits.append((rkey, hit))
+            if len(selected_doc_hits) >= 2:
+                break
+        scored_hits.extend(selected_doc_hits)
 
     scored_hits.sort(key=lambda item: item[0], reverse=True)
     return [hit for _, hit in scored_hits[:limit]]

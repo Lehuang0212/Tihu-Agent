@@ -195,10 +195,65 @@ async def run_subprocess_safe(
             proc = await asyncio.create_subprocess_exec(*cmd, **spawn_kwargs)
 
         _ACTIVE_PROCS_BY_SCOPE.setdefault(scope_key, set()).add(proc)
+        out_chunks: list[bytes] = []
+        err_chunks: list[bytes] = []
+        cap_state: dict[str, Any] = {"total": 0, "capped": False}
+        cap_event = asyncio.Event()
+
+        async def _drain_stream(
+            stream: asyncio.StreamReader | None,
+            sink: list[bytes],
+        ) -> None:
+            if stream is None:
+                return
+            while True:
+                chunk = await stream.read(65536)
+                if not chunk:
+                    break
+                rem = _MAX_SUBPROCESS_CAPTURE_BYTES - int(cap_state["total"])
+                if rem <= 0:
+                    cap_state["capped"] = True
+                    cap_event.set()
+                    break
+                if len(chunk) > rem:
+                    sink.append(chunk[:rem])
+                    cap_state["total"] = _MAX_SUBPROCESS_CAPTURE_BYTES
+                    cap_state["capped"] = True
+                    cap_event.set()
+                    break
+                sink.append(chunk)
+                cap_state["total"] = int(cap_state["total"]) + len(chunk)
+
+        stdout_task = asyncio.create_task(_drain_stream(proc.stdout, out_chunks))
+        stderr_task = asyncio.create_task(_drain_stream(proc.stderr, err_chunks))
+        wait_task = asyncio.create_task(proc.wait())
+
+        async def _collect_with_cap() -> None:
+            all_done = asyncio.gather(stdout_task, stderr_task, wait_task)
+            cap_task = asyncio.create_task(cap_event.wait())
+            done, _ = await asyncio.wait(
+                [all_done, cap_task], return_when=asyncio.FIRST_COMPLETED
+            )
+            if cap_event.is_set():
+                await terminate_process_tree(proc)
+                for t in (stdout_task, stderr_task, wait_task):
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(stdout_task, stderr_task, wait_task, return_exceptions=True)
+            else:
+                if not cap_task.done():
+                    cap_task.cancel()
+                    await asyncio.gather(cap_task, return_exceptions=True)
+                await all_done
+
         try:
-            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            await asyncio.wait_for(_collect_with_cap(), timeout=timeout)
         except asyncio.TimeoutError:
             await terminate_process_tree(proc)
+            for t in (stdout_task, stderr_task, wait_task):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(stdout_task, stderr_task, wait_task, return_exceptions=True)
             return ToolResult(
                 ok=False,
                 summary=f"Command timed out after {timeout:.1f}s and process group was terminated.",
@@ -207,6 +262,10 @@ async def run_subprocess_safe(
         except BaseException:
             if proc.returncode is None:
                 await terminate_process_tree(proc)
+            for t in (stdout_task, stderr_task, wait_task):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(stdout_task, stderr_task, wait_task, return_exceptions=True)
             raise
         finally:
             procs = _ACTIVE_PROCS_BY_SCOPE.get(scope_key)
@@ -215,13 +274,15 @@ async def run_subprocess_safe(
                 if not procs:
                     _ACTIVE_PROCS_BY_SCOPE.pop(scope_key, None)
 
-    stdout = strip_ansi(stdout_b[:_MAX_SUBPROCESS_CAPTURE_BYTES].decode("utf-8", errors="replace"))
-    stderr = strip_ansi(stderr_b[:_MAX_SUBPROCESS_CAPTURE_BYTES].decode("utf-8", errors="replace"))
+    stdout = strip_ansi(b"".join(out_chunks).decode("utf-8", errors="replace"))
+    stderr = strip_ansi(b"".join(err_chunks).decode("utf-8", errors="replace"))
     combined = f"exit_code={proc.returncode}\n"
     if stdout:
         combined += f"[stdout]\n{stdout}\n"
     if stderr:
         combined += f"[stderr]\n{stderr}\n"
+    if cap_state["capped"]:
+        combined += "... [SUBPROCESS_OUTPUT_CAPPED]\n"
 
     summary, truncated, full_log_path = truncate_output(
         combined.strip(),
@@ -229,13 +290,14 @@ async def run_subprocess_safe(
         log_dir=log_dir,
         tool_name=tool_name,
     )
-    ok = proc.returncode == 0
+    ok = proc.returncode == 0 and not cap_state["capped"]
+    err = None if ok else ("output_capped" if cap_state["capped"] else f"exit_code={proc.returncode}")
     return ToolResult(
         ok=ok,
         summary=summary,
         full_log_path=full_log_path,
         truncated=truncated,
-        error=None if ok else f"exit_code={proc.returncode}",
+        error=err,
     )
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from pathlib import Path
 from typing import Any
 
@@ -44,7 +45,7 @@ class BrowserTool(BaseTool):
             "wait_until": {
                 "type": "string",
                 "enum": ["load", "domcontentloaded", "networkidle"],
-                "description": "Wait event (default 'networkidle').",
+                "description": "Wait event (default 'domcontentloaded').",
             },
             "wait_ms": {"type": "integer", "description": "Post-load wait ms (0-10000, default 500)."},
             "form_fields": {
@@ -253,9 +254,9 @@ class BrowserTool(BaseTool):
                 error="playwright_unavailable",
             )
 
-        wait_until = str(kwargs.get("wait_until") or "networkidle")
+        wait_until = str(kwargs.get("wait_until") or "domcontentloaded")
         if wait_until not in ("load", "domcontentloaded", "networkidle"):
-            wait_until = "networkidle"
+            wait_until = "domcontentloaded"
         wait_ms = max(0, min(int(kwargs.get("wait_ms", 500)), 10000))
         raw_timeout = float(kwargs.get("timeout_sec", DEFAULT_TOOL_TIMEOUT_SEC))
         timeout_ms = int(max(1.0, min(raw_timeout, MAX_TOOL_TIMEOUT_SEC)) * 1000)
@@ -269,7 +270,25 @@ class BrowserTool(BaseTool):
 
         console_logs: list[str] = []
         page_errors: list[str] = []
+        dialogs: list[str] = []
         status_code: int | None = None
+        deadline_ms = time.monotonic() * 1000.0 + timeout_ms
+
+        def _rem_ms() -> int:
+            return max(500, int(deadline_ms - time.monotonic() * 1000.0))
+
+        def _on_dialog(dialog: Any) -> None:
+            d_type = getattr(dialog, "type", "dialog")
+            d_msg = getattr(dialog, "message", "")
+            dialogs.append(f"[{d_type}] {d_msg}"[:300])
+            dismiss_fn = getattr(dialog, "dismiss", None)
+            if callable(dismiss_fn):
+                try:
+                    res = dismiss_fn()
+                    if asyncio.iscoroutine(res):
+                        asyncio.get_running_loop().create_task(res)
+                except Exception:
+                    pass
 
         try:
             async with async_playwright() as pw:
@@ -299,8 +318,9 @@ class BrowserTool(BaseTool):
                     page.set_default_timeout(timeout_ms)
                     page.on("console", lambda msg: console_logs.append(f"[{msg.type}] {msg.text}"[:300]))
                     page.on("pageerror", lambda err: page_errors.append(str(err)[:300]))
+                    page.on("dialog", _on_dialog)
 
-                    resp = await page.goto(url, wait_until=wait_until, timeout=timeout_ms)
+                    resp = await page.goto(url, wait_until=wait_until, timeout=_rem_ms())
                     if resp is not None:
                         status_code = resp.status
 
@@ -308,17 +328,23 @@ class BrowserTool(BaseTool):
                         last_selector: str | None = None
                         for sel, val in form_fields.items():
                             last_selector = str(sel)
+                            page.set_default_timeout(_rem_ms())
                             await page.fill(last_selector, str(val))
                         if submit_selector:
+                            page.set_default_timeout(_rem_ms())
                             await page.click(str(submit_selector))
                         elif last_selector:
+                            page.set_default_timeout(_rem_ms())
                             await page.press(last_selector, "Enter")
 
                     if click_selector:
+                        page.set_default_timeout(_rem_ms())
                         await page.click(str(click_selector))
 
                     if wait_ms > 0:
-                        await page.wait_for_timeout(wait_ms)
+                        rem_wait = min(wait_ms, _rem_ms())
+                        if rem_wait > 0:
+                            await page.wait_for_timeout(rem_wait)
 
                     final_url = page.url
                     title = await page.title()
@@ -354,16 +380,18 @@ class BrowserTool(BaseTool):
         cookie_summary = "; ".join(f"{c.get('name')}={c.get('value')}" for c in updated_cookies) or "(none)"
         console_block = "\n".join(console_logs[:20]) if console_logs else "(none)"
         err_block = "\n".join(page_errors[:10]) if page_errors else "(none)"
+        dialog_block = "\n".join(dialogs[:10]) if dialogs else "(none)"
         rendered = (
             f"Browser {action} status={status_code} Final-URL: {final_url}\n"
             f"Title: {title}\n"
             f"Session: {session_name}\n"
             f"Cookies: {cookie_summary}"
             f"{js_result_str}\n"
+            f"Dialogs:\n{dialog_block}\n"
             f"Console:\n{console_block}\n"
             f"Page-Errors:\n{err_block}\n"
             f"Visible-Text:\n{visible_text}\n"
-            f"DOM-HTML ({len(html_snippet)} chars):\n{html_snippet[:4000]}"
+            f"DOM-HTML ({len(html_snippet)} chars):\n{html_snippet}"
         )
         summary, truncated, full_log = truncate_output(
             rendered, max_chars=MAX_TOOL_SUMMARY_CHARS, log_dir=log_dir, tool_name=self.name

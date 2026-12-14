@@ -1,3 +1,5 @@
+> [DEPRECATED / 历史参考模板] 运行时 Advisor 已由 deterministic `tihu_agent/evaluation/review.py` 承担，本文件仅保留为历史参考模板。
+
 # 只读 Advisor 轮间复核模板（v0.4.1）
 
 【语言铁律】你产出的所有自然语言内容（各告警条目与 `recommended_pivot`）必须 100% 使用高密度精准中文；仅工具名、URL/路径、参数名、原始报错关键词与技术缩写（SQLi、XSS、SSTI、IDOR、SSRF、JWT、LFI）保留英文。
