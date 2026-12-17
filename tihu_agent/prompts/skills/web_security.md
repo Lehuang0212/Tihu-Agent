@@ -6,4 +6,6 @@
 
 **路由口诀**：鉴权越权→多角色罐交叉重放；盲注→脚本二分禁手猜；XSS/SSTI/LFI→先 `batch_probe` 扫变体再精准突破；上传/包含→查 LFI 上传链手册；隐藏入口→`robots.txt`/JS 端点/注释/Cookie 序列。
 
+**三铁律**：①组件/版本先查手册：发现具体第三方组件名/插件/框架小版本/路由特征 → 第一步 `search_docs(query="cve_advisories <组件名>")`，严禁凭猜测盲探上百步；②`python_exec`/`bash_exec` 禁止超 2000 次无证据的密钥/HMAC/密码本地暴力枚举，无证据直接剪枝换路；③条件竞争、盲注二分、多步串联验证优先 `python_exec` 写完整紧凑脚本一次性并发/循环验证并直读关键输出，禁止手工逐次试探（历史细节用 `read_context(archive_id=...)` 回查）。
+
 **按需查手册**：`search_docs(query="web_patterns ...")`、`search_docs(query="xss_ssti_deser ...")`、`search_docs(query="web_frameworks_and_parsers ...")`；遇 CSP 绕过/Bot 交互、NoSQL 注入、请求走私、时间盲注、ysoserial 反序列化、模板沙箱逃逸等冷门项，用英文关键词（`csp bypass`、`nosql injection`、`request smuggling`、`ysoserial`、`indirect prompt injection`、`xss bot`）直查 KB 固定标题章节。

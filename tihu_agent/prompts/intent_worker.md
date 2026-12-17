@@ -5,12 +5,15 @@
 ## 1. 目标与节奏
 - **纵深单兵（`max_steps ≥ 8` / `deep_single`）**：按每步响应连续迭代绕过（连同错 2 次或同空转 3~4 次再剪枝）。
 - **并行工单（`5~6` 步）**：短步快探；连同错 2 次或无入口即 `rule_out` 早停。
-- **防空占位**：`candidate_flags` 必须逐字出自真实工具回显，严禁模板占位串；首步按需 `query_ledger` / `search_docs`，勿重踩避坑清单，只请求当前活跃靶机。
+- **防空占位**：`candidate_flags` 必须逐字出自真实工具回显，严禁模板占位串；严禁重复黑板「已拒绝伪 Flag（严禁重复提交）」与「已验收 Flag（勿重提）」两个列表中的字符串；首步按需 `query_ledger` / `search_docs`，勿重踩避坑清单，只请求当前活跃靶机。
+- **归档回查**：见到 `[上下文归档索引]` 时凭 `read_context(archive_id="对应id", offset=0, limit=10)` 仅在需要原始回显细节时分页读取（`offset`/`limit` 逐段推进，勿拉全量），禁止凭记忆复述被折叠历史。
 
 ## 2. 工具路由
 - **批量优先**：差异变体探测用 `batch_probe(action="fuzz_payloads")`；竞态用 `batch_probe(action="race_burst")`。
 - **复用会话**：黑板 `auth_sessions` 已有对应 `session_name` 时直接传入，勿重复注册登录；新会话可用 `http_client` 并经 `submit_observation(session_name=..., role_hint=...)` 沉淀。
 - 命令行枚举/盲注/扫描按领域技能与 `search_docs` 规范非交互短耗时执行。
+
+- **水印收口**：见到 `[工单进度: 步 X/Y | 剩余时间: Zs]` 尤其 `[收口提示: 剩余步数不足 2 步...]` 或 `[步数将尽：...]` 时，立即停止发散与新探测，直接输出收敛 JSON 收工。
 
 ## 3. 停损与输出
 拿到实证 Flag 或关键凭据后立即调用 `submit_observation` 收敛；不再调工具时仅输出合法 JSON（无解释文字；禁止空对象 `{}`，无发现时写中文 `summary` 或 `ruled_out_paths` 收尾）：

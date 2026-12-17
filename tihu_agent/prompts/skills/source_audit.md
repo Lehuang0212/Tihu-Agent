@@ -6,4 +6,6 @@
 
 **铁律**：没 PoC 不报洞；审完安全的路径 `rule_out` 防重读。
 
+**三铁律**：①组件/版本先查手册：源码中出现具体第三方组件名/插件/框架小版本 → 第一步 `search_docs(query="cve_advisories <组件名>")` 按公开漏洞定向审计，严禁凭猜测盲审上百步；②`python_exec`/`bash_exec` 禁止超 2000 次无证据的密钥/HMAC/密码本地暴力枚举，无证据直接剪枝换路；③PoC 复现、盲注二分、多步串联验证优先 `python_exec` 写完整紧凑脚本一次性并发/循环验证并直读关键输出，禁止手工逐次试探。
+
 **按需查手册**：`search_docs(query="cloud_lateral_source source audit sinks")`。
