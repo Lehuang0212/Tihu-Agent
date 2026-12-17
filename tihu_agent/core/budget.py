@@ -28,6 +28,7 @@ class ChallengeBudgetStats(BaseModel):
     completion_tokens: int = 0
     cost_usd: float = 0.0
     elapsed_sec: float = 0.0
+    cost_limit_multiplier: float = 1.0
 
 
 class HintDecision(BaseModel):
@@ -95,6 +96,7 @@ class BudgetTracker(BaseModel):
         tier: Literal["fast", "pro"],
         challenge_id: str | None = None,
         estimated_cost_usd: float | None = None,
+        cost_limit_multiplier: float | None = None,
     ) -> tuple[bool, str, float]:
         """Atomically check & reserve global/challenge budget before dispatching an LLM call."""
         reserve_amt = (
@@ -124,8 +126,17 @@ class BudgetTracker(BaseModel):
                 )
             if challenge_id:
                 cstats = self.get_challenge_stats(challenge_id)
-                if cstats.cost_usd >= settings.budget.challenge_max_cost_usd:
-                    return False, f"challenge_cost_limit_reached ({cstats.cost_usd:.4f})", 0.0
+                mult = max(
+                    1.0,
+                    float(
+                        cost_limit_multiplier
+                        if cost_limit_multiplier is not None
+                        else cstats.cost_limit_multiplier
+                    ),
+                )
+                eff_chal_cap = round(settings.budget.challenge_max_cost_usd * mult, 6)
+                if cstats.cost_usd >= eff_chal_cap:
+                    return False, f"challenge_cost_limit_reached ({cstats.cost_usd:.4f} >= {eff_chal_cap:.4f})", 0.0
 
             with self._sync_lock:
                 self._reservations[reservation_id] = reserve_amt
@@ -343,6 +354,7 @@ class BudgetTracker(BaseModel):
         budget_cfg: BudgetConfig,
         *,
         step_limit_override: int | None = None,
+        cost_limit_multiplier: float | None = None,
     ) -> tuple[bool, str]:
         ok_global, reason = self.can_continue_global(budget_cfg)
         if not ok_global:
@@ -351,8 +363,17 @@ class BudgetTracker(BaseModel):
         step_cap = step_limit_override if step_limit_override is not None else budget_cfg.challenge_max_steps
         if cstats.steps_used >= step_cap:
             return False, f"challenge_step_limit_reached ({cstats.steps_used} >= {step_cap})"
-        if cstats.cost_usd >= budget_cfg.challenge_max_cost_usd:
-            return False, f"challenge_cost_limit_reached ({cstats.cost_usd:.4f})"
+        mult = max(
+            1.0,
+            float(
+                cost_limit_multiplier
+                if cost_limit_multiplier is not None
+                else cstats.cost_limit_multiplier
+            ),
+        )
+        eff_cost_cap = round(budget_cfg.challenge_max_cost_usd * mult, 6)
+        if cstats.cost_usd >= eff_cost_cap:
+            return False, f"challenge_cost_limit_reached ({cstats.cost_usd:.4f} >= {eff_cost_cap:.4f})"
         return True, "ok"
 
 

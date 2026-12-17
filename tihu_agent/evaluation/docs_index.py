@@ -10,7 +10,9 @@ from pydantic import BaseModel
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 _SAFE_TOP_DOCS = ("README.md", "Global-Plan.md", "CHALLENGES_API.md", "SDK_API.md")
-_TOKEN_RE = re.compile(r"[a-zA-Z0-9_]{2,}|[\u4e00-\u9fff]{2,}")
+_TOKEN_RE = re.compile(
+    r"cve-\d{4}-\d{4,7}|\d+(?:\.\d+){1,3}[a-z0-9-]*|[a-zA-Z0-9_]{2,}|[\u4e00-\u9fff]{2,}"
+)
 
 
 class DocSearchHit(BaseModel):
@@ -38,6 +40,10 @@ def _tokenize(text: str) -> set[str]:
     tokens: set[str] = set()
     for m in _TOKEN_RE.findall(text.lower()):
         tokens.add(m)
+        if m.startswith("cve-"):
+            for part in m.split("-"):
+                if len(part) >= 2:
+                    tokens.add(part)
         if "_" in m:
             for part in m.split("_"):
                 if len(part) >= 2:
@@ -220,7 +226,7 @@ def _split_markdown_chunks(lines: list[str]) -> list[tuple[int, int, str, str, b
 def search_docs(
     query: str,
     *,
-    corpus_version: str = "v0.5.4",
+    corpus_version: str = "v0.6.0",
     limit: int = 5,
     project_root: Path | None = None,
     kb_dir: Path | None = None,
@@ -263,6 +269,7 @@ def search_docs(
 
             score = overlap_weight / (len(q_tokens) ** 0.5)
             score += 0.6 * heading_hits
+            score += sum(1.0 for tok in core_matched if "." in tok or tok.startswith("cve-"))
             score += min(0.8, 0.08 * float(tf_hits))
             # Mild length normalization so bloated chunks do not crowd out crisp KB blocks
             len_norm = 1.0 / (1.0 + 0.06 * max(0.0, (len(chunk) / 400.0) - 1.0))
@@ -271,6 +278,8 @@ def search_docs(
                 score *= 0.5
             if is_kb:
                 score *= 1.5
+                if "cve_advisories" in doc_id.lower():
+                    score *= 1.35
             elif is_prompt:
                 score *= 1.1
 

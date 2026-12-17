@@ -107,10 +107,10 @@ class TestV04CairnAndOrchestrator(unittest.IsolatedAsyncioTestCase):
                 tools = body.get("tools") or []
                 tool_msgs = [m for m in msgs if m.get("role") == "tool"]
 
-                # Phase 2: Pro Reasoner (strictly 2 messages, no verbose history, no tools)
+                # Phase 2: Pro Reasoner (strictly static system + challenge card + dynamic state, no tools)
                 if not tools and "Reasoner" in sys_txt:
                     self.assertEqual(body["model"], settings.llm.pro_model)
-                    if len(msgs) > 2:
+                    if len(msgs) > 3 or any(m.get("role") in ("assistant", "tool") for m in msgs):
                         reasoner_saw_history = True
                     decision = {
                         "intents": [

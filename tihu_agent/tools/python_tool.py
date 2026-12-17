@@ -81,11 +81,20 @@ class PythonTool(BaseTool):
                 [sys.executable, str(script_path), *cli_args],
                 shell=False,
                 cwd=cwd,
-                env={"PYTHONIOENCODING": "utf-8"},
+                env={"PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"},
                 timeout_sec=timeout_sec,
                 log_dir=log_dir,
                 tool_name=self.name,
             )
+            if result.error == "timeout" or "SUBPROCESS_OUTPUT_CAPPED" in result.summary:
+                hint = (
+                    "\n[执行护栏提示] 脚本超时或输出过载。请勿编写无超时死循环或全量同步暴破；"
+                    "批量fuzz/并发探测请改用 batch_probe，或为 requests/httpx 设置 <=5s 超时并仅打印命中摘要。"
+                )
+                if len(result.summary) + len(hint) <= 3000:
+                    result.summary += hint
+                else:
+                    result.summary = result.summary[: max(0, 3000 - len(hint))] + hint
             if saved_path is not None and saved_path.exists() and len(result.summary) < 2850:
                 result.summary = f"{result.summary}\n[saved_script={saved_path}]"
             return result

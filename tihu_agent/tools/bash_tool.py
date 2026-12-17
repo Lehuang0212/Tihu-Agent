@@ -48,7 +48,7 @@ class BashTool(BaseTool):
         if env is not None and not isinstance(env, dict):
             return ToolResult(ok=False, summary="Parameter 'env' must be an object.", error="invalid_env")
 
-        return await run_subprocess_safe(
+        result = await run_subprocess_safe(
             command,
             shell=True,
             cwd=cwd,
@@ -57,3 +57,13 @@ class BashTool(BaseTool):
             log_dir=log_dir,
             tool_name=self.name,
         )
+        if result.error == "timeout" or "SUBPROCESS_OUTPUT_CAPPED" in result.summary:
+            hint = (
+                "\n[执行护栏提示] 命令超时或输出过载。严禁启动交互阻塞进程、死循环或全量刷屏扫包；"
+                "HTTP 并发探测请优先使用 batch_probe，命令行务必带超时参数并过滤关键输出。"
+            )
+            if len(result.summary) + len(hint) <= 3000:
+                result.summary += hint
+            else:
+                result.summary = result.summary[: max(0, 3000 - len(hint))] + hint
+        return result

@@ -154,6 +154,7 @@ class Blackboard(BaseModel):
     agent_defense_profile: AgentDefenseProfile = Field(default_factory=AgentDefenseProfile)
     discovered_artifacts: list[str] = Field(default_factory=list)
     discovered_flags: list[str] = Field(default_factory=list)
+    rejected_flags: list[str] = Field(default_factory=list)
     unlocked_hints: list[str] = Field(default_factory=list)
     last_progress_step: int = 0
 
@@ -314,6 +315,20 @@ class Blackboard(BaseModel):
         self.discovered_flags.append(normalized)
         self.last_progress_step = max(self.last_progress_step, step)
         return True
+
+    def add_rejected_flag(self, flag: str, *, step: int = 0) -> bool:
+        """Record a platform-rejected fake flag so it is never resubmitted in this challenge."""
+        normalized = flag.strip()
+        if not normalized or normalized in self.discovered_flags or normalized in self.rejected_flags:
+            return False
+        self.rejected_flags.append(normalized)
+        if len(self.rejected_flags) > 50:
+            self.rejected_flags = self.rejected_flags[-50:]
+        return True
+
+    def is_flag_rejected(self, flag: str) -> bool:
+        normalized = flag.strip()
+        return bool(normalized and normalized in self.rejected_flags)
 
     def upsert_auth_session(self, record: AuthSessionRecord) -> bool:
         """Store or merge a non-empty authenticated session record by session_name."""
@@ -572,6 +587,7 @@ class Blackboard(BaseModel):
             and not self.ruled_out
             and not active_sessions
             and not self.discovered_flags
+            and not self.rejected_flags
             and not self.unlocked_hints
         )
 
@@ -645,6 +661,13 @@ class Blackboard(BaseModel):
                 f_lines.append(f"- `{fl}`")
             flags_sec = "\n".join(f_lines)
 
+        rejected_sec = ""
+        if self.rejected_flags:
+            r_lines = ["\n**已拒绝伪 Flag（严禁重复提交）**"]
+            for fl in self.rejected_flags[-10:]:
+                r_lines.append(f"- `{fl}`")
+            rejected_sec = "\n".join(r_lines)
+
         hints_sec = ""
         if self.unlocked_hints:
             h_lines = ["\n**已解锁提示**"]
@@ -680,6 +703,7 @@ class Blackboard(BaseModel):
                 dead_sec,
                 auth_sec,
                 flags_sec,
+                rejected_sec,
                 hints_sec,
                 _render_artifacts(art_list),
             ):
@@ -703,7 +727,7 @@ class Blackboard(BaseModel):
                 return rendered
 
         # Last-resort guard: keep Attack Surface + Ruled Out + Flags + Hints intact cleanly
-        footer = "\n".join([s for s in (surface_sec, auth_sec, dead_sec, flags_sec, hints_sec) if s])
+        footer = "\n".join([s for s in (surface_sec, auth_sec, dead_sec, flags_sec, rejected_sec, hints_sec) if s])
         head_budget = max(400, max_chars - len(footer) - 60)
         head = _assemble(verified_items[-3:], [], [], ev_cap=40)[:head_budget]
         return f"{head}\n... [早期记录已精简]\n{footer}"[:max_chars]

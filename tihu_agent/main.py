@@ -35,6 +35,7 @@ from tihu_agent.tools import (
     LedgerQueryTool,
     MockTool,
     PythonTool,
+    ReadContextTool,
 )
 from tihu_agent.utils import TraceLogger
 from tihu_agent.workers import SubagentTool, SubagentWorker
@@ -347,6 +348,7 @@ async def run_agent(args: argparse.Namespace) -> int:
     )
     ledger_tool_sub = LedgerQueryTool()
     ledger_tool_main = LedgerQueryTool()
+    read_context_tool = ReadContextTool(logs_dir=settings.logs_dir)
 
     mock_responses = (
         {
@@ -368,6 +370,7 @@ async def run_agent(args: argparse.Namespace) -> int:
         ),
         docs_tool,
         ledger_tool_sub,
+        read_context_tool,
     ]
     if isinstance(adapter, MockAdapter):
         subagent_tools.append(MockTool(target_responses=mock_responses))
@@ -395,6 +398,7 @@ async def run_agent(args: argparse.Namespace) -> int:
         AgentVsAgentProber(),
         docs_tool,
         ledger_tool_main,
+        read_context_tool,
         SubagentTool(subagent_worker, challenge_id_getter=lambda: active_challenge_ref["id"]),
     ]
     if isinstance(adapter, MockAdapter):

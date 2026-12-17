@@ -27,6 +27,7 @@ from tihu_agent.tools.base import (
     terminate_scope_subprocesses,
     truncate_output,
 )
+from tihu_agent.tools.context_tool import archive_overflow_messages
 from tihu_agent.utils.logger import TraceLogger
 
 SUBAGENT_SYSTEM_PROMPT = (
@@ -804,8 +805,18 @@ class IntentWorker:
                         final_status = "timeout"
                         final_ok = False
                         break
+                    step_override = None
+                    if blackboard is not None and getattr(blackboard, "discovered_flags", None):
+                        step_override = int(
+                            round(
+                                self.settings.budget.challenge_max_steps
+                                * self.settings.budget.multi_flag_step_multiplier
+                            )
+                        )
                     can_go, _ = self.budget.can_continue_challenge(
-                        challenge.challenge_id, self.settings.budget
+                        challenge.challenge_id,
+                        self.settings.budget,
+                        step_limit_override=step_override,
                     )
                     if not can_go:
                         final_status = "budget_exhausted"
@@ -813,6 +824,11 @@ class IntentWorker:
                         break
 
                     steps_used = step
+                    messages[:], _arch_id = archive_overflow_messages(
+                        messages,
+                        logs_dir=log_dir or self.settings.logs_dir,
+                        scope_key=worker_scope,
+                    )
                     resp = await self.llm_router.chat(
                         tier="fast",
                         messages=messages,
@@ -935,7 +951,24 @@ class IntentWorker:
                         if res.full_log_path and res.full_log_path not in content:
                             content += f"\n[full_log_path={res.full_log_path}]"
                         if idx == len(resp.tool_calls) - 1:
-                            content += f"\n[IntentWorker {ticket.intent_id} 步数 {step}/{max_steps_cap} 模式={execution_mode}]"
+                            rem_sec_w = (
+                                int(max(0.0, deadline_mono - time.monotonic()))
+                                if deadline_mono is not None
+                                else -1
+                            )
+                            v_cnt_w = (
+                                len(blackboard.verified_only())
+                                if blackboard is not None and hasattr(blackboard, "verified_only")
+                                else 0
+                            )
+                            content += (
+                                f"\n[工单进度: 步 {step}/{max_steps_cap} | "
+                                f"剩余时间: {rem_sec_w}s | 已验证Facts: {v_cnt_w} | 模式={execution_mode}]"
+                            )
+                            if (max_steps_cap - step) <= 2 and step < max_steps_cap and not obs_buf.submitted:
+                                content += (
+                                    "\n[收口提示: 剩余步数不足 2 步，请优先验证关键发现并准备 submit_observation]"
+                                )
                             if step == max_steps_cap and not obs_buf.submitted:
                                 content += "\n[步数将尽：下一步禁止再调探测工具，必须立即 submit_observation 汇总交差]"
                         messages.append({"role": "tool", "tool_call_id": tc.id, "content": content})

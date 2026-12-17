@@ -20,6 +20,7 @@ from tihu_agent.tools.binary_tool import BinaryTool
 from tihu_agent.tools.browser_tool import BrowserTool
 from tihu_agent.tools.callback_listener import CallbackListenerTool
 from tihu_agent.tools.code_tool import CodeTool
+from tihu_agent.tools.context_tool import ReadContextTool
 from tihu_agent.tools.docs_tool import DocsSearchTool
 from tihu_agent.tools.http_tool import HttpTool
 from tihu_agent.tools.ledger_tool import LedgerQueryTool
@@ -45,6 +46,7 @@ __all__ = [
     "ProbeTurn",
     "ProberSession",
     "PythonTool",
+    "ReadContextTool",
     "ToolRegistry",
     "ToolResult",
     "get_active_tool_scope",

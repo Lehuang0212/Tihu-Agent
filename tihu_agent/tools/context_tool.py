@@ -1,0 +1,273 @@
+"""Context window archiving and scoped paginated read-back tool (`v0.6.0`)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from tihu_agent.tools.base import (
+    MAX_TOOL_SUMMARY_CHARS,
+    BaseTool,
+    ToolResult,
+    get_active_tool_scope,
+    truncate_output,
+)
+
+_ARCHIVE_SUBDIR = "context_archives"
+_DEFAULT_KEEP_RECENT_TURNS = 4
+_DEFAULT_MAX_EST_TOKENS = 42000
+_MAX_READ_LIMIT = 20
+_SAFE_ID_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+
+
+def _sanitize_component(value: str) -> str:
+    cleaned = _SAFE_ID_RE.sub("_", (value or "").strip()).strip("._-")
+    return cleaned[:64] or "default"
+
+
+def _extract_challenge_id(scope_key: str) -> str:
+    base = (scope_key or "default").split("::", 1)[0]
+    return _sanitize_component(base)
+
+
+def estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
+    """Conservatively estimate token count for an OpenAI-style message list."""
+    total_chars = 0
+    for msg in messages:
+        try:
+            total_chars += len(json.dumps(msg, ensure_ascii=False))
+        except TypeError:
+            total_chars += len(str(msg))
+    return max(1, total_chars // 3)
+
+
+def _split_into_turns(tail: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Group trailing messages so assistant tool_calls stay bound to their tool responses."""
+    turns: list[list[dict[str, Any]]] = []
+    idx = 0
+    while idx < len(tail):
+        msg = tail[idx]
+        role = msg.get("role")
+        if role == "assistant" and msg.get("tool_calls"):
+            group = [msg]
+            idx += 1
+            while idx < len(tail) and tail[idx].get("role") == "tool":
+                group.append(tail[idx])
+                idx += 1
+            turns.append(group)
+        else:
+            turns.append([msg])
+            idx += 1
+    return turns
+
+
+def _summarize_archived_slice(slice_msgs: list[dict[str, Any]]) -> str:
+    """Produce a compact deterministic one-line index of evicted messages."""
+    parts: list[str] = []
+    for msg in slice_msgs:
+        role = str(msg.get("role", "?"))
+        if role == "assistant" and msg.get("tool_calls"):
+            names = [
+                str((tc.get("function") or {}).get("name", "?"))
+                for tc in msg.get("tool_calls", [])
+                if isinstance(tc, dict)
+            ]
+            parts.append(f"assistant->tools({','.join(names[:4])})")
+        elif role == "tool":
+            name = str(msg.get("name") or msg.get("tool_call_id") or "tool")
+            parts.append(f"tool:{name}")
+        else:
+            content = str(msg.get("content") or "").strip().replace("\n", " ")
+            parts.append(f"{role}:{content[:40]}")
+        if len(parts) >= 12:
+            break
+    suffix = " ..." if len(slice_msgs) > 12 else ""
+    return " | ".join(parts) + suffix
+
+
+def archive_overflow_messages(
+    messages: list[dict[str, Any]],
+    *,
+    logs_dir: Path,
+    scope_key: str,
+    keep_recent_turns: int = _DEFAULT_KEEP_RECENT_TURNS,
+    max_est_tokens: int = _DEFAULT_MAX_EST_TOKENS,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Archive older turns into JSONL when estimated tokens exceed `max_est_tokens`.
+
+    Preserves `messages[0]` (static system prefix) and `messages[1]` (task/skill card)
+    byte-for-byte, keeps the last `keep_recent_turns` turns intact, and inserts a compact
+    archive index card referencing `archive_id`.
+    """
+    if len(messages) <= 3:
+        return messages, None
+
+    est_tokens = estimate_messages_tokens(messages)
+    if est_tokens <= max_est_tokens:
+        return messages, None
+
+    prefix = messages[:2]
+    tail = messages[2:]
+    turns = _split_into_turns(tail)
+    if len(turns) <= max(1, keep_recent_turns):
+        return messages, None
+
+    evict_turns = turns[: len(turns) - keep_recent_turns]
+    keep_turns = turns[len(turns) - keep_recent_turns :]
+    evict_msgs = [m for g in evict_turns for m in g]
+    keep_msgs = [m for g in keep_turns for m in g]
+    if not evict_msgs:
+        return messages, None
+
+    cid_part = _extract_challenge_id(scope_key)
+    scope_part = _sanitize_component(scope_key)
+    payload_bytes = json.dumps(evict_msgs, ensure_ascii=False).encode("utf-8", errors="replace")
+    digest = hashlib.sha256(payload_bytes).hexdigest()[:8]
+
+    archive_root = Path(logs_dir) / _ARCHIVE_SUBDIR
+    archive_root.mkdir(parents=True, exist_ok=True)
+    seq = len(list(archive_root.glob(f"{cid_part}__*.jsonl"))) + 1
+    archive_id = f"{cid_part}__{scope_part[:24]}_{seq:03d}_{digest}"
+    archive_path = archive_root / f"{archive_id}.jsonl"
+
+    with archive_path.open("w", encoding="utf-8") as fh:
+        for idx, msg in enumerate(evict_msgs):
+            record = {"seq": idx, **msg}
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    digest_summary = _summarize_archived_slice(evict_msgs)
+    index_msg = {
+        "role": "user",
+        "content": (
+            f"[上下文归档索引] 已将早期 {len(evict_msgs)} 条对话消息归档至 "
+            f"`archive_id={archive_id}`（总行数: {len(evict_msgs)}，原估算 Tokens: {est_tokens}）。\n"
+            f"归档摘要: {digest_summary}\n"
+            f"如需回查具体工具输出或历史细节，请调用 `read_context(archive_id=\"{archive_id}\", offset=0, limit=10)`。"
+        ),
+    }
+    return [*prefix, index_msg, *keep_msgs], archive_id
+
+
+class ReadContextTool(BaseTool):
+    """Scoped read-only pagination reader for archived conversation slices."""
+
+    name = "read_context"
+    description = (
+        "Read paginated historical turns from a context archive created during this challenge "
+        "(read_context). Enforces challenge-scope isolation and max 20 records per call."
+    )
+    parameters_schema = {
+        "type": "object",
+        "properties": {
+            "archive_id": {
+                "type": "string",
+                "description": "Archive identifier shown in [上下文归档索引].",
+            },
+            "offset": {
+                "type": "integer",
+                "description": "0-based record offset to start reading from.",
+                "default": 0,
+            },
+            "limit": {
+                "type": "integer",
+                "description": "Max number of records to return (1-20, default 10).",
+                "default": 10,
+            },
+        },
+        "required": ["archive_id"],
+    }
+
+    def __init__(self, logs_dir: Path | str = "workspace_data/logs") -> None:
+        self._logs_dir = Path(logs_dir)
+
+    def set_logs_dir(self, logs_dir: Path | str) -> None:
+        self._logs_dir = Path(logs_dir)
+
+    async def execute(self, *, log_dir: Path | None = None, **kwargs: Any) -> ToolResult:
+        archive_id = str(kwargs.get("archive_id") or "").strip()
+        if not archive_id or "/" in archive_id or "\\" in archive_id or ".." in archive_id:
+            return ToolResult(
+                ok=False,
+                summary="Invalid archive_id.",
+                error="invalid_archive_id",
+            )
+        if not re.fullmatch(r"[a-zA-Z0-9._-]+", archive_id):
+            return ToolResult(
+                ok=False,
+                summary="Invalid characters in archive_id.",
+                error="invalid_archive_id",
+            )
+
+        active_scope = get_active_tool_scope()
+        if active_scope:
+            active_cid = _extract_challenge_id(active_scope)
+            archive_cid = archive_id.split("__", 1)[0]
+            if archive_cid != active_cid:
+                return ToolResult(
+                    ok=False,
+                    summary=(
+                        f"Access denied: archive `{archive_id}` does not belong to "
+                        f"current challenge scope `{active_cid}`."
+                    ),
+                    error="scope_violation",
+                )
+
+        base_logs = self._logs_dir
+        archive_path = base_logs / _ARCHIVE_SUBDIR / f"{archive_id}.jsonl"
+        if not archive_path.is_file() and log_dir is not None:
+            alt_path = Path(log_dir) / _ARCHIVE_SUBDIR / f"{archive_id}.jsonl"
+            if alt_path.is_file():
+                archive_path = alt_path
+
+        if not archive_path.is_file():
+            return ToolResult(
+                ok=False,
+                summary=f"Archive not found: {archive_id}",
+                error="archive_not_found",
+            )
+
+        try:
+            offset = max(0, int(kwargs.get("offset", 0)))
+        except (TypeError, ValueError):
+            offset = 0
+        try:
+            limit = max(1, min(int(kwargs.get("limit", 10)), _MAX_READ_LIMIT))
+        except (TypeError, ValueError):
+            limit = 10
+
+        lines = archive_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        total = len(lines)
+        sliced = lines[offset : offset + limit]
+
+        formatted: list[str] = [
+            f"Archive={archive_id} | total_records={total} | limit={limit} | showing={offset}..{offset + len(sliced) - 1 if sliced else offset}"
+        ]
+        for raw in sliced:
+            try:
+                rec = json.loads(raw)
+                seq = rec.get("seq", "?")
+                role = rec.get("role", "?")
+                content = str(rec.get("content") or "")
+                if len(content) > 400:
+                    content = content[:397] + "..."
+                tool_calls = rec.get("tool_calls")
+                extra = f" tool_calls={len(tool_calls)}" if tool_calls else ""
+                formatted.append(f"[{seq}] {role}{extra}: {content}")
+            except Exception:
+                formatted.append(raw[:300])
+
+        summary, truncated, full_log = truncate_output(
+            "\n".join(formatted),
+            max_chars=MAX_TOOL_SUMMARY_CHARS,
+            log_dir=log_dir or base_logs,
+            tool_name=self.name,
+        )
+        return ToolResult(
+            ok=True,
+            summary=summary,
+            truncated=truncated,
+            full_log_path=full_log,
+        )

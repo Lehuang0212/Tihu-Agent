@@ -116,6 +116,16 @@ class BudgetConfig(BaseModel):
     pro_takeover_min_points: int = 200
     pro_takeover_max_per_challenge: int = 1
 
+    # v0.6 Adaptive small-suite, multi-flag scaling, pro_takeover gate & configurable reasoner tier
+    small_suite_threshold: int = 16
+    promising_max_rounds_cap: int = 5
+    promising_step_bonus: int = 30
+    multi_flag_step_multiplier: float = 3.0
+    multi_flag_cost_multiplier: float = 3.0
+    pro_takeover_min_cairn_round: int = 3
+    pro_takeover_min_global_step: int = 18
+    reasoner_tier: Literal["pro", "fast"] = "pro"
+
     hint_min_steps_before_unlock: int = 10
     hint_stagnant_steps: int = 4
     hint_min_reserve_points: int = 100
@@ -179,7 +189,7 @@ class Settings(BaseSettings):
     offpeak_mode: bool = False
     enable_docs_search: bool = True
     enable_advisor_review: bool = True
-    corpus_version: str = "v0.5.4"
+    corpus_version: str = "v0.6.0"
     max_concurrent_challenges: int | None = Field(
         default=None,
         validation_alias=AliasChoices("TIHU_MAX_CONCURRENT_CHALLENGES", "MAX_CONCURRENT_CHALLENGES"),

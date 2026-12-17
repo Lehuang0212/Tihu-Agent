@@ -335,7 +335,20 @@ class Orchestrator:
         macro_stage: MacroStage,
         *,
         challenge: ChallengeSpec | None = None,
+        is_small_suite: bool = False,
+        runnable_count: int = 1,
+        effective_concurrency: int = 1,
     ) -> float:
+        if is_small_suite:
+            rem_session_sec = max(
+                30.0,
+                (self.settings.budget.session_hours * 3600.0) - self.state.budget.effective_elapsed_sec(),
+            )
+            active_slots = max(1, min(max(1, int(effective_concurrency)), max(1, int(runnable_count))))
+            return max(
+                float(self.settings.budget.coverage_round_sec),
+                min(1800.0, rem_session_sec / active_slots),
+            )
         escalate = self.settings.budget.revisit_round_escalate_sec or [900.0, 1800.0]
         if macro_stage == "coverage":
             return max(5.0, float(self.settings.budget.coverage_round_sec))
@@ -424,6 +437,8 @@ class Orchestrator:
             cycle_seq: int,
             slot_phase: SchedulePhase,
             slot_stage: MacroStage,
+            is_small_suite: bool = False,
+            runnable_count: int = 1,
         ) -> None:
             nonlocal effective_concurrency, should_stop, stop_reason, backoff_streak
             cid = target.challenge_id
@@ -452,8 +467,17 @@ class Orchestrator:
                 max_dur: float | None = None
                 max_rounds: int | None = None
             else:
-                max_dur = self._allocated_duration_for_stage(cov, slot_stage, challenge=target)
-                if slot_stage == "coverage":
+                max_dur = self._allocated_duration_for_stage(
+                    cov,
+                    slot_stage,
+                    challenge=target,
+                    is_small_suite=is_small_suite,
+                    runnable_count=runnable_count,
+                    effective_concurrency=effective_concurrency,
+                )
+                if is_small_suite:
+                    max_rounds = None
+                elif slot_stage == "coverage":
                     max_rounds = (
                         self.settings.budget.coverage_max_rounds_if_promising
                         if self.settings.budget.coverage_continue_on_signal
@@ -472,6 +496,7 @@ class Orchestrator:
                     macro_stage=slot_stage,
                     max_cairn_rounds=max_rounds,
                     continue_on_signal=self.settings.budget.coverage_continue_on_signal,
+                    is_small_suite=is_small_suite,
                     on_lifecycle_event=_lifecycle_cb,
                 )
             except PlatformAPIError as exc:
@@ -714,6 +739,12 @@ class Orchestrator:
 
                     async with state_lock:
                         phase = self.state.budget.current_phase(self.settings.budget)
+                        unsolved_total = sum(
+                            1
+                            for c in challenges
+                            if not c.solved and c.challenge_id not in self.state.solved_ids
+                        )
+                        is_small_suite = 0 < unsolved_total <= self.settings.budget.small_suite_threshold
                         runnable_pool = [
                             c
                             for c in challenges
@@ -721,6 +752,7 @@ class Orchestrator:
                             and c.challenge_id not in self.state.solved_ids
                             and c.challenge_id not in self.state.stalled_ids
                         ]
+                        runnable_count = max(1, len(runnable_pool))
                         macro_stage = self._determine_macro_stage(runnable_pool) if runnable_pool else "coverage"
                         ranked_all = self._rank_challenges(
                             challenges,
@@ -784,6 +816,8 @@ class Orchestrator:
                             cycle_seq=dispatch_seq,
                             slot_phase=phase,
                             slot_stage=macro_stage,
+                            is_small_suite=is_small_suite,
+                            runnable_count=runnable_count,
                         )
                     )
                     active_tasks[task] = cid
