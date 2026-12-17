@@ -124,6 +124,36 @@ class Orchestrator:
         if self.llm_router.budget is None:
             self.llm_router.budget = self.state.budget
 
+        # Replay durable SQLite usage_receipts missing from global_state.json (crash recovery)
+        def _extract_receipt_cid(rec_scope: str) -> str:
+            if rec_scope.startswith("chap:") or rec_scope.startswith("post_mortem:"):
+                return rec_scope.split(":", 1)[1].split("::", 1)[0] or "global"
+            if ":" in rec_scope:
+                return rec_scope.split(":", 2)[1].split("::", 1)[0] or "global"
+            return rec_scope.split("::", 1)[0] or "global"
+
+        try:
+            persisted_receipts = self.evidence_store.load_receipts()
+        except Exception:
+            persisted_receipts = []
+        replayed_receipts = 0
+        for rec in persisted_receipts:
+            if rec.attempt_id not in self.state.budget.ledger.receipts:
+                rec_cid = _extract_receipt_cid(rec.scope_key)
+                accepted, _ = self.state.budget.record_receipt(
+                    self.settings, rec, challenge_id=rec_cid
+                )
+                if accepted:
+                    replayed_receipts += 1
+        if replayed_receipts > 0:
+            self.logger.log_event(
+                "receipts_replayed_from_sqlite",
+                data={
+                    "count": replayed_receipts,
+                    "total_cost_usd": self.state.budget.total_cost_usd,
+                },
+            )
+
         cfg_blob = json.dumps(
             {
                 "fast": settings.llm.fast_model,
@@ -203,10 +233,21 @@ class Orchestrator:
         self.checkpoints.save_global_state(self.state)
         save_json_atomic(self.checkpoints.checkpoints_dir / "run_manifest.json", self.state.manifest)
 
+    @staticmethod
+    def _effective_confirmed_starts(cov: TaskCoverage | None) -> int:
+        if cov is None:
+            return 0
+        if cov.confirmed_start_count > 0:
+            return cov.confirmed_start_count
+        # Preserve legacy unit-test fixtures that construct TaskCoverage(start_count=1) directly
+        if cov.dispatch_count == 0 and cov.start_count > 0:
+            return cov.start_count
+        return 0
+
     def _is_zero_signal_challenge(self, challenge: ChallengeSpec) -> bool:
         """Identify challenges already covered once yet showing zero interactive breakthrough."""
         cov = self.state.manifest.task_coverage.get(challenge.challenge_id)
-        if cov is None or cov.start_count < 1:
+        if self._effective_confirmed_starts(cov) < 1:
             return False
         cp = self.inspect_challenge_checkpoint(challenge.challenge_id)
         if cp is None:
@@ -258,7 +299,7 @@ class Orchestrator:
             return "closing"
         for ch in runnable:
             cov = self.state.manifest.task_coverage.get(ch.challenge_id)
-            if cov is None or cov.start_count == 0:
+            if self._effective_confirmed_starts(cov) == 0:
                 return "coverage"
         return "revisit"
 
@@ -287,7 +328,7 @@ class Orchestrator:
         if macro_stage == "coverage":
             runnable.sort(
                 key=lambda c: (
-                    0 if (self.state.manifest.task_coverage.get(c.challenge_id) is None or self.state.manifest.task_coverage[c.challenge_id].start_count == 0) else 1,
+                    0 if self._effective_confirmed_starts(self.state.manifest.task_coverage.get(c.challenge_id)) == 0 else 1,
                     1 if c.challenge_id in scouted_ids else 0,
                     diff_rank.get(c.difficulty, 1),
                     self.state.budget.get_challenge_stats(c.challenge_id).steps_used,
@@ -345,16 +386,19 @@ class Orchestrator:
                 (self.settings.budget.session_hours * 3600.0) - self.state.budget.effective_elapsed_sec(),
             )
             active_slots = max(1, min(max(1, int(effective_concurrency)), max(1, int(runnable_count))))
+            if runnable_count <= active_slots:
+                return rem_session_sec
+            wave_slice = (rem_session_sec * active_slots) / max(1, int(runnable_count)) * 0.6
             return max(
                 float(self.settings.budget.coverage_round_sec),
-                min(1800.0, rem_session_sec / active_slots),
+                min(1800.0, wave_slice),
             )
         escalate = self.settings.budget.revisit_round_escalate_sec or [900.0, 1800.0]
         if macro_stage == "coverage":
             return max(5.0, float(self.settings.budget.coverage_round_sec))
         if macro_stage == "closing":
             return max(5.0, float(escalate[-1]))
-        revisit_idx = max(0, cov.start_count - 1)
+        revisit_idx = max(0, self._effective_confirmed_starts(cov) - 1)
         base_dur = max(5.0, float(escalate[min(revisit_idx, len(escalate) - 1)]))
         if challenge is not None and self._is_zero_signal_challenge(challenge):
             return max(5.0, min(base_dur, float(self.settings.budget.zero_signal_revisit_sec)))
@@ -384,19 +428,22 @@ class Orchestrator:
                     )
 
     async def _cleanup_owned_active_resources(self) -> None:
-        """Guarantee owned active containers are cleanly released on Orchestrator teardown."""
+        """Guarantee owned active containers are cleanly released concurrently within SIGTERM window."""
         reg = getattr(self.adapter, "resource_registry", None)
         run_id = getattr(self.adapter, "run_id", self.logger.run_id)
         if reg is None:
             return
-        for task_id in [
-            rec.scope.task_id
-            for rec in reg.find_reclaimable_owned(run_id)
-        ]:
+        task_ids = [rec.scope.task_id for rec in reg.find_reclaimable_owned(run_id)]
+        if not task_ids:
+            return
+
+        async def _close_one(task_id: str) -> None:
             try:
-                await self.adapter.close_challenge(task_id)
+                await asyncio.wait_for(self.adapter.close_challenge(task_id), timeout=5.0)
             except Exception:
                 pass
+
+        await asyncio.gather(*(_close_one(tid) for tid in task_ids), return_exceptions=True)
 
     @staticmethod
     def _is_concurrency_slot_limit_error(exc: PlatformAPIError) -> bool:
@@ -429,6 +476,7 @@ class Orchestrator:
         need_catalog_refresh = True
         logged_loaded = False
         backoff_streak = 0
+        clean_completions_since_409 = 0
         cancelled_exc: asyncio.CancelledError | None = None
 
         async def _execute_target(
@@ -439,8 +487,9 @@ class Orchestrator:
             slot_stage: MacroStage,
             is_small_suite: bool = False,
             runnable_count: int = 1,
+            remaining_unsolved_count: int | None = None,
         ) -> None:
-            nonlocal effective_concurrency, should_stop, stop_reason, backoff_streak
+            nonlocal effective_concurrency, should_stop, stop_reason, backoff_streak, clean_completions_since_409
             cid = target.challenge_id
             cov = self.state.manifest.task_coverage[cid]
 
@@ -497,6 +546,7 @@ class Orchestrator:
                     max_cairn_rounds=max_rounds,
                     continue_on_signal=self.settings.budget.coverage_continue_on_signal,
                     is_small_suite=is_small_suite,
+                    remaining_unsolved_count=remaining_unsolved_count,
                     on_lifecycle_event=_lifecycle_cb,
                 )
             except PlatformAPIError as exc:
@@ -512,19 +562,21 @@ class Orchestrator:
                 is_slot_409 = self._is_concurrency_slot_limit_error(exc)
                 is_transient = exc.status_code in (409, 429, 500, 502, 503, 504)
                 async with state_lock:
-                    if is_slot_409 and effective_concurrency > 1:
-                        old_c = effective_concurrency
-                        effective_concurrency = max(1, effective_concurrency - 1)
-                        self.state.effective_concurrency = effective_concurrency
-                        self.logger.log_event(
-                            "concurrency_backoff",
-                            challenge_id=cid,
-                            data={
-                                "old_concurrency": old_c,
-                                "new_concurrency": effective_concurrency,
-                                "code": exc.code,
-                            },
-                        )
+                    if is_slot_409:
+                        clean_completions_since_409 = 0
+                        if effective_concurrency > 1:
+                            old_c = effective_concurrency
+                            effective_concurrency = max(1, effective_concurrency - 1)
+                            self.state.effective_concurrency = effective_concurrency
+                            self.logger.log_event(
+                                "concurrency_backoff",
+                                challenge_id=cid,
+                                data={
+                                    "old_concurrency": old_c,
+                                    "new_concurrency": effective_concurrency,
+                                    "code": exc.code,
+                                },
+                            )
                     self.logger.log_event(
                         "challenge_error",
                         challenge_id=cid,
@@ -623,6 +675,18 @@ class Orchestrator:
             async with state_lock:
                 self.state.slot_409_counts.pop(cid, None)
                 backoff_streak = 0
+                clean_completions_since_409 += 1
+                max_cfg_conc = max(1, int(self.settings.budget.max_concurrent_challenges))
+                if clean_completions_since_409 >= 3 and effective_concurrency < max_cfg_conc:
+                    old_c = effective_concurrency
+                    effective_concurrency = min(max_cfg_conc, effective_concurrency + 1)
+                    clean_completions_since_409 = 0
+                    self.state.effective_concurrency = effective_concurrency
+                    self.logger.log_event(
+                        "concurrency_recovered",
+                        challenge_id=cid,
+                        data={"old_concurrency": old_c, "new_concurrency": effective_concurrency},
+                    )
                 if outcome.solved:
                     if cid not in self.state.solved_ids:
                         self.state.solved_ids.append(cid)
@@ -818,6 +882,7 @@ class Orchestrator:
                             slot_stage=macro_stage,
                             is_small_suite=is_small_suite,
                             runnable_count=runnable_count,
+                            remaining_unsolved_count=unsolved_total,
                         )
                     )
                     active_tasks[task] = cid

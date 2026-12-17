@@ -261,20 +261,28 @@ async def run_subprocess_safe(
         async def _collect_with_cap() -> None:
             all_done = asyncio.gather(stdout_task, stderr_task, wait_task)
             cap_task = asyncio.create_task(cap_event.wait())
-            done, _ = await asyncio.wait(
-                [all_done, cap_task], return_when=asyncio.FIRST_COMPLETED
-            )
-            if cap_event.is_set():
-                await terminate_process_tree(proc)
-                for t in (stdout_task, stderr_task, wait_task):
-                    if not t.done():
-                        t.cancel()
-                await asyncio.gather(stdout_task, stderr_task, wait_task, return_exceptions=True)
-            else:
+            try:
+                done, _ = await asyncio.wait(
+                    [all_done, cap_task], return_when=asyncio.FIRST_COMPLETED
+                )
+                if cap_event.is_set():
+                    await terminate_process_tree(proc)
+                    for t in (stdout_task, stderr_task, wait_task):
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(stdout_task, stderr_task, wait_task, return_exceptions=True)
+                else:
+                    if not cap_task.done():
+                        cap_task.cancel()
+                        await asyncio.gather(cap_task, return_exceptions=True)
+                    await all_done
+            except BaseException:
                 if not cap_task.done():
                     cap_task.cancel()
-                    await asyncio.gather(cap_task, return_exceptions=True)
-                await all_done
+                if not all_done.done():
+                    all_done.cancel()
+                await asyncio.gather(all_done, cap_task, return_exceptions=True)
+                raise
 
         try:
             await asyncio.wait_for(_collect_with_cap(), timeout=timeout)

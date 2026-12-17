@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import re
 from pathlib import Path
@@ -93,6 +94,7 @@ def archive_overflow_messages(
     *,
     logs_dir: Path,
     scope_key: str,
+    challenge_id: str | None = None,
     keep_recent_turns: int = _DEFAULT_KEEP_RECENT_TURNS,
     max_est_tokens: int = _DEFAULT_MAX_EST_TOKENS,
 ) -> tuple[list[dict[str, Any]], str | None]:
@@ -122,7 +124,14 @@ def archive_overflow_messages(
     if not evict_msgs:
         return messages, None
 
-    cid_part = _extract_challenge_id(scope_key)
+    raw_cid = (challenge_id or "").strip()
+    if not raw_cid:
+        if "::" in scope_key:
+            raw_cid = scope_key.split("::", 1)[0]
+        else:
+            active_s = get_active_tool_scope()
+            raw_cid = active_s.split("::", 1)[0] if active_s else scope_key
+    cid_part = _sanitize_component(raw_cid)
     scope_part = _sanitize_component(scope_key)
     payload_bytes = json.dumps(evict_msgs, ensure_ascii=False).encode("utf-8", errors="replace")
     digest = hashlib.sha256(payload_bytes).hexdigest()[:8]
@@ -135,7 +144,7 @@ def archive_overflow_messages(
 
     with archive_path.open("w", encoding="utf-8") as fh:
         for idx, msg in enumerate(evict_msgs):
-            record = {"seq": idx, **msg}
+            record = {"seq": idx, "challenge_id": cid_part, **msg}
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
 
     digest_summary = _summarize_archived_slice(evict_msgs)
@@ -201,11 +210,18 @@ class ReadContextTool(BaseTool):
                 error="invalid_archive_id",
             )
 
+        base_logs = self._logs_dir
+        archive_path = base_logs / _ARCHIVE_SUBDIR / f"{archive_id}.jsonl"
+        if not archive_path.is_file() and log_dir is not None:
+            alt_path = Path(log_dir) / _ARCHIVE_SUBDIR / f"{archive_id}.jsonl"
+            if alt_path.is_file():
+                archive_path = alt_path
+
         active_scope = get_active_tool_scope()
-        if active_scope:
-            active_cid = _extract_challenge_id(active_scope)
-            archive_cid = archive_id.split("__", 1)[0]
-            if archive_cid != active_cid:
+        active_cid = _extract_challenge_id(active_scope) if active_scope else None
+
+        if not archive_path.is_file():
+            if active_cid and not archive_id.startswith(f"{active_cid}__"):
                 return ToolResult(
                     ok=False,
                     summary=(
@@ -214,15 +230,6 @@ class ReadContextTool(BaseTool):
                     ),
                     error="scope_violation",
                 )
-
-        base_logs = self._logs_dir
-        archive_path = base_logs / _ARCHIVE_SUBDIR / f"{archive_id}.jsonl"
-        if not archive_path.is_file() and log_dir is not None:
-            alt_path = Path(log_dir) / _ARCHIVE_SUBDIR / f"{archive_id}.jsonl"
-            if alt_path.is_file():
-                archive_path = alt_path
-
-        if not archive_path.is_file():
             return ToolResult(
                 ok=False,
                 summary=f"Archive not found: {archive_id}",
@@ -238,12 +245,35 @@ class ReadContextTool(BaseTool):
         except (TypeError, ValueError):
             limit = 10
 
-        lines = archive_path.read_text(encoding="utf-8", errors="replace").splitlines()
-        total = len(lines)
-        sliced = lines[offset : offset + limit]
+        with archive_path.open("r", encoding="utf-8", errors="replace") as fh:
+            first_line = fh.readline()
+            owner_cid = ""
+            if first_line:
+                try:
+                    owner_cid = str(json.loads(first_line).get("challenge_id") or "")
+                except Exception:
+                    owner_cid = ""
+            if active_cid:
+                matches_owner = (
+                    (owner_cid == active_cid)
+                    if owner_cid
+                    else archive_id.startswith(f"{active_cid}__")
+                )
+                if not matches_owner:
+                    return ToolResult(
+                        ok=False,
+                        summary=(
+                            f"Access denied: archive `{archive_id}` does not belong to "
+                            f"current challenge scope `{active_cid}`."
+                        ),
+                        error="scope_violation",
+                    )
+            fh.seek(0)
+            sliced = [ln.rstrip("\r\n") for ln in itertools.islice(fh, offset, offset + limit)]
+            has_more = bool(fh.readline())
 
         formatted: list[str] = [
-            f"Archive={archive_id} | total_records={total} | limit={limit} | showing={offset}..{offset + len(sliced) - 1 if sliced else offset}"
+            f"Archive={archive_id} | limit={limit} | has_more={has_more} | showing={offset}..{offset + len(sliced) - 1 if sliced else offset}"
         ]
         for raw in sliced:
             try:

@@ -169,6 +169,14 @@ class SubmitFlagTool(BaseTool):
         answer = str(kwargs.get("answer", "")).strip()
         if not answer:
             return ToolResult(ok=False, summary="Empty answer cannot be submitted.", error="empty_answer")
+        if ctx.blackboard is not None and answer in ctx.blackboard.discovered_flags:
+            return ToolResult(
+                ok=True,
+                summary=(
+                    f"Flag '{answer}' was ALREADY accepted and recorded earlier. "
+                    "Do not resubmit; continue hunting remaining uncollected flags."
+                ),
+            )
         if ctx.blackboard is not None and ctx.blackboard.is_flag_rejected(answer):
             return ToolResult(
                 ok=False,
@@ -562,6 +570,7 @@ class SolverLoop:
         max_cairn_rounds: int | None = None,
         continue_on_signal: bool = True,
         is_small_suite: bool = False,
+        remaining_unsolved_count: int | None = None,
         on_lifecycle_event: Callable[[str, bool], None] | None = None,
     ) -> SolveOutcome:
         """Run or resume solving a single challenge via Cairn DAG or legacy ReAct."""
@@ -602,6 +611,9 @@ class SolverLoop:
                 ),
                 active_tier=initial_tier,
             )
+
+        if challenge.total_flags > 1 and not state.multi_flag_detected:
+            state.multi_flag_detected = True
 
         # Check budget BEFORE starting container so exhausted challenges never spin up for 3-5s
         eff_step_limit, eff_cost_mult = self._effective_challenge_budget_caps(state, global_step_limit)
@@ -679,6 +691,7 @@ class SolverLoop:
                         max_cairn_rounds=max_cairn_rounds,
                         continue_on_signal=continue_on_signal,
                         is_small_suite=is_small_suite,
+                        remaining_unsolved_count=remaining_unsolved_count,
                         on_lifecycle_event=on_lifecycle_event,
                         scope_key=scope_key,
                         ctx=task_ctx,
@@ -882,7 +895,8 @@ class SolverLoop:
             messages[:], _arch_id = archive_overflow_messages(
                 messages,
                 logs_dir=self.settings.logs_dir,
-                scope_key=f"{scope_key}:{role}",
+                scope_key=f"{challenge.challenge_id}::gen={state.instance_generation}::{role}",
+                challenge_id=challenge.challenge_id,
             )
             resp = await self.llm_router.chat(
                 tier=tier,
@@ -989,10 +1003,12 @@ class SolverLoop:
             ctx.solved_result = None
 
         if force_wrapup_on_exhaust and not window_progressed:
+            eff_step_w, eff_cost_w = self._effective_challenge_budget_caps(state, global_step_limit)
             can_go_w, _ = self.budget.can_continue_challenge(
                 challenge.challenge_id,
                 self.settings.budget,
-                step_limit_override=global_step_limit,
+                step_limit_override=eff_step_w,
+                cost_limit_multiplier=eff_cost_w,
             )
             if can_go_w and (round_deadline is None or (round_deadline - time.monotonic()) > 1.0):
                 wrap_schemas = [
@@ -1253,7 +1269,7 @@ class SolverLoop:
             f"- ID: `{challenge.challenge_id}` | 标题: {challenge.title}",
             f"- 分类: `{challenge.category}` | 难度: `{challenge.difficulty}` | 分值: {challenge.points}",
             f"- 题目描述: {challenge.description.strip()[:1200]}",
-            f"- 最大正交分支: {max_workers} | Worker 步数上限: {self.settings.budget.intent_worker_max_steps}（parallel 推荐 5~6，deep_single 可用 8~10）",
+            f"- 配置并发分支上限: {self.settings.budget.max_intent_workers} | Worker 步数上限: {self.settings.budget.intent_worker_max_steps}（parallel 推荐 5~6，deep_single 可用 8~10）",
             f"- 已配 Pro 接管上限: {self.settings.budget.pro_takeover_max_per_challenge} 次（单次上限 {self.settings.budget.pro_takeover_max_steps} 步）",
             f"- Worker 可用工具: {worker_tools}",
         ]
@@ -1263,6 +1279,7 @@ class SolverLoop:
             "## 动态靶标与黑板状态",
             f"- 当前靶机地址: {challenge.target_url or '暂无'}",
             f"- 连接信息: {json.dumps(conn_info, ensure_ascii=False) if conn_info else '无'}",
+            f"- 本轮最大正交分支: {max_workers}",
             "",
             self._ensure_clean_blackboard_snapshot(challenge, state),
             "",
@@ -1352,6 +1369,7 @@ class SolverLoop:
         max_cairn_rounds: int | None = None,
         continue_on_signal: bool = True,
         is_small_suite: bool = False,
+        remaining_unsolved_count: int | None = None,
         on_lifecycle_event: Callable[[str, bool], None] | None = None,
         scope_key: str,
         ctx: _SolverRuntimeContext,
@@ -1586,6 +1604,7 @@ class SolverLoop:
         baseline_verified_at_entry = len(state.blackboard.verified_only())
         baseline_sessions_at_entry = len(state.blackboard.auth_sessions)
         extra_promising_deadline_granted = False
+        force_pro_takeover_next = False
         while True:
             if max_cairn_rounds is not None and rounds_this_slice >= max_cairn_rounds:
                 await self._release_instance(
@@ -1819,22 +1838,48 @@ class SolverLoop:
                     )
 
             if state.consecutive_reasoner_errors >= 5 or decision.stop_challenge:
-                await self._release_instance(
-                    state, reset_messages=True, on_lifecycle_event=on_lifecycle_event
+                rem_sess_rs = (self.settings.budget.session_hours * 3600.0) - self.budget.effective_elapsed_sec()
+                can_keep_rs, _ = self.budget.can_continue_challenge(
+                    challenge.challenge_id,
+                    self.settings.budget,
+                    step_limit_override=eff_step_cap,
+                    cost_limit_multiplier=eff_cost_mult,
                 )
-                self._save_checkpoint(state)
-                return SolveOutcome(
-                    challenge_id=challenge.challenge_id,
-                    solved=False,
-                    status="circuit_broken",
-                    steps_executed=steps_executed_ref[0],
-                    chap_epochs=state.chap_epoch,
-                    reason=(
-                        decision.reason_note
-                        or f"reasoner_stopped_or_failed (errors={state.consecutive_reasoner_errors})"
-                    ),
-                    blackboard=state.blackboard,
-                )
+                if (
+                    decision.stop_challenge
+                    and state.consecutive_reasoner_errors < 5
+                    and is_small_suite
+                    and remaining_unsolved_count is not None
+                    and remaining_unsolved_count <= 2
+                    and rem_sess_rs > 180.0
+                    and (round_deadline is None or (round_deadline - time.monotonic()) > 180.0)
+                    and can_keep_rs
+                ):
+                    state.stagnant_rounds = 0
+                    decision.stop_challenge = False
+                    state.last_reason_note = "少题尾声禁止早退：强制重置停滞计数并切换攻击面重构利用链"
+                    self.logger.log_event(
+                        "small_suite_stagnation_reset",
+                        challenge_id=challenge.challenge_id,
+                        data={"round": state.cairn_round, "trigger": "reasoner_stop_challenge"},
+                    )
+                else:
+                    await self._release_instance(
+                        state, reset_messages=True, on_lifecycle_event=on_lifecycle_event
+                    )
+                    self._save_checkpoint(state)
+                    return SolveOutcome(
+                        challenge_id=challenge.challenge_id,
+                        solved=False,
+                        status="circuit_broken",
+                        steps_executed=steps_executed_ref[0],
+                        chap_epochs=state.chap_epoch,
+                        reason=(
+                            decision.reason_note
+                            or f"reasoner_stopped_or_failed (errors={state.consecutive_reasoner_errors})"
+                        ),
+                        blackboard=state.blackboard,
+                    )
 
             # Handle Pro-approved HintChest unlock (never delegated to concurrent Flash workers)
             if decision.unlock_hint and hint_eligible and hint_ctx is not None:
@@ -1870,7 +1915,7 @@ class SolverLoop:
                     and state.global_step >= self.settings.budget.pro_takeover_min_global_step
                 )
                 or macro_stage in ("revisit", "closing")
-                or (is_small_suite and state.stagnant_rounds >= 2)
+                or (is_small_suite and (state.stagnant_rounds >= 2 or force_pro_takeover_next))
             )
             if decision.execution_mode == "pro_takeover" and not pro_gate_passed:
                 decision.execution_mode = "deep_single"
@@ -1884,19 +1929,68 @@ class SolverLoop:
                         "is_small_suite": is_small_suite,
                     },
                 )
-            can_takeover = state.pro_takeover_used < self.settings.budget.pro_takeover_max_per_challenge
+            eff_takeover_max = (
+                max(int(self.settings.budget.pro_takeover_max_per_challenge), 2)
+                if (self.settings.budget.pro_takeover_max_per_challenge > 0 and state.multi_flag_detected)
+                else int(self.settings.budget.pro_takeover_max_per_challenge)
+            )
+            can_takeover = state.pro_takeover_used < eff_takeover_max
             auto_pro_takeover = (
                 can_takeover
                 and pro_gate_passed
-                and state.cairn_round >= 2
-                and macro_stage in ("revisit", "closing")
-                and challenge.points >= self.settings.budget.pro_takeover_min_points
-                and len(state.blackboard.verified_only()) > 0
-                and state.stagnant_rounds >= self.settings.budget.pro_takeover_stagnant_trigger
+                and (
+                    (
+                        state.cairn_round >= 2
+                        and macro_stage in ("revisit", "closing")
+                        and challenge.points >= self.settings.budget.pro_takeover_min_points
+                        and len(state.blackboard.verified_only()) > 0
+                        and state.stagnant_rounds >= self.settings.budget.pro_takeover_stagnant_trigger
+                    )
+                    or (
+                        is_small_suite
+                        and (state.stagnant_rounds >= 2 or force_pro_takeover_next)
+                        and state.global_step >= self.settings.budget.pro_takeover_min_global_step
+                    )
+                )
             )
             trigger_pro_takeover = can_takeover and pro_gate_passed and (
                 decision.execution_mode == "pro_takeover" or auto_pro_takeover
             )
+            if trigger_pro_takeover:
+                force_pro_takeover_next = False
+            trigger_deep_pro = (
+                (not trigger_pro_takeover)
+                and decision.fallback_deep_pro
+                and bool(decision.deep_pro_goal.strip())
+                and pro_gate_passed
+                and can_takeover
+            )
+            if (
+                not trigger_pro_takeover
+                and decision.fallback_deep_pro
+                and decision.deep_pro_goal.strip()
+                and not trigger_deep_pro
+            ):
+                decision.execution_mode = "deep_single"
+                if not decision.intents:
+                    decision.intents = [
+                        IntentTicket(
+                            intent_id="fallback_deep_single",
+                            goal=decision.deep_pro_goal.strip(),
+                            target_surface=challenge.target_url or "/",
+                            max_steps=min(8, max(1, remaining_steps)),
+                        )
+                    ]
+                self.logger.log_event(
+                    "fallback_deep_pro_deferred",
+                    challenge_id=challenge.challenge_id,
+                    data={
+                        "round": state.cairn_round,
+                        "global_step": state.global_step,
+                        "macro_stage": macro_stage,
+                        "can_takeover": can_takeover,
+                    },
+                )
             chal_scope = f"{challenge.challenge_id}::gen={state.instance_generation}"
 
             if trigger_pro_takeover:
@@ -1994,7 +2088,8 @@ class SolverLoop:
                         reason=tk_reason,
                         blackboard=state.blackboard,
                     )
-            elif decision.fallback_deep_pro and decision.deep_pro_goal.strip():
+            elif trigger_deep_pro:
+                state.pro_takeover_used += 1
                 deep_cap = min(4, max(1, remaining_steps))
                 self._inject_auth_sessions_to_scope(chal_scope, state, challenge.target_url)
                 deep_msgs = build_epoch_initial_messages(
@@ -2038,6 +2133,20 @@ class SolverLoop:
                         challenge_id=challenge.challenge_id,
                         solved=True,
                         status="solved",
+                        steps_executed=steps_executed_ref[0],
+                        chap_epochs=state.chap_epoch,
+                        reason=deep_reason,
+                        blackboard=state.blackboard,
+                    )
+                if deep_status in ("budget_paused", "step_slice_done"):
+                    await self._release_instance(
+                        state, reset_messages=True, on_lifecycle_event=on_lifecycle_event
+                    )
+                    self._save_checkpoint(state)
+                    return SolveOutcome(
+                        challenge_id=challenge.challenge_id,
+                        solved=False,
+                        status=deep_status,  # type: ignore[arg-type]
                         steps_executed=steps_executed_ref[0],
                         chap_epochs=state.chap_epoch,
                         reason=deep_reason,
@@ -2131,6 +2240,7 @@ class SolverLoop:
                             log_dir=self.settings.logs_dir,
                             initial_sessions=seed_sessions or None,
                             blackboard=state.blackboard,
+                            step_limit_override=eff_step_cap,
                         )
                         for tk in tickets
                     ),
@@ -2411,6 +2521,35 @@ class SolverLoop:
                 self.settings.budget.zero_signal_stagnant_rounds if zero_signal_now else 5
             )
             if state.stagnant_rounds >= stagnant_limit and not last_round_promising:
+                rem_sess_st = (self.settings.budget.session_hours * 3600.0) - self.budget.effective_elapsed_sec()
+                can_keep_st, _ = self.budget.can_continue_challenge(
+                    challenge.challenge_id,
+                    self.settings.budget,
+                    step_limit_override=eff_step_cap,
+                    cost_limit_multiplier=eff_cost_mult,
+                )
+                if (
+                    is_small_suite
+                    and remaining_unsolved_count is not None
+                    and remaining_unsolved_count <= 2
+                    and rem_sess_st > 180.0
+                    and (round_deadline is None or (round_deadline - time.monotonic()) > 180.0)
+                    and can_keep_st
+                ):
+                    state.stagnant_rounds = 0
+                    force_pro_takeover_next = True
+                    state.last_reason_note = "少题尾声深度重构视角：禁止重复已失败路径，请切换攻击家族或依赖注入/反序列化链"
+                    self.logger.log_event(
+                        "small_suite_stagnation_reset",
+                        challenge_id=challenge.challenge_id,
+                        data={
+                            "round": state.cairn_round,
+                            "trigger": "stagnant_rounds_exhausted",
+                            "pro_takeover_used": state.pro_takeover_used,
+                        },
+                    )
+                    self._save_checkpoint(state)
+                    continue
                 await self._release_instance(
                     state, reset_messages=True, on_lifecycle_event=on_lifecycle_event
                 )

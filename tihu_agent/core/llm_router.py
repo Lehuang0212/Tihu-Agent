@@ -332,7 +332,21 @@ class LLMRouter:
         call_t0 = time.monotonic()
         attempt_receipts: list[UsageReceipt] = []
         active_budget = budget or self.budget
-        settled_cid = challenge_id or (scope_key.split(":", 2)[1] if ":" in scope_key else "global")
+        inferred_cid = challenge_id
+        if not inferred_cid and ":" in scope_key:
+            part_cid = scope_key.split(":", 2)[1].split("::", 1)[0]
+            if part_cid and part_cid not in ("default", "global", "unknown"):
+                inferred_cid = part_cid
+        settled_cid = inferred_cid or "global"
+        effective_estimated_cost = estimated_cost_usd
+        if effective_estimated_cost is None and active_budget is not None:
+            est_prompt, est_out = self._estimate_prompt_and_output_tokens(messages, tools, effort)
+            effective_estimated_cost = active_budget.estimate_reservation_usd(
+                self.settings,
+                tier,
+                estimated_prompt_tokens=est_prompt,
+                estimated_output_tokens=est_out,
+            )
 
         def _compute_cost_usd(usage_obj: LLMUsage | None) -> float | None:
             if usage_obj is None or not (usage_obj.input_known and usage_obj.output_known):
@@ -407,8 +421,8 @@ class LLMRouter:
                         self.settings,
                         reservation_id=res_id,
                         tier=tier,
-                        challenge_id=challenge_id,
-                        estimated_cost_usd=estimated_cost_usd,
+                        challenge_id=inferred_cid,
+                        estimated_cost_usd=effective_estimated_cost,
                     )
                     if not allowed:
                         raise LLMRouterError(
@@ -570,12 +584,42 @@ class LLMRouter:
             receipts=attempt_receipts,
         )
 
+    @staticmethod
+    def _estimate_prompt_and_output_tokens(
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        effort: str | None,
+    ) -> tuple[int, int]:
+        """Estimate worst-case prompt + thinking-weighted output tokens before dispatch."""
+        total_chars = 0
+        try:
+            total_chars += len(json.dumps(messages, ensure_ascii=False))
+        except TypeError:
+            total_chars += len(str(messages))
+        if tools:
+            try:
+                total_chars += len(json.dumps(tools, ensure_ascii=False))
+            except TypeError:
+                total_chars += len(str(tools))
+        est_prompt = max(256, total_chars // 3)
+        eff_low = (effort or "").strip().lower()
+        if eff_low == "max":
+            est_out = 4000
+        elif eff_low == "high":
+            est_out = 2400
+        elif eff_low == "medium":
+            est_out = 1600
+        else:
+            est_out = 1000
+        return est_prompt, est_out
+
     async def summarize_chap_handoff(
         self,
         *,
         blackboard_md: str,
         recent_messages: list[dict[str, Any]],
         template_path: Path | None = None,
+        challenge_id: str | None = None,
     ) -> tuple[dict[str, Any] | None, LLMUsage, str]:
         """Ask Flash to compact recent epoch history into JSON for CHAP handoff, returning usage."""
         prompt_tpl = (
@@ -611,8 +655,9 @@ class LLMRouter:
             reasoning_effort="low",
             temperature=0.1,
             record_payload=False,
-            scope_key=f"chap:{blackboard_md.splitlines()[0][:60]}",
+            scope_key=f"chap:{challenge_id or 'unknown'}",
             role="chap",
+            challenge_id=challenge_id,
         )
         parsed = _extract_json_dict(resp.content)
         return (
@@ -653,5 +698,6 @@ class LLMRouter:
             record_payload=False,
             scope_key=f"post_mortem:{challenge.challenge_id}",
             role="post_mortem",
+            challenge_id=challenge.challenge_id,
         )
         return _extract_json_dict(resp.content), resp.usage, resp.model

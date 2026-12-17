@@ -55,6 +55,7 @@ class BudgetTracker(BaseModel):
     run_clock: RunClock = Field(default_factory=lambda: RunClock(run_id="default"))
     ledger: ReceiptLedger = Field(default_factory=ReceiptLedger)
     _reservations: dict[str, float] = PrivateAttr(default_factory=dict)
+    _reservation_challenges: dict[str, str] = PrivateAttr(default_factory=dict)
     _reserve_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = PrivateAttr(
         default_factory=weakref.WeakKeyDictionary
     )
@@ -135,11 +136,24 @@ class BudgetTracker(BaseModel):
                     ),
                 )
                 eff_chal_cap = round(settings.budget.challenge_max_cost_usd * mult, 6)
+                in_flight_chal = sum(
+                    amt
+                    for rid, amt in self._reservations.items()
+                    if self._reservation_challenges.get(rid) == challenge_id
+                )
                 if cstats.cost_usd >= eff_chal_cap:
                     return False, f"challenge_cost_limit_reached ({cstats.cost_usd:.4f} >= {eff_chal_cap:.4f})", 0.0
+                if round(cstats.cost_usd + in_flight_chal + reserve_amt, 8) > eff_chal_cap:
+                    return (
+                        False,
+                        f"challenge_cost_reservation_exceeded ({cstats.cost_usd + in_flight_chal + reserve_amt:.4f} > {eff_chal_cap:.4f})",
+                        0.0,
+                    )
 
             with self._sync_lock:
                 self._reservations[reservation_id] = reserve_amt
+                if challenge_id:
+                    self._reservation_challenges[reservation_id] = challenge_id
                 self.reserved_usd = round(sum(self._reservations.values()), 8)
             return True, "ok", reserve_amt
 
@@ -147,6 +161,7 @@ class BudgetTracker(BaseModel):
         """Release a prior LLM cost reservation synchronously (safe in finally/cancel paths)."""
         with self._sync_lock:
             released = self._reservations.pop(reservation_id, 0.0)
+            self._reservation_challenges.pop(reservation_id, None)
             self.reserved_usd = round(sum(self._reservations.values()), 8)
             return released
 
@@ -163,6 +178,7 @@ class BudgetTracker(BaseModel):
         with self._sync_lock:
             res = self.record_receipt(settings, receipt, challenge_id=challenge_id, tier=tier)
             self._reservations.pop(reservation_id, None)
+            self._reservation_challenges.pop(reservation_id, None)
             self.reserved_usd = round(sum(self._reservations.values()), 8)
             return res
 

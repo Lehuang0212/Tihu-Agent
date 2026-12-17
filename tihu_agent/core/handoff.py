@@ -170,20 +170,23 @@ class ChapHandoffManager:
                     blackboard_md=blackboard.to_snapshot_markdown(),
                     recent_messages=recent_messages[2:],
                     template_path=self.handoff_prompt_path,
+                    challenge_id=blackboard.challenge_id,
                 )
                 distill_receipts = list(usage.receipts)
                 if budget is not None:
                     if usage.receipts:
                         cost = 0.0
                         for rec in usage.receipts:
-                            _, c_delta = budget.record_receipt(
+                            acc, c_delta = budget.record_receipt(
                                 llm_router.settings,
                                 rec,
                                 challenge_id=blackboard.challenge_id,
                                 tier="fast",
                             )
-                            if c_delta is not None:
-                                cost += c_delta
+                            if acc and c_delta is not None:
+                                cost = round(cost + c_delta, 8)
+                            elif not acc and rec.usage_known and rec.cost_usd is not None:
+                                cost = round(cost + float(rec.cost_usd), 8)
                     else:
                         cost = budget.record_llm_usage(
                             llm_router.settings,

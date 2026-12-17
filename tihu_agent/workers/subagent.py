@@ -709,6 +709,7 @@ class IntentWorker:
         log_dir: Path | None = None,
         initial_sessions: dict[str, dict[str, str]] | None = None,
         blackboard: Any = None,
+        step_limit_override: int | None = None,
     ) -> IntentObservation:
         """Execute a bounded stateless exploration branch inside an isolated ContextVar scope."""
         max_steps_cap = max(1, min(int(ticket.max_steps), int(self.settings.budget.intent_worker_max_steps), 10))
@@ -805,8 +806,8 @@ class IntentWorker:
                         final_status = "timeout"
                         final_ok = False
                         break
-                    step_override = None
-                    if blackboard is not None and getattr(blackboard, "discovered_flags", None):
+                    step_override = step_limit_override
+                    if step_override is None and blackboard is not None and getattr(blackboard, "discovered_flags", None):
                         step_override = int(
                             round(
                                 self.settings.budget.challenge_max_steps
@@ -828,6 +829,7 @@ class IntentWorker:
                         messages,
                         logs_dir=log_dir or self.settings.logs_dir,
                         scope_key=worker_scope,
+                        challenge_id=challenge.challenge_id,
                     )
                     resp = await self.llm_router.chat(
                         tier="fast",
@@ -1167,6 +1169,7 @@ class IntentWorker:
         except asyncio.CancelledError:
             final_status = "cancelled"
             final_ok = False
+            raise
         finally:
             for t_name in self.registry.list_names():
                 tobj = self.registry.get(t_name)

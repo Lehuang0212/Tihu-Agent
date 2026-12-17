@@ -474,12 +474,12 @@ class TestV04CairnAndOrchestrator(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(orch._determine_macro_stage(specs), "closing")
             orch.state.budget.session_elapsed_sec = 0.0
 
-            # Run orchestrator: Wave 1 starts concurrency=2, hits 409 slot limit -> degrades to concurrency=1 cleanly!
+            # Run orchestrator: Wave 1 starts concurrency=2, hits 409 slot limit -> degrades to 1, then recovers after 3 clean completions
             final_state = await orch.run(max_cycles=4)
-            self.assertEqual(final_state.effective_concurrency, 1)
             self.assertEqual(set(final_state.solved_ids), {"c1", "c2", "c3"})
             events = [ev["event_type"] for ev in orch.logger.read_events()]
             self.assertIn("concurrency_backoff", events)
+            self.assertIn("concurrency_recovered", events)
 
     async def test_docs_tool_ledger_tool_evolution_and_subprocess_scope_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

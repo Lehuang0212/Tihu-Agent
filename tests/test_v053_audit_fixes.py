@@ -504,7 +504,7 @@ class TestV053ToolsAndProber(unittest.IsolatedAsyncioTestCase):
 
 class TestV053DocsAndKB(unittest.TestCase):
     def test_docs_index_synonyms_fence_state_top_ranks_and_kb_additions(self) -> None:
-        self.assertEqual(DocsSearchTool().corpus_version, "v0.6.0")
+        self.assertEqual(DocsSearchTool().corpus_version, "v0.6.1")
 
         # Race condition -> Top-1 in web_frameworks_and_parsers.md
         race_hits = search_docs("race condition")
