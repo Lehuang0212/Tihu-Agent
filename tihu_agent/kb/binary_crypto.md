@@ -5,6 +5,9 @@
 ## 静态三检与保护选路（binary_inspect checksec protections）
 `binary_inspect action=overview` 确认类型/架构/位宽与 checksec（NX/PIE/Canary/RELRO）后按保护选路：Canary 存在 → 先找格式化字符串（`%n$p`）或任意读泄漏 Cookie；PIE → 先泄漏基址；Partial RELRO → GOT 表覆写；Full RELRO + NX → ret2libc / ROP / `__malloc_hook` / FSOP。脚本（py/jar）或固件 → 转解包/源码流程。
 
+## 反编译优先流水线（decompile pipeline r2ghidra pseudocode）
+拿到 ELF/二进制附件的标准顺序：① 先 `binary_inspect(action="overview")` 看架构、位宽与 NX/PIE/Canary/RELRO 保护，定路由；② **立即** `binary_inspect(action="decompile_func", function_name="main")` 读 r2ghidra 生成的 C 伪代码，定位校验算法/比较逻辑或溢出点——`function_name` 只传纯函数名或十六进制地址（`main`、`0x401122`；`disasm_func function_name=list` 列函数），伪代码缺信息再补 `disasm_func` 同参切片；③ 读懂逻辑后用 `pwntools` 写 Exploit、约束求解用 `z3`、必要时 `gdb` 非交互批处理脚本（`-batch -ex ...`）核对。**明令：严禁一上来 objdump 硬啃几千行汇编**；反编译无果（符号剥离且 r2ghidra 未装/超时）才降级 strings→nm→objdump 切片，按伪代码分支逐段核对，不要全量 dump。
+
 ## 符号、字符串与反汇编切片（strings nm objdump readelf）
 `binary_inspect action=strings` 用 `filter_pattern` 过滤 `flag|win|puts|system|/bin/sh|password|correct|usage|error|key|secret`；`nm` 找符号定位校验函数；`readelf` 看节（.rodata/.plt/.got）；`objdump` 用 `extra_args`（`--start-address/--stop-address`）切片反汇编；长输出对 `full_log_path` 用 `code_inspect read_lines` 按行精读，不要反复全量 dump。
 
