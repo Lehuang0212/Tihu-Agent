@@ -828,6 +828,8 @@ class SolverLoop:
         pro_approved: bool | None = None,
     ) -> tuple[bool, Any | None]:
         """Strict P0-01 ordered HintChestPolicy gate supporting wallet points & TSecBench ratio mode."""
+        if state.blackboard.unlocked_hints:
+            return False, None
         cstats = self.budget.get_challenge_stats(challenge.challenge_id)
         is_endgame_or_closing = (phase == "endgame") or (macro_stage == "closing")
         if self.settings.hint_mode == "disabled":
@@ -2009,13 +2011,24 @@ class SolverLoop:
                     pro_approved=True,
                 )
                 if approved:
-                    hint_text = await self.adapter.unlock_hint(challenge.challenge_id)
+                    try:
+                        hint_text = await self.adapter.unlock_hint(challenge.challenge_id)
+                    except Exception as exc:
+                        hint_text = ""
+                        self.logger.log_event(
+                            "hint_unlock_error",
+                            challenge_id=challenge.challenge_id,
+                            data={
+                                "round": state.cairn_round,
+                                "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+                            },
+                        )
                     if hint_text and hint_text not in state.blackboard.unlocked_hints:
                         state.blackboard.unlocked_hints.append(hint_text)
                     self.logger.log_event(
                         "hint_unlocked_by_reasoner",
                         challenge_id=challenge.challenge_id,
-                        data={"round": state.cairn_round},
+                        data={"round": state.cairn_round, "has_hint": bool(hint_text)},
                     )
 
             if (pre_verdict.contradictions or pre_verdict.stale_refs) and not decision.reason_note.strip():
@@ -2029,6 +2042,7 @@ class SolverLoop:
             )
             flags_before = len(state.blackboard.discovered_flags)
             round_observations: list[IntentObservation] = []
+            extended_in_place_pro = False
 
             # Tier 3 escalation: Pro Takeover (v0.6 hard-gated) or Deep Single / Flash IntentWorkers
             requested_pro_takeover = decision.execution_mode == "pro_takeover"
@@ -2227,6 +2241,7 @@ class SolverLoop:
                     )
                     if extended:
                         round_deadline = next_dl
+                        extended_in_place_pro = True
                     else:
                         await self._release_instance(
                             state, reset_messages=True, on_lifecycle_event=on_lifecycle_event
@@ -2315,6 +2330,7 @@ class SolverLoop:
                     )
                     if extended:
                         round_deadline = next_dl
+                        extended_in_place_pro = True
                     else:
                         await self._release_instance(
                             state, reset_messages=True, on_lifecycle_event=on_lifecycle_event
@@ -2686,6 +2702,8 @@ class SolverLoop:
             )
             if made_progress:
                 state.stagnant_rounds = 0
+            elif extended_in_place_pro:
+                last_round_promising = True
             else:
                 state.stagnant_rounds += 1
             self._save_checkpoint(state)
@@ -2888,6 +2906,7 @@ class SolverLoop:
             # paths make zero side-effectful HTTP requests to /hint.
             if (
                 self.settings.hint_mode != "disabled"
+                and not state.blackboard.unlocked_hints
                 and phase in ("attack", "endgame")
                 and cstats.stagnant_steps >= self.settings.budget.hint_stagnant_steps
             ):
@@ -2919,12 +2938,24 @@ class SolverLoop:
                         data={"should_unlock": decision.should_unlock, "reason": decision.reason},
                     )
                     if decision.should_unlock:
-                        hint_text = await self.adapter.unlock_hint(challenge.challenge_id)
-                        if hint_text not in state.blackboard.unlocked_hints:
-                            state.blackboard.unlocked_hints.append(hint_text)
-                        state.messages.append(
-                            {"role": "user", "content": f"[Unlocked Platform Hint]: {hint_text}"}
-                        )
+                        try:
+                            hint_text = await self.adapter.unlock_hint(challenge.challenge_id)
+                        except Exception as exc:
+                            hint_text = ""
+                            self.logger.log_event(
+                                "hint_unlock_error",
+                                challenge_id=challenge.challenge_id,
+                                data={
+                                    "global_step": state.global_step,
+                                    "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+                                },
+                            )
+                        if hint_text:
+                            if hint_text not in state.blackboard.unlocked_hints:
+                                state.blackboard.unlocked_hints.append(hint_text)
+                            state.messages.append(
+                                {"role": "user", "content": f"[Unlocked Platform Hint]: {hint_text}"}
+                            )
 
             t0 = time.monotonic()
             state.global_step += 1

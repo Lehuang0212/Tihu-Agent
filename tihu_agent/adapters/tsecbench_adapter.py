@@ -596,13 +596,20 @@ class TSecBenchAdapter(PlatformAdapter):
             raise RuntimeError("Hint unlocking is disabled when HINT_MODE=disabled.")
         if challenge_id in self._unlocked_hints:
             return self._unlocked_hints[challenge_id]
-        _, raw = await self._request(
+        status, raw = await self._request(
             "GET",
             "/openapi/v1/challenges/hint",
             params={"unique_code": challenge_id},
+            allow_404=True,
+            return_error_statuses={409},
         )
-        data = raw if isinstance(raw, dict) else {}
-        payload = data.get("data") if isinstance(data.get("data"), dict) else data
+        if status in (404, 409) or not isinstance(raw, dict):
+            self._unlocked_hints[challenge_id] = ""
+            return ""
+        payload = raw.get("data") if isinstance(raw.get("data"), dict) else raw
+        if not isinstance(payload, dict):
+            self._unlocked_hints[challenge_id] = ""
+            return ""
         hint_txt = str(payload.get("content") or payload.get("hint") or "")
         self._unlocked_hints[challenge_id] = hint_txt
         return hint_txt

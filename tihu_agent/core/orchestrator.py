@@ -745,10 +745,11 @@ class Orchestrator:
                     if not is_fatal_cb and revive_cnt < 1 and rem_sess_cb > 300.0 and can_global_cb:
                         self.state.circuit_revive_counts[cid] = revive_cnt + 1
                         cooldown_cycles = max(4, runnable_count)
-                        self.state.transient_cooldown_until_cycle[cid] = cycle_seq + cooldown_cycles
+                        until_cycle = dispatch_seq + cooldown_cycles
+                        self.state.transient_cooldown_until_cycle[cid] = until_cycle
                         cov.result_state = "transient_error"
                         cov.absence_reason = (
-                            f"circuit_broken_long_cooldown (revive=1/1, until_cycle={cycle_seq + cooldown_cycles}): "
+                            f"circuit_broken_long_cooldown (revive=1/1, until_cycle={until_cycle}): "
                             f"{outcome.reason[:120]}"
                         )
                         cp_rev = self.checkpoints.load_challenge_state(cid, ChallengeCheckpoint)
@@ -762,7 +763,8 @@ class Orchestrator:
                             data={
                                 "revive_count": revive_cnt + 1,
                                 "cooldown_cycles": cooldown_cycles,
-                                "until_cycle": cycle_seq + cooldown_cycles,
+                                "dispatch_seq": dispatch_seq,
+                                "until_cycle": until_cycle,
                                 "rem_session_sec": round(rem_sess_cb, 1),
                                 "reason": outcome.reason[:160],
                             },

@@ -4,15 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag / image version (e.g. v0.6.1, v0.6.2)"
+        description: "Release tag / image version (e.g. v0.6.2, v0.6.3)"
         required: true
-        default: "v0.6.2"
+        default: "v0.6.3"
 
 permissions:
   contents: write
 
 env:
-  IMAGE_TAG: ${{ inputs.tag || 'v0.6.2' }}
+  IMAGE_TAG: ${{ inputs.tag || 'v0.6.3' }}
 
 jobs:
   build-and-release:
