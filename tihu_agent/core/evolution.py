@@ -97,7 +97,7 @@ class ExperienceCard(BaseModel):
     verification_method: str = ""
     boundary_pattern: str = ""
     outcome: str = ""
-    corpus_version: str = "v0.7.0"
+    corpus_version: str = "v0.7.2"
     applicable_versions: list[str] = Field(default_factory=lambda: ["*"])
     expires_at: datetime | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))

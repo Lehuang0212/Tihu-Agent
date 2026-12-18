@@ -725,7 +725,8 @@ class Orchestrator:
 
             async with state_lock:
                 self.state.slot_409_counts.pop(cid, None)
-                backoff_streak = 0
+                if outcome.status != "circuit_broken":
+                    backoff_streak = 0
                 clean_completions_since_409 += 1
                 max_cfg_conc = 1 if stream_mode else max(1, int(self.settings.budget.max_concurrent_challenges))
                 if clean_completions_since_409 >= 3 and effective_concurrency < max_cfg_conc:

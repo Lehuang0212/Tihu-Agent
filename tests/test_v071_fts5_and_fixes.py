@@ -459,7 +459,7 @@ class TestV071AsyncFeatures(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(cve_hits)
             self.assertTrue(cve_hits[0].snippet.startswith("[参考假设·须结合靶机实证]"))
 
-            gtfo_hits = search_docs("gtfobins python suid", project_root=root, kb_dir=kb, mode="technique", prebuilt_db_path=out_db)
+            gtfo_hits = search_docs("gtfobins python suid", project_root=root, kb_dir=kb, mode="payload", prebuilt_db_path=out_db)
             self.assertTrue(gtfo_hits)
             self.assertIn("os.execl", gtfo_hits[0].snippet)
 

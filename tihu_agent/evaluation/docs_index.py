@@ -1,4 +1,4 @@
-"""Read-only SQLite FTS5 + BM25 documentation, KB, and Experience search engine (v0.7.1)."""
+"""Read-only SQLite FTS5 + BM25 documentation, KB, and Experience search engine (v0.7.2)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import threading
 from pathlib import Path
 from typing import Any, Literal
 
@@ -17,6 +18,13 @@ _TOKEN_RE = re.compile(
     r"cve-\d{4}-\d{4,7}|\d+(?:\.\d+){1,3}[a-z0-9-]*|[a-zA-Z0-9_]{2,}|[\u4e00-\u9fff]{2,}"
 )
 _COMMUNITY_PREFIX = "[参考假设·须结合靶机实证] "
+_MAX_QUERY_CHARS = 512
+_CACHE_LOCK = threading.RLock()
+_PREBUILT_DOC_IDS_CACHE: dict[tuple[str, int, int], frozenset[str]] = {}
+_LOCAL_ROWS_CACHE: dict[
+    tuple[str, str, str, tuple[tuple[str, int, int], ...]],
+    list[tuple[str, str, str, str, str, str, int, int, str, int]],
+] = {}
 CategoryMode = Literal["all", "technique", "advisory", "payload", "topic", "experience"]
 
 
@@ -447,8 +455,8 @@ def _query_fts5_table(
         "revision" if has_revision else "'prebuilt'",
         "is_intro" if has_is_intro else "0",
         (
-            f"bm25({table_name}, 2.5, 1.0, 0.8)"
-            if has_search_tokens
+            f"bm25({table_name}, 0.0, 0.0, 2.5, 1.0, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0)"
+            if (has_search_tokens and len(cols_info) == 10)
             else f"bm25({table_name})"
         ),
     ]
@@ -572,10 +580,101 @@ def _query_fts5_table(
     return out
 
 
+def _get_prebuilt_doc_ids_cached(
+    conn_ro: sqlite3.Connection,
+    prebuilt_path: Path,
+) -> frozenset[str]:
+    try:
+        st = prebuilt_path.stat()
+        cache_key = (str(prebuilt_path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        cache_key = (str(prebuilt_path), 0, 0)
+    with _CACHE_LOCK:
+        cached = _PREBUILT_DOC_IDS_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+    try:
+        doc_ids = frozenset(
+            str(r[0]) for r in conn_ro.execute("SELECT DISTINCT doc_id FROM kb_fts").fetchall()
+        )
+    except sqlite3.OperationalError:
+        doc_ids = frozenset()
+    with _CACHE_LOCK:
+        if len(_PREBUILT_DOC_IDS_CACHE) >= 16:
+            _PREBUILT_DOC_IDS_CACHE.clear()
+        _PREBUILT_DOC_IDS_CACHE[cache_key] = doc_ids
+    return doc_ids
+
+
+def _get_missing_local_rows_cached(
+    *,
+    root: Path,
+    kb_dir: Path | None,
+    corpus_version: str,
+    exclude_doc_ids: frozenset[str] | set[str],
+) -> list[tuple[str, str, str, str, str, str, int, int, str, int]]:
+    candidates: list[tuple[str, Path, bool, bool]] = []
+    sig_items: list[tuple[str, int, int]] = []
+    for doc_id, path, is_kb, is_prompt in _collect_safe_doc_files(root, kb_dir=kb_dir):
+        if doc_id in exclude_doc_ids:
+            continue
+        try:
+            st = path.stat()
+            sig_items.append((doc_id, st.st_mtime_ns, st.st_size))
+        except OSError:
+            sig_items.append((doc_id, 0, 0))
+        candidates.append((doc_id, path, is_kb, is_prompt))
+
+    if not candidates:
+        return []
+
+    cache_key = (str(root), str(kb_dir or ""), corpus_version, tuple(sig_items))
+    with _CACHE_LOCK:
+        cached = _LOCAL_ROWS_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+    rows: list[tuple[str, str, str, str, str, str, int, int, str, int]] = []
+    for doc_id, path, is_kb, is_prompt in candidates:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        file_rev = f"{corpus_version}:{hashlib.sha256(text.encode('utf-8')).hexdigest()[:10]}"
+        cat_mode = _infer_category_mode(doc_id, is_kb, is_prompt)
+        src_prio = 1 if is_kb else 2
+        lines = text.splitlines()
+        seen_spans: set[str] = set()
+        for s_line, e_line, heading, chunk, is_intro in _split_markdown_chunks(lines):
+            span_str = f"L{s_line}-L{e_line}"
+            if span_str in seen_spans:
+                continue
+            seen_spans.add(span_str)
+            rows.append(
+                (
+                    doc_id,
+                    cat_mode,
+                    heading,
+                    chunk,
+                    _tokens_to_fts_text(f"{heading} {chunk}"),
+                    span_str,
+                    src_prio,
+                    0,
+                    file_rev,
+                    1 if is_intro else 0,
+                )
+            )
+    with _CACHE_LOCK:
+        if len(_LOCAL_ROWS_CACHE) >= 16:
+            _LOCAL_ROWS_CACHE.clear()
+        _LOCAL_ROWS_CACHE[cache_key] = rows
+    return rows
+
+
 def search_docs(
     query: str,
     *,
-    corpus_version: str = "v0.7.1",
+    corpus_version: str = "v0.7.2",
     limit: int = 5,
     project_root: Path | None = None,
     kb_dir: Path | None = None,
@@ -587,6 +686,7 @@ def search_docs(
     """Search prebuilt SQLite FTS5 corpus, local KB/docs fallback, and isolated ExperienceMemory."""
     if not enabled or limit <= 0:
         return []
+    query = (query or "")[:_MAX_QUERY_CHARS]
     q_tokens = _tokenize(query)
     if not q_tokens:
         q_tokens = {
@@ -615,7 +715,7 @@ def search_docs(
                 break
 
     all_candidates: list[tuple[tuple[float, int, int, int], str, DocSearchHit]] = []
-    prebuilt_doc_ids: set[str] = set()
+    prebuilt_doc_ids: frozenset[str] = frozenset()
 
     # 1. Read-only prebuilt SQLite FTS5 corpus (authoritative + distilled community packs)
     if mode != "experience" and cand_prebuilt is not None:
@@ -633,43 +733,43 @@ def search_docs(
                     syn_tokens=syn_tokens,
                 )
             )
-            try:
-                prebuilt_doc_ids = {
-                    str(r[0]) for r in conn_ro.execute("SELECT DISTINCT doc_id FROM kb_fts").fetchall()
-                }
-            except sqlite3.OperationalError:
-                prebuilt_doc_ids = set()
+            prebuilt_doc_ids = _get_prebuilt_doc_ids_cached(conn_ro, cand_prebuilt)
         except sqlite3.Error:
-            prebuilt_doc_ids = set()
+            prebuilt_doc_ids = frozenset()
         finally:
             if conn_ro is not None:
                 conn_ro.close()
 
-    # 2. Local markdown FTS5 index (for unit-test dirs, edited KB docs, or uncompiled files)
+    # 2. Local markdown FTS5 index ONLY for files missing from prebuilt_kb.sqlite (cached by mtime/size)
     if mode != "experience":
-        local_conn = sqlite3.connect(":memory:")
-        try:
-            _create_fts5_table(local_conn, "kb_fts")
-            _populate_local_markdown_fts(
-                local_conn,
-                root=root,
-                kb_dir=kb_dir,
-                corpus_version=corpus_version,
-                exclude_doc_ids=prebuilt_doc_ids,
-            )
-            all_candidates.extend(
-                _query_fts5_table(
-                    local_conn,
-                    "kb_fts",
-                    fts_query=fts_query,
-                    mode=mode,
-                    query=query,
-                    q_tokens=q_tokens,
-                    syn_tokens=syn_tokens,
+        missing_rows = _get_missing_local_rows_cached(
+            root=root,
+            kb_dir=kb_dir,
+            corpus_version=corpus_version,
+            exclude_doc_ids=prebuilt_doc_ids,
+        )
+        if missing_rows:
+            local_conn = sqlite3.connect(":memory:")
+            try:
+                _create_fts5_table(local_conn, "kb_fts")
+                local_conn.executemany(
+                    "INSERT INTO kb_fts (doc_id, category_mode, title, content, search_tokens, span, "
+                    "source_priority, is_community, revision, is_intro) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    missing_rows,
                 )
-            )
-        finally:
-            local_conn.close()
+                all_candidates.extend(
+                    _query_fts5_table(
+                        local_conn,
+                        "kb_fts",
+                        fts_query=fts_query,
+                        mode=mode,
+                        query=query,
+                        q_tokens=q_tokens,
+                        syn_tokens=syn_tokens,
+                    )
+                )
+            finally:
+                local_conn.close()
 
     # 3. Runtime isolated EvolutionMemory FTS5 index (zero contamination of read-only corpus)
     if mode in ("all", "experience") and evolution_db_dir is not None:

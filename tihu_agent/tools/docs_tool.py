@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -39,7 +40,7 @@ class DocsSearchTool(BaseTool):
         *,
         project_root: Path | None = None,
         kb_dir: Path | None = None,
-        corpus_version: str = "v0.7.1",
+        corpus_version: str = "v0.7.2",
         enabled: bool = True,
         prebuilt_db_path: Path | None = None,
         evolution_db_dir: Path | None = None,
@@ -61,7 +62,8 @@ class DocsSearchTool(BaseTool):
         limit = max(1, min(int(kwargs.get("limit", 4) or 4), 8))
         raw_mode = str(kwargs.get("mode", "all") or "all").strip().lower()
         mode: CategoryMode = raw_mode if raw_mode in _VALID_MODES else "all"  # type: ignore[assignment]
-        hits = search_docs(
+        hits = await asyncio.to_thread(
+            search_docs,
             query,
             corpus_version=self.corpus_version,
             limit=limit,

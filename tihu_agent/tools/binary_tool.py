@@ -256,7 +256,7 @@ class BinaryTool(BaseTool):
                     summary="Binary inspection utility 'radare2' (r2) is not installed in this environment.",
                     error="tool_not_found:radare2",
                 )
-            except BaseException as exc:
+            except Exception as exc:
                 _kill_r2_proc()
                 return ToolResult(
                     ok=False,

@@ -87,7 +87,7 @@ FROM --platform=linux/amd64 python:3.12-slim
 
 ARG USE_CN_MIRROR=1
 ARG GIT_COMMIT=unknown
-ARG APP_VERSION=0.7.1
+ARG APP_VERSION=0.7.2
 
 LABEL org.opencontainers.image.revision="${GIT_COMMIT}" \
       org.opencontainers.image.version="${APP_VERSION}"
@@ -217,7 +217,9 @@ COPY tihu_agent/ ./tihu_agent/
 COPY wordlists/ ./wordlists/
 COPY scripts/ ./scripts/
 
-RUN python scripts/build_offline_kb.py --kb-dir tihu_agent/kb --output tihu_agent/kb/prebuilt_kb.sqlite \
+RUN if [ ! -s tihu_agent/kb/prebuilt_kb.sqlite ]; then \
+        python scripts/build_offline_kb.py --kb-dir tihu_agent/kb --output tihu_agent/kb/prebuilt_kb.sqlite; \
+    fi \
     && pip install --no-cache-dir --no-deps --no-build-isolation . \
     && useradd -m -u 10001 -s /bin/bash tihu \
     && mkdir -p /app/workspace_data/checkpoints \

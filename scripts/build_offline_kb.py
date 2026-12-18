@@ -79,12 +79,12 @@ def _clean_text(text: str, *, cap: int = _MAX_ENTRY_CHARS) -> str:
 def _is_noisy_path(rel_path: Path) -> bool:
     parts_low = [p.lower() for p in rel_path.parts]
     joined = "/".join(parts_low)
-    if "techniques" in parts_low and "writeup" not in parts_low and "wp集合" not in joined:
-        return False
     for p in parts_low:
         if p in ("wp", "wps", "writeup", "writeups", "solutions"):
             return True
-    return any(tok in joined for tok in _NOISY_PATH_PARTS)
+    if any(tok in joined for tok in _NOISY_PATH_PARTS):
+        return True
+    return False
 
 
 def _parse_yaml_or_frontmatter(text: str) -> dict[str, Any] | None:
@@ -208,7 +208,7 @@ def _extract_command_tool_entry(path: Path, rel_doc_id: str, source_tag: str) ->
     if len(lines) <= 1 and not desc:
         return None
     body = _clean_text("\n".join(lines))
-    return (rel_doc_id, "technique", f"{source_tag}: {tool_name}", body, "YAML")
+    return (rel_doc_id, "payload", f"{source_tag}: {tool_name}", body, "YAML")
 
 
 def _extract_markdown_sections(
@@ -255,7 +255,7 @@ def build_offline_kb(
     project_root: Path | None = None,
     prompts_dir: Path | None = None,
     sources_dir: Path | None = None,
-    corpus_version: str = "v0.7.1",
+    corpus_version: str = "v0.7.2",
     max_size_mb: float = 120.0,
 ) -> dict[str, Any]:
     """Compile local KB + optional external authoritative repos into `prebuilt_kb.sqlite`."""
@@ -363,7 +363,14 @@ def build_offline_kb(
     if sources_dir is not None and Path(sources_dir).is_dir():
         sroot = Path(sources_dir).resolve()
         for fpath in sorted(sroot.rglob("*")):
-            if not fpath.is_file():
+            try:
+                rfpath = fpath.resolve()
+            except OSError:
+                continue
+            if not rfpath.is_relative_to(sroot):
+                skipped_noisy += 1
+                continue
+            if not rfpath.is_file():
                 continue
             rel = fpath.relative_to(sroot)
             rel_posix = rel.as_posix()
@@ -505,8 +512,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--project-root", default=str(REPO_ROOT))
     parser.add_argument("--sources-dir", default=None)
     parser.add_argument("--output", default=str(REPO_ROOT / "tihu_agent" / "kb" / "prebuilt_kb.sqlite"))
-    parser.add_argument("--corpus-version", default="v0.7.1")
-    parser.add_argument("--max-size-mb", type=float, default=120.0)
+    parser.add_argument("--corpus-version", default="v0.7.2")
+    parser.add_argument("--max-db-mb", "--max-size-mb", dest="max_db_mb", type=float, default=120.0)
     args = parser.parse_args(argv)
 
     stats = build_offline_kb(
@@ -516,7 +523,7 @@ def main(argv: list[str] | None = None) -> int:
         prompts_dir=Path(args.prompts_dir) if args.prompts_dir else None,
         sources_dir=Path(args.sources_dir) if args.sources_dir else None,
         corpus_version=args.corpus_version,
-        max_size_mb=args.max_size_mb,
+        max_size_mb=args.max_db_mb,
     )
     print(json.dumps(stats, ensure_ascii=False))
     return 0

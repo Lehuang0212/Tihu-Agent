@@ -23,7 +23,12 @@ venv/
 # Runtime Persistent Data
 workspace_data/
 
+# Prebuilt Offline Knowledge Base (compiled in CI / Docker build)
+tihu_agent/kb/prebuilt_kb.sqlite
+tihu_agent/kb/*.sqlite.tmp
+
 # Local IDE / Tooling Metadata
 .commandcode/
 .vscode/
 .idea/
+Review-GOAT/
