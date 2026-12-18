@@ -576,7 +576,7 @@ class TestV070CoreUpgrade(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(bad_res.ok, f"Expected rejection for {bad_fn!r}")
                 self.assertEqual(bad_res.error, "invalid_function_name")
 
-            # 2. Mocked r2pipe: verify flags=["-N", "-q"], pdg C output, and pdg->pdf fallback
+            # 2. Mocked r2pipe: verify flags=["-N"] (r2pipe injects -q0), pdg C output, and pdg->pdf fallback
             opened_calls: list[tuple[str, list[str]]] = []
             cmds_sent: list[str] = []
 
@@ -624,7 +624,7 @@ class TestV070CoreUpgrade(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(res_pdg.ok)
                 self.assertIn("flag{r2ghidra_ok}", res_pdg.summary)
                 self.assertTrue(fake_ok.instances[0].quit_called)
-                self.assertEqual(opened_calls[-1][1], ["-N", "-q"])
+                self.assertEqual(opened_calls[-1][1], ["-N"])
 
                 res_dis = await tool.execute(
                     log_dir=Path(tmp),

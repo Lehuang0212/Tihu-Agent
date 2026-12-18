@@ -174,7 +174,8 @@ class BinaryTool(BaseTool):
             proc_holder: dict[str, Any] = {"r2": None}
 
             def _sync_worker() -> tuple[bool, str, str]:
-                r2 = r2p.open(str(path), flags=["-N", "-q"])
+                # Note: r2pipe.open() always injects `-q0`; passing `-q` here produces `-qq` (immediate exit)!
+                r2 = r2p.open(str(path), flags=["-N"])
                 proc_holder["r2"] = r2
                 try:
                     r2.cmd("aaa")

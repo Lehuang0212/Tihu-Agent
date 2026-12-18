@@ -658,7 +658,12 @@ class TestV05Leap(unittest.IsolatedAsyncioTestCase):
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=10.0)
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=10.0)
+        finally:
+            transport = getattr(proc, "_transport", None)
+            if transport is not None:
+                transport.close()
         self.assertEqual(
             proc.returncode,
             0,

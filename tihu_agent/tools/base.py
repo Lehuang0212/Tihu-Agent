@@ -87,6 +87,18 @@ def strip_ansi(text: str) -> str:
     return _ANSI_ESCAPE_RE.sub("", text)
 
 
+def _close_subprocess_transport(proc: asyncio.subprocess.Process | None) -> None:
+    """Close underlying asyncio subprocess transport before event loop shutdown."""
+    if proc is None:
+        return
+    transport = getattr(proc, "_transport", None)
+    if transport is not None:
+        try:
+            transport.close()
+        except Exception:
+            pass
+
+
 async def terminate_process_tree(proc: asyncio.subprocess.Process) -> None:
     """Terminate a subprocess and its entire child process group across OSes."""
     if proc.returncode is not None:
@@ -110,6 +122,8 @@ async def terminate_process_tree(proc: asyncio.subprocess.Process) -> None:
                     killer.kill()
                 except ProcessLookupError:
                     pass
+        finally:
+            _close_subprocess_transport(killer)
         if proc.returncode is None:
             try:
                 proc.kill()
@@ -306,6 +320,7 @@ async def run_subprocess_safe(
             await asyncio.gather(stdout_task, stderr_task, wait_task, return_exceptions=True)
             raise
         finally:
+            _close_subprocess_transport(proc)
             procs = _ACTIVE_PROCS_BY_SCOPE.get(scope_key)
             if procs is not None:
                 procs.discard(proc)

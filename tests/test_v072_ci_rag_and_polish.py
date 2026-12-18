@@ -329,6 +329,51 @@ class TestV072CiRagAndPolish(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(streaks, [1, 2, 3])
             self.assertTrue(delays[0] < delays[1] < delays[2])
 
+    # ------------------------------------------------------------------
+    # 5. BinaryTool & Dockerfile r2pipe.open must NOT pass `-q` (avoids `-qq` immediate exit)
+    # ------------------------------------------------------------------
+    async def test_5_r2pipe_flags_omit_duplicate_q_in_binary_tool_and_docker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_file = Path(tmp) / "sample.elf"
+            bin_file.write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 56)
+            captured_flags: list[list[str]] = []
+
+            class _FakeR2:
+                def cmd(self, command: str) -> str:
+                    if command.startswith("pdg"):
+                        return "void main(void) { return; }"
+                    return ""
+
+                def quit(self) -> None:
+                    pass
+
+            class _CaptureR2Pipe:
+                def open(self, target: str, flags: list[str] | None = None) -> _FakeR2:
+                    captured_flags.append(list(flags or []))
+                    return _FakeR2()
+
+            tool = BinaryTool()
+            with patch.object(binary_tool, "r2pipe", _CaptureR2Pipe()):
+                res = await tool.execute(
+                    log_dir=Path(tmp),
+                    action="decompile_func",
+                    binary_path=str(bin_file),
+                    function_name="main",
+                )
+            self.assertTrue(res.ok)
+            self.assertEqual(captured_flags, [["-N"]])
+            self.assertNotIn("-q", captured_flags[0])
+
+            dockerfile_text = Path("Dockerfile").read_text(encoding="utf-8")
+            self.assertNotIn("flags=['-N','-q']", dockerfile_text)
+            self.assertNotIn('flags=["-N","-q"]', dockerfile_text)
+            self.assertNotIn('flags=["-N", "-q"]', dockerfile_text)
+            self.assertIn("r2pipe.open", dockerfile_text)
+
+            workflow_text = Path(".github/workflows/build-image.yml").read_text(encoding="utf-8")
+            self.assertIn('flags=["-N"]', workflow_text)
+            self.assertNotIn('flags=["-N", "-q"]', workflow_text)
+
 
 if __name__ == "__main__":
     unittest.main()

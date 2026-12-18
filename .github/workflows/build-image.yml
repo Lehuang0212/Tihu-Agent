@@ -123,11 +123,21 @@ jobs:
           r2 -N -q -c "pdg?" /bin/ls 2>&1 | grep -qi "pdg"
           PDG_OUT="$(r2 -N -q -c "s entry0; af; pdg" /bin/ls 2>&1)"
           test -n "${PDG_OUT}"
-          ! printf '%s\n' "${PDG_OUT}" | grep -qi "invalid command\|unknown command\|no languages available"
+          ! printf '%s\n' "${PDG_OUT}" | grep -qi "invalid command\|unknown command\|no languages available\|r2ghidra.sleighhome"
           python - <<'PY'
           import contextlib, sqlite3
+          import r2pipe
           from tihu_agent.evaluation.docs_index import search_docs
           import PIL, pytesseract
+
+          r = r2pipe.open("/bin/ls", flags=["-N"])
+          r.cmd("s entry0")
+          r.cmd("af")
+          pdg_pipe = r.cmd("pdg") or ""
+          r.quit()
+          low = pdg_pipe.lower()
+          print("r2pipe_pdg_len=", len(pdg_pipe))
+          assert pdg_pipe and "invalid command" not in low and "no languages" not in low and "r2ghidra.sleighhome" not in low
 
           with contextlib.closing(sqlite3.connect("file:tihu_agent/kb/prebuilt_kb.sqlite?mode=ro", uri=True)) as conn:
               meta = dict(conn.execute("SELECT key, value FROM kb_meta").fetchall())

@@ -290,16 +290,38 @@ RUN if [ ! -s tihu_agent/kb/prebuilt_kb.sqlite ]; then \
 
 USER tihu
 
-RUN r2 -v \
-    && r2 -N -q -c "Lc" /bin/ls 2>&1 | grep -qi "ghidra" \
-    && r2 -N -q -c "pdg?" /bin/ls 2>&1 | tee /tmp/pdg_tihu_help.txt \
-    && grep -qi "pdg" /tmp/pdg_tihu_help.txt \
-    && ! grep -qi "invalid command\|unknown command" /tmp/pdg_tihu_help.txt \
-    && r2 -N -q -c "s entry0; af; pdg" /bin/ls 2>&1 | tee /tmp/pdg_tihu_real.txt \
-    && test -s /tmp/pdg_tihu_real.txt \
-    && ! grep -qi "invalid command\|unknown command\|no languages available\|r2ghidra.sleighhome" /tmp/pdg_tihu_real.txt \
-    && python -c "import r2pipe; r=r2pipe.open('/bin/ls', flags=['-N','-q']); r.cmd('s entry0; af'); out=r.cmd('pdg'); r.quit(); low=(out or '').lower(); assert out and 'invalid command' not in low and 'no languages' not in low; print('r2pipe_pdg_ok', len(out))" \
-    && rm -f /tmp/pdg_tihu_help.txt /tmp/pdg_tihu_real.txt
+RUN bash -c ' \
+    set -euo pipefail; \
+    echo "[tihu-check 1/7] radare2 version & plugin/sleigh paths"; \
+    r2 -v; \
+    R2_BIN="$(command -v r2)"; \
+    SYS_PLUGDIR="$(readlink -f "$(r2 -H R2_LIBR_PLUGINS 2>/dev/null || echo /usr/local/lib/radare2/last)")"; \
+    echo "r2=${R2_BIN} R2_LIBR_PLUGINS=${SYS_PLUGDIR} SLEIGHHOME=${SLEIGHHOME:-}"; \
+    echo "[tihu-check 2/7] runtime shared libraries (ldd) & SLEIGHHOME files"; \
+    ldd "${R2_BIN}" | tee /tmp/tihu_r2_ldd.txt; \
+    ! grep -qi "not found" /tmp/tihu_r2_ldd.txt; \
+    test -r "${SYS_PLUGDIR}/core_ghidra.so"; \
+    ldd "${SYS_PLUGDIR}/core_ghidra.so" | tee /tmp/tihu_ghidra_ldd.txt; \
+    ! grep -qi "not found" /tmp/tihu_ghidra_ldd.txt; \
+    test -d "${SLEIGHHOME}"; \
+    test -n "$(find "${SLEIGHHOME}" -name "*.sla" -o -name "*.ldefs" 2>/dev/null | head -n 1)"; \
+    echo "[tihu-check 3/7] core_ghidra plugin load under r2 -N (Lc)"; \
+    r2 -N -q -c "Lc" /bin/ls 2>&1 | tee /tmp/tihu_lc.txt; \
+    grep -qi "ghidra" /tmp/tihu_lc.txt; \
+    echo "[tihu-check 4/7] pdg help command"; \
+    r2 -N -q -c "pdg?" /bin/ls 2>&1 | tee /tmp/pdg_tihu_help.txt; \
+    grep -qi "pdg" /tmp/pdg_tihu_help.txt; \
+    ! grep -qi "invalid command\|unknown command" /tmp/pdg_tihu_help.txt; \
+    echo "[tihu-check 5/7] real CLI decompilation (s entry0; af; pdg)"; \
+    r2 -N -q -c "s entry0; af; pdg" /bin/ls 2>&1 | tee /tmp/pdg_tihu_real.txt; \
+    test -s /tmp/pdg_tihu_real.txt; \
+    ! grep -qi "invalid command\|unknown command\|no languages available\|r2ghidra.sleighhome" /tmp/pdg_tihu_real.txt; \
+    echo "[tihu-check 6/7] real r2pipe decompilation (flags=[\"-N\"], without duplicate -q)"; \
+    python -c "import r2pipe; r=r2pipe.open(\"/bin/ls\", flags=[\"-N\"]); r.cmd(\"s entry0\"); r.cmd(\"af\"); out=r.cmd(\"pdg\"); r.quit(); low=(out or \"\").lower(); print(\"r2pipe_pdg_len=\", len(out or \"\"), \"preview=\", repr((out or \"\")[:120])); assert out and \"invalid command\" not in low and \"no languages\" not in low and \"r2ghidra.sleighhome\" not in low"; \
+    echo "[tihu-check 7/7] cleanup"; \
+    rm -f /tmp/tihu_r2_ldd.txt /tmp/tihu_ghidra_ldd.txt /tmp/tihu_lc.txt /tmp/pdg_tihu_help.txt /tmp/pdg_tihu_real.txt; \
+    echo "[tihu-check] ALL PASSED" \
+'
 
 VOLUME ["/app/workspace_data"]
 
