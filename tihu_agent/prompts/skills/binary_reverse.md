@@ -6,4 +6,4 @@
 
 **止损**：同校验 2 步无进展换入口；大段反汇编外包 `run_subagent`。
 
-**按需查手册**：`search_docs(query="binary_crypto ...")`。
+**按需查手册**：每道题最多精准查 1~2 次，严禁每步盲目 `search_docs`；发现具体组件版本号 → `search_docs(query="...", mode="advisory")`，异常报错/未知文件或加密特征 → `search_docs(query="...", mode="technique")`，常用语法/提权手法 → `mode="payload"`（如 `search_docs(query="binary_crypto ...")`）。

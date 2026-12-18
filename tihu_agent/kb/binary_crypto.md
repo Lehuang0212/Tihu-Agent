@@ -22,3 +22,6 @@
 
 ## 密码类题型速查（crypto quick reference）
 常见题型：对称加密已知明文推密钥（AES/XOR 复用）、RSA 小 e/共模/p 与 q 相邻（`pycryptodome` + `z3` 求解）、哈希长度扩展、PRNG 种子可预测（恢复种子重放）、编码嵌套（base64/hex/rot 多层解包）。一律 `python_exec` 脚本化并 `save_name` 复用；验证输出格式符合 Flag 规律后再 `submit_flag`。
+
+## Tsecbench v1 高频 Crypto 算法快速识别与脚本模板索引（crypto identification RSA AES LCG z3）
+按「识别信号 → 最小脚本入口（`python_exec`，`save_name` 存模板）」索引；通用脚手架见「密码类题型速查」「算法逆向与 z3 约束求解」节，不重复展开。RSA：① e=3 且明文低熵 → 直接开立方（无填充时 `gmpy2.iroot(c,3)`，需模数修正枚举 k·N）；② 共模（同 N 不同 e、gcd(e1,e2)=1）→ 扩展欧几里得合并指数；③ d 过小（e 大、N 与 e 差悬殊）→ Wiener 连分数逼近；④ 分解：先试 yafu/factordb 本地缓存，p−1 光滑用 Pollard p−1（B1 从 1e4 起步翻倍）。**位数上限：N≤2048 bit 且结构特殊才本地分解；随机 2048+ bit 一律弃分解路线转参数缺陷**，超限即 `rule_out`。AES：ECB 且明文可控行首 → 字节逐位爆破（每轮补 15 字节对齐比较密文前缀）；CBC 可控 IV/前块 → Bit-Flipping 翻转目标位；有 Padding 报错区分（padding error vs MAC error）→ Padding Oracle（256 候选/字节，本地无延迟可直接全跑）。PRNG/LCG：输出截断低位、状态可线性反推 → 用连续 3+ 输出列方程组直接上 `z3-solver` 求 a/c/m/种子（未知模数时列模数方程一并求）；Python `random` 用 MT19937 状态还原（624 个 32 位输出后 `random.setstate` 重放）。判定条件：输出间存在线性关系选 LCG+z3，纯随机无关联 → 回退逆向二进制找种子来源。

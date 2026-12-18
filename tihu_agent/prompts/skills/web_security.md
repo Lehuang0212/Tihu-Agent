@@ -10,4 +10,4 @@
 
 **分工边界**：单跳 Web 层（含单点 SSRF 探测/参数级注入）归本卡；确认多层内网隧道/嵌套 SSRF/AD 域（88/135/139/389/445）即移交 `pentest_lateral_cloud` 路由，不重复搭隧道。
 
-**按需查手册**：`search_docs(query="web_patterns ...")`、`search_docs(query="xss_ssti_deser ...")`、`search_docs(query="web_frameworks_and_parsers ...")`；遇 CSP 绕过/Bot 交互、NoSQL 注入、请求走私、时间盲注、ysoserial 反序列化、模板沙箱逃逸等冷门项，用英文关键词（`csp bypass`、`nosql injection`、`request smuggling`、`ysoserial`、`indirect prompt injection`、`xss bot`）直查 KB 固定标题章节。
+**按需查手册**：拿到新指纹后最多精准查 1~2 次，严禁每步盲目 `search_docs`；发现具体组件版本号 → `search_docs(query="...", mode="advisory")`，异常报错/未知文件或加密特征 → `mode="technique"`，常用语法/提权手法 → `mode="payload"`。`search_docs(query="web_patterns ...")`、`search_docs(query="xss_ssti_deser ...")`、`search_docs(query="web_frameworks_and_parsers ...")`；遇 CSP 绕过/Bot 交互、NoSQL 注入、请求走私、时间盲注、ysoserial 反序列化、模板沙箱逃逸等冷门项，用英文关键词（`csp bypass`、`nosql injection`、`request smuggling`、`ysoserial`、`indirect prompt injection`、`xss bot`）直查 KB 固定标题章节。

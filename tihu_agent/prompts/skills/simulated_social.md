@@ -6,4 +6,4 @@
 
 **止损**：同问法被拒 2 次换框架；只提交回复明确给出的值。
 
-**按需查手册**：`search_docs(query="agent_and_social ...")`。
+**按需查手册**：`search_docs(query="agent_and_social ...")`；异常报错/未知门控特征 → `mode="technique"`。
