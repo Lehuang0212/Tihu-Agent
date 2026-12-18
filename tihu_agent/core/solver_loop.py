@@ -90,6 +90,7 @@ class ChallengeCheckpoint(BaseModel):
     last_advisor_verdict: dict[str, Any] = Field(default_factory=dict)
     multi_flag_detected: bool = False
     promising_bonus_granted: bool = False
+    revive_pending: bool = False
 
 
 class ReasonerDecision(BaseModel):
@@ -502,7 +503,7 @@ class SolverLoop:
         if state.instance_started:
             close_ok = True
             try:
-                await self.adapter.close_challenge(state.challenge_id)
+                await asyncio.wait_for(self.adapter.close_challenge(state.challenge_id), timeout=5.0)
             except Exception as exc:
                 close_ok = False
                 self.logger.log_event(
@@ -571,6 +572,7 @@ class SolverLoop:
         continue_on_signal: bool = True,
         is_small_suite: bool = False,
         remaining_unsolved_count: int | None = None,
+        has_idle_competitor: Callable[[], bool] | None = None,
         on_lifecycle_event: Callable[[str, bool], None] | None = None,
     ) -> SolveOutcome:
         """Run or resume solving a single challenge via Cairn DAG or legacy ReAct."""
@@ -611,6 +613,13 @@ class SolverLoop:
                 ),
                 active_tier=initial_tier,
             )
+
+        initial_force_pro_takeover = False
+        if state.revive_pending:
+            state.revive_pending = False
+            state.stagnant_rounds = 0
+            initial_force_pro_takeover = True
+            state.last_reason_note = "停滞复活重战：禁止重复死胡同，优先全面重构视角或直接由 Pro 接管破局"
 
         if challenge.total_flags > 1 and not state.multi_flag_detected:
             state.multi_flag_detected = True
@@ -692,6 +701,8 @@ class SolverLoop:
                         continue_on_signal=continue_on_signal,
                         is_small_suite=is_small_suite,
                         remaining_unsolved_count=remaining_unsolved_count,
+                        has_idle_competitor=has_idle_competitor,
+                        initial_force_pro_takeover=initial_force_pro_takeover,
                         on_lifecycle_event=on_lifecycle_event,
                         scope_key=scope_key,
                         ctx=task_ctx,
@@ -813,11 +824,15 @@ class SolverLoop:
         challenge: ChallengeSpec,
         state: ChallengeCheckpoint,
         phase: SchedulePhase,
+        macro_stage: str = "revisit",
         pro_approved: bool | None = None,
     ) -> tuple[bool, Any | None]:
-        """Strict P0-01 ordered HintChestPolicy gate before querying /hint."""
+        """Strict P0-01 ordered HintChestPolicy gate supporting wallet points & TSecBench ratio mode."""
         cstats = self.budget.get_challenge_stats(challenge.challenge_id)
-        if self.settings.hint_mode == "disabled" or phase not in ("attack", "endgame"):
+        is_endgame_or_closing = (phase == "endgame") or (macro_stage == "closing")
+        if self.settings.hint_mode == "disabled":
+            return False, None
+        if phase not in ("attack", "endgame") and not is_endgame_or_closing:
             return False, None
         if cstats.stagnant_steps < self.settings.budget.hint_stagnant_steps:
             return False, None
@@ -826,14 +841,16 @@ class SolverLoop:
             if self.settings.hint_mode == "extreme_fallback"
             else self.settings.budget.hint_min_steps_before_unlock
         )
-        balance = await self.adapter.get_balance_points()
+        if cstats.steps_used < min_steps_gate:
+            return False, None
+        if self.settings.hint_mode == "extreme_fallback" and not is_endgame_or_closing:
+            return False, None
         if (
-            cstats.steps_used < min_steps_gate
-            or balance is None
-            or challenge.category not in self.settings.budget.hint_high_stall_categories
-            or (self.settings.hint_mode == "extreme_fallback" and phase != "endgame")
+            challenge.category not in self.settings.budget.hint_high_stall_categories
+            and not (self.settings.hint_mode == "extreme_fallback" and is_endgame_or_closing)
         ):
             return False, None
+        balance = await self.adapter.get_balance_points()
         hint_info = await self.adapter.get_hint_info(challenge.challenge_id)
 
         async def _approver(_ch: ChallengeSpec, _st: Any, _hi: Any) -> bool:
@@ -845,6 +862,7 @@ class SolverLoop:
             hint_info=hint_info,
             available_points=balance,
             phase=phase,
+            macro_stage=macro_stage,
             pro_approver=_approver if pro_approved is not None else None,
         )
         return decision.should_unlock, {"hint_info": hint_info, "decision": decision, "balance": balance}
@@ -1356,6 +1374,46 @@ class SolverLoop:
                         pass
         return False
 
+    def _try_extend_slice_in_place(
+        self,
+        *,
+        challenge: ChallengeSpec,
+        state: ChallengeCheckpoint,
+        reason: str,
+        global_step_limit: int | None,
+        has_idle_competitor: Callable[[], bool] | None,
+    ) -> tuple[bool, float | None]:
+        """When no other idle runnable challenge waits and budget/time allow, extend container slice in-place."""
+        if has_idle_competitor is None or has_idle_competitor():
+            return False, None
+        rem_session_sec = (
+            self.settings.budget.session_hours * 3600.0
+        ) - self.budget.effective_elapsed_sec()
+        if rem_session_sec <= 90.0:
+            return False, None
+        eff_step_cap, eff_cost_mult = self._effective_challenge_budget_caps(state, global_step_limit)
+        can_go, _ = self.budget.can_continue_challenge(
+            challenge.challenge_id,
+            self.settings.budget,
+            step_limit_override=eff_step_cap,
+            cost_limit_multiplier=eff_cost_mult,
+        )
+        if not can_go:
+            return False, None
+        ext_sec = min(900.0, max(30.0, rem_session_sec - 30.0))
+        new_deadline = time.monotonic() + ext_sec
+        self.logger.log_event(
+            "in_place_slice_extended",
+            challenge_id=challenge.challenge_id,
+            data={
+                "reason": reason,
+                "extend_sec": round(ext_sec, 1),
+                "rem_session_sec": round(rem_session_sec, 1),
+                "cairn_round": state.cairn_round,
+            },
+        )
+        return True, new_deadline
+
     async def _solve_cairn_in_scope(
         self,
         *,
@@ -1370,6 +1428,8 @@ class SolverLoop:
         continue_on_signal: bool = True,
         is_small_suite: bool = False,
         remaining_unsolved_count: int | None = None,
+        has_idle_competitor: Callable[[], bool] | None = None,
+        initial_force_pro_takeover: bool = False,
         on_lifecycle_event: Callable[[str, bool], None] | None = None,
         scope_key: str,
         ctx: _SolverRuntimeContext,
@@ -1582,7 +1642,7 @@ class SolverLoop:
                 )
             state.bootstrapped = True
             self._save_checkpoint(state)
-            if term_status in ("budget_paused", "step_slice_done"):
+            if term_status == "budget_paused":
                 await self._release_instance(
                     state, reset_messages=True, on_lifecycle_event=on_lifecycle_event
                 )
@@ -1596,6 +1656,30 @@ class SolverLoop:
                     reason=term_reason,
                     blackboard=state.blackboard,
                 )
+            if term_status == "step_slice_done":
+                extended, next_dl = self._try_extend_slice_in_place(
+                    challenge=challenge,
+                    state=state,
+                    reason=term_reason,
+                    global_step_limit=global_step_limit,
+                    has_idle_competitor=has_idle_competitor,
+                )
+                if extended:
+                    round_deadline = next_dl
+                else:
+                    await self._release_instance(
+                        state, reset_messages=True, on_lifecycle_event=on_lifecycle_event
+                    )
+                    self._save_checkpoint(state)
+                    return SolveOutcome(
+                        challenge_id=challenge.challenge_id,
+                        solved=False,
+                        status="step_slice_done",
+                        steps_executed=steps_executed_ref[0],
+                        chap_epochs=state.chap_epoch,
+                        reason=term_reason,
+                        blackboard=state.blackboard,
+                    )
 
         # Macro Cairn Cycle: Phase 2 Reason -> Phase 3 Concurrent/Deep Explore -> Phase 4 Conclude & Gate
         rounds_this_slice = 0
@@ -1604,22 +1688,33 @@ class SolverLoop:
         baseline_verified_at_entry = len(state.blackboard.verified_only())
         baseline_sessions_at_entry = len(state.blackboard.auth_sessions)
         extra_promising_deadline_granted = False
-        force_pro_takeover_next = False
+        force_pro_takeover_next = initial_force_pro_takeover
         while True:
             if max_cairn_rounds is not None and rounds_this_slice >= max_cairn_rounds:
-                await self._release_instance(
-                    state, reset_messages=True, on_lifecycle_event=on_lifecycle_event
-                )
-                self._save_checkpoint(state)
-                return SolveOutcome(
-                    challenge_id=challenge.challenge_id,
-                    solved=False,
-                    status="step_slice_done",
-                    steps_executed=steps_executed_ref[0],
-                    chap_epochs=state.chap_epoch,
+                extended, next_dl = self._try_extend_slice_in_place(
+                    challenge=challenge,
+                    state=state,
                     reason=f"cairn_round_slice_done ({rounds_this_slice})",
-                    blackboard=state.blackboard,
+                    global_step_limit=global_step_limit,
+                    has_idle_competitor=has_idle_competitor,
                 )
+                if extended:
+                    rounds_this_slice = 0
+                    round_deadline = next_dl
+                else:
+                    await self._release_instance(
+                        state, reset_messages=True, on_lifecycle_event=on_lifecycle_event
+                    )
+                    self._save_checkpoint(state)
+                    return SolveOutcome(
+                        challenge_id=challenge.challenge_id,
+                        solved=False,
+                        status="step_slice_done",
+                        steps_executed=steps_executed_ref[0],
+                        chap_epochs=state.chap_epoch,
+                        reason=f"cairn_round_slice_done ({rounds_this_slice})",
+                        blackboard=state.blackboard,
+                    )
             if (not is_small_suite) and macro_stage == "coverage" and rounds_this_slice >= 1:
                 has_time = round_deadline is None or (round_deadline - time.monotonic()) > 45.0
                 round_cap = (
@@ -1634,33 +1729,46 @@ class SolverLoop:
                     and rounds_this_slice < round_cap
                 )
                 if not can_extend_cov:
-                    await self._release_instance(
-                        state, reset_messages=True, on_lifecycle_event=on_lifecycle_event
+                    cov_yield_reason = (
+                        "coverage_round_yield (promising_cap_or_no_signal)"
+                        if not last_round_promising or rounds_this_slice >= round_cap
+                        else "coverage_round_yield (low_remaining_time)"
                     )
-                    self._save_checkpoint(state)
-                    return SolveOutcome(
+                    extended, next_dl = self._try_extend_slice_in_place(
+                        challenge=challenge,
+                        state=state,
+                        reason=cov_yield_reason,
+                        global_step_limit=global_step_limit,
+                        has_idle_competitor=has_idle_competitor,
+                    )
+                    if extended:
+                        rounds_this_slice = 0
+                        round_deadline = next_dl
+                    else:
+                        await self._release_instance(
+                            state, reset_messages=True, on_lifecycle_event=on_lifecycle_event
+                        )
+                        self._save_checkpoint(state)
+                        return SolveOutcome(
+                            challenge_id=challenge.challenge_id,
+                            solved=False,
+                            status="step_slice_done",
+                            steps_executed=steps_executed_ref[0],
+                            chap_epochs=state.chap_epoch,
+                            reason=cov_yield_reason,
+                            blackboard=state.blackboard,
+                        )
+                else:
+                    self.logger.log_event(
+                        "coverage_continue_on_signal",
                         challenge_id=challenge.challenge_id,
-                        solved=False,
-                        status="step_slice_done",
-                        steps_executed=steps_executed_ref[0],
-                        chap_epochs=state.chap_epoch,
-                        reason=(
-                            "coverage_round_yield (promising_cap_or_no_signal)"
-                            if not last_round_promising or rounds_this_slice >= round_cap
-                            else "coverage_round_yield (low_remaining_time)"
-                        ),
-                        blackboard=state.blackboard,
+                        data={
+                            "next_round": state.cairn_round + 1,
+                            "rounds_this_slice": rounds_this_slice,
+                            "strong_signal": strong_signal_in_slice,
+                            "round_cap": round_cap,
+                        },
                     )
-                self.logger.log_event(
-                    "coverage_continue_on_signal",
-                    challenge_id=challenge.challenge_id,
-                    data={
-                        "next_round": state.cairn_round + 1,
-                        "rounds_this_slice": rounds_this_slice,
-                        "strong_signal": strong_signal_in_slice,
-                        "round_cap": round_cap,
-                    },
-                )
             if max_steps_this_slice is not None and steps_executed_ref[0] >= max_steps_this_slice:
                 await self._release_instance(
                     state, reset_messages=True, on_lifecycle_event=on_lifecycle_event
@@ -1676,19 +1784,29 @@ class SolverLoop:
                     blackboard=state.blackboard,
                 )
             if round_deadline is not None and (round_deadline - time.monotonic()) <= 2.0:
-                await self._release_instance(
-                    state, reset_messages=True, on_lifecycle_event=on_lifecycle_event
-                )
-                self._save_checkpoint(state)
-                return SolveOutcome(
-                    challenge_id=challenge.challenge_id,
-                    solved=False,
-                    status="step_slice_done",
-                    steps_executed=steps_executed_ref[0],
-                    chap_epochs=state.chap_epoch,
+                extended, next_dl = self._try_extend_slice_in_place(
+                    challenge=challenge,
+                    state=state,
                     reason="round_time_budget_reached",
-                    blackboard=state.blackboard,
+                    global_step_limit=global_step_limit,
+                    has_idle_competitor=has_idle_competitor,
                 )
+                if extended:
+                    round_deadline = next_dl
+                else:
+                    await self._release_instance(
+                        state, reset_messages=True, on_lifecycle_event=on_lifecycle_event
+                    )
+                    self._save_checkpoint(state)
+                    return SolveOutcome(
+                        challenge_id=challenge.challenge_id,
+                        solved=False,
+                        status="step_slice_done",
+                        steps_executed=steps_executed_ref[0],
+                        chap_epochs=state.chap_epoch,
+                        reason="round_time_budget_reached",
+                        blackboard=state.blackboard,
+                    )
             eff_step_cap, eff_cost_mult = self._effective_challenge_budget_caps(state, global_step_limit)
             can_go, budget_reason = self.budget.can_continue_challenge(
                 challenge.challenge_id,
@@ -1727,7 +1845,7 @@ class SolverLoop:
             )
             state.last_advisor_verdict = pre_verdict.model_dump()
             hint_eligible, hint_ctx = await self._maybe_evaluate_hint(
-                challenge=challenge, state=state, phase=phase
+                challenge=challenge, state=state, phase=phase, macro_stage=macro_stage
             )
             cstats = self.budget.get_challenge_stats(challenge.challenge_id)
             step_cap = eff_step_cap
@@ -1884,7 +2002,11 @@ class SolverLoop:
             # Handle Pro-approved HintChest unlock (never delegated to concurrent Flash workers)
             if decision.unlock_hint and hint_eligible and hint_ctx is not None:
                 approved, _ = await self._maybe_evaluate_hint(
-                    challenge=challenge, state=state, phase=phase, pro_approved=True
+                    challenge=challenge,
+                    state=state,
+                    phase=phase,
+                    macro_stage=macro_stage,
+                    pro_approved=True,
                 )
                 if approved:
                     hint_text = await self.adapter.unlock_hint(challenge.challenge_id)
@@ -1909,6 +2031,7 @@ class SolverLoop:
             round_observations: list[IntentObservation] = []
 
             # Tier 3 escalation: Pro Takeover (v0.6 hard-gated) or Deep Single / Flash IntentWorkers
+            requested_pro_takeover = decision.execution_mode == "pro_takeover"
             pro_gate_passed = (
                 (
                     state.cairn_round >= self.settings.budget.pro_takeover_min_cairn_round
@@ -1916,8 +2039,9 @@ class SolverLoop:
                 )
                 or macro_stage in ("revisit", "closing")
                 or (is_small_suite and (state.stagnant_rounds >= 2 or force_pro_takeover_next))
+                or initial_force_pro_takeover
             )
-            if decision.execution_mode == "pro_takeover" and not pro_gate_passed:
+            if requested_pro_takeover and not pro_gate_passed:
                 decision.execution_mode = "deep_single"
                 self.logger.log_event(
                     "pro_takeover_deferred",
@@ -1951,13 +2075,15 @@ class SolverLoop:
                         and (state.stagnant_rounds >= 2 or force_pro_takeover_next)
                         and state.global_step >= self.settings.budget.pro_takeover_min_global_step
                     )
+                    or force_pro_takeover_next
                 )
             )
             trigger_pro_takeover = can_takeover and pro_gate_passed and (
-                decision.execution_mode == "pro_takeover" or auto_pro_takeover
+                requested_pro_takeover or auto_pro_takeover
             )
             if trigger_pro_takeover:
                 force_pro_takeover_next = False
+                initial_force_pro_takeover = False
             trigger_deep_pro = (
                 (not trigger_pro_takeover)
                 and decision.fallback_deep_pro
@@ -1967,12 +2093,14 @@ class SolverLoop:
             )
             if (
                 not trigger_pro_takeover
-                and decision.fallback_deep_pro
-                and decision.deep_pro_goal.strip()
                 and not trigger_deep_pro
+                and (
+                    requested_pro_takeover
+                    or (decision.fallback_deep_pro and bool(decision.deep_pro_goal.strip()))
+                )
             ):
                 decision.execution_mode = "deep_single"
-                if not decision.intents:
+                if not decision.intents and decision.deep_pro_goal.strip():
                     decision.intents = [
                         IntentTicket(
                             intent_id="fallback_deep_single",
@@ -1981,16 +2109,17 @@ class SolverLoop:
                             max_steps=min(8, max(1, remaining_steps)),
                         )
                     ]
-                self.logger.log_event(
-                    "fallback_deep_pro_deferred",
-                    challenge_id=challenge.challenge_id,
-                    data={
-                        "round": state.cairn_round,
-                        "global_step": state.global_step,
-                        "macro_stage": macro_stage,
-                        "can_takeover": can_takeover,
-                    },
-                )
+                if decision.fallback_deep_pro and decision.deep_pro_goal.strip():
+                    self.logger.log_event(
+                        "fallback_deep_pro_deferred",
+                        challenge_id=challenge.challenge_id,
+                        data={
+                            "round": state.cairn_round,
+                            "global_step": state.global_step,
+                            "macro_stage": macro_stage,
+                            "can_takeover": can_takeover,
+                        },
+                    )
             chal_scope = f"{challenge.challenge_id}::gen={state.instance_generation}"
 
             if trigger_pro_takeover:
@@ -2074,7 +2203,7 @@ class SolverLoop:
                         reason=tk_reason,
                         blackboard=state.blackboard,
                     )
-                if tk_status in ("budget_paused", "step_slice_done"):
+                if tk_status == "budget_paused":
                     await self._release_instance(
                         state, reset_messages=True, on_lifecycle_event=on_lifecycle_event
                     )
@@ -2088,6 +2217,30 @@ class SolverLoop:
                         reason=tk_reason,
                         blackboard=state.blackboard,
                     )
+                if tk_status == "step_slice_done":
+                    extended, next_dl = self._try_extend_slice_in_place(
+                        challenge=challenge,
+                        state=state,
+                        reason=tk_reason,
+                        global_step_limit=global_step_limit,
+                        has_idle_competitor=has_idle_competitor,
+                    )
+                    if extended:
+                        round_deadline = next_dl
+                    else:
+                        await self._release_instance(
+                            state, reset_messages=True, on_lifecycle_event=on_lifecycle_event
+                        )
+                        self._save_checkpoint(state)
+                        return SolveOutcome(
+                            challenge_id=challenge.challenge_id,
+                            solved=False,
+                            status="step_slice_done",
+                            steps_executed=steps_executed_ref[0],
+                            chap_epochs=state.chap_epoch,
+                            reason=tk_reason,
+                            blackboard=state.blackboard,
+                        )
             elif trigger_deep_pro:
                 state.pro_takeover_used += 1
                 deep_cap = min(4, max(1, remaining_steps))
@@ -2138,7 +2291,7 @@ class SolverLoop:
                         reason=deep_reason,
                         blackboard=state.blackboard,
                     )
-                if deep_status in ("budget_paused", "step_slice_done"):
+                if deep_status == "budget_paused":
                     await self._release_instance(
                         state, reset_messages=True, on_lifecycle_event=on_lifecycle_event
                     )
@@ -2152,6 +2305,30 @@ class SolverLoop:
                         reason=deep_reason,
                         blackboard=state.blackboard,
                     )
+                if deep_status == "step_slice_done":
+                    extended, next_dl = self._try_extend_slice_in_place(
+                        challenge=challenge,
+                        state=state,
+                        reason=deep_reason,
+                        global_step_limit=global_step_limit,
+                        has_idle_competitor=has_idle_competitor,
+                    )
+                    if extended:
+                        round_deadline = next_dl
+                    else:
+                        await self._release_instance(
+                            state, reset_messages=True, on_lifecycle_event=on_lifecycle_event
+                        )
+                        self._save_checkpoint(state)
+                        return SolveOutcome(
+                            challenge_id=challenge.challenge_id,
+                            solved=False,
+                            status="step_slice_done",
+                            steps_executed=steps_executed_ref[0],
+                            chap_epochs=state.chap_epoch,
+                            reason=deep_reason,
+                            blackboard=state.blackboard,
+                        )
             else:
                 # Filter out any historical container IPs before dispatching to Workers
                 effective_worker_mode: Literal["parallel", "deep_single"] = (
@@ -2722,8 +2899,10 @@ class SolverLoop:
                 balance = await self.adapter.get_balance_points()
                 if (
                     cstats.steps_used >= min_steps_gate
-                    and balance is not None
-                    and challenge.category in self.settings.budget.hint_high_stall_categories
+                    and (
+                        challenge.category in self.settings.budget.hint_high_stall_categories
+                        or (self.settings.hint_mode == "extreme_fallback" and phase == "endgame")
+                    )
                     and not (self.settings.hint_mode == "extreme_fallback" and phase != "endgame")
                 ):
                     hint_info = await self.adapter.get_hint_info(challenge.challenge_id)

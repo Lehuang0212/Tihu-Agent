@@ -189,7 +189,7 @@ class Settings(BaseSettings):
     offpeak_mode: bool = False
     enable_docs_search: bool = True
     enable_advisor_review: bool = True
-    corpus_version: str = "v0.6.1"
+    corpus_version: str = "v0.6.2"
     max_concurrent_challenges: int | None = Field(
         default=None,
         validation_alias=AliasChoices("TIHU_MAX_CONCURRENT_CHALLENGES", "MAX_CONCURRENT_CHALLENGES"),

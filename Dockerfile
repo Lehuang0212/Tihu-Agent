@@ -5,7 +5,7 @@ FROM --platform=linux/amd64 python:3.12-slim
 
 ARG USE_CN_MIRROR=1
 ARG GIT_COMMIT=unknown
-ARG APP_VERSION=0.6.1
+ARG APP_VERSION=0.6.2
 
 LABEL org.opencontainers.image.revision="${GIT_COMMIT}" \
       org.opencontainers.image.version="${APP_VERSION}"
@@ -39,8 +39,8 @@ RUN bash -c ' \
         echo "Using official Debian/PyPI sources (USE_CN_MIRROR=${USE_CN_MIRROR})"; \
     fi; \
     printf "Acquire::http::Pipeline-Depth \"0\";\nAcquire::Retries \"3\";\nAcquire::http::Timeout \"15\";\n" > /etc/apt/apt.conf.d/99tihu-retries; \
-    apt-get update \
-    && apt-get install -y --no-install-recommends \
+    DEBIAN_FRONTEND=noninteractive apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
         wget \
@@ -62,10 +62,40 @@ RUN bash -c ' \
         cron \
         tesseract-ocr \
         tesseract-ocr-chi-sim \
+        nmap \
+        smbclient \
+        ldap-utils \
+        socat \
+        proxychains4 \
+        sshpass \
+        krb5-user \
     && rm -rf /var/lib/apt/lists/* \
 '
 
 WORKDIR /app
+
+# Install lightweight single-binary chisel pivot tool (~10MB) with resilient mirror fallback
+RUN bash -c ' \
+    set -o pipefail; \
+    CHISEL_URL="https://github.com/jpillora/chisel/releases/download/v1.10.1/chisel_1.10.1_linux_amd64.gz"; \
+    URLS=("$CHISEL_URL"); \
+    if [ "${USE_CN_MIRROR}" = "1" ]; then \
+        URLS=("https://ghfast.top/$CHISEL_URL" "https://gh-proxy.org/$CHISEL_URL" "$CHISEL_URL"); \
+    fi; \
+    CHISEL_OK=0; \
+    for u in "${URLS[@]}"; do \
+        echo "Trying chisel download: $u"; \
+        if curl -fsSL --connect-timeout 15 --max-time 60 "$u" | gunzip -c > /usr/local/bin/chisel.tmp && [ -s /usr/local/bin/chisel.tmp ]; then \
+            chmod +x /usr/local/bin/chisel.tmp && mv /usr/local/bin/chisel.tmp /usr/local/bin/chisel; \
+            CHISEL_OK=1; \
+            break; \
+        fi; \
+        rm -f /usr/local/bin/chisel.tmp; \
+    done; \
+    if [ "$CHISEL_OK" != "1" ]; then \
+        echo "[warn] chisel download failed across mirrors; continuing build without chisel"; \
+    fi \
+'
 
 # Cache Python build, third-party dependencies, and compact security helper libraries
 RUN pip install --no-cache-dir \
@@ -84,6 +114,8 @@ RUN pip install --no-cache-dir \
     "pwntools>=4.12.0" \
     "z3-solver>=4.13.0" \
     "sqlmap>=1.8.0" \
+    "impacket>=0.12.0" \
+    "ldap3>=2.9.1" \
     "pillow>=10.0.0" \
     "pytesseract>=0.3.10" \
     "playwright>=1.48.0" \

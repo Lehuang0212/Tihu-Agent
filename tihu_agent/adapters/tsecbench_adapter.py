@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import sys
 from typing import Any
 from uuid import uuid4
@@ -88,6 +89,7 @@ class TSecBenchAdapter(PlatformAdapter):
         self.resource_registry = resource_registry or ResourceRegistry()
         self._gen_counter: dict[str, int] = {}
         self._in_flight_tasks: set[str] = set()
+        self._unlocked_hints: dict[str, str] = {}
         self.last_request_url: str = ""
         self.last_status_code: int | None = None
         self.last_response_snippet: str = ""
@@ -195,11 +197,46 @@ class TSecBenchAdapter(PlatformAdapter):
         raise RuntimeError(err_msg)
 
     @staticmethod
+    def _extract_ports_from_item(item: dict[str, Any] | None) -> set[int]:
+        ports: set[int] = set()
+        if not item:
+            return ports
+        raw_addrs = item.get("container_addr")
+        addr_list: list[str] = []
+        if isinstance(raw_addrs, list):
+            addr_list = [str(a) for a in raw_addrs]
+        elif isinstance(raw_addrs, str) and raw_addrs.strip():
+            addr_list = [raw_addrs]
+        for addr in addr_list:
+            m = re.search(r":(\d{1,5})(?:\D|$)", addr.strip())
+            if m:
+                ports.add(int(m.group(1)))
+        for p_key in ("port", "ssh_port"):
+            val = item.get(p_key)
+            if isinstance(val, int) or (isinstance(val, str) and val.isdigit()):
+                ports.add(int(val))
+        raw_ports = item.get("ports")
+        if isinstance(raw_ports, list):
+            for pv in raw_ports:
+                if isinstance(pv, int) or (isinstance(pv, str) and pv.isdigit()):
+                    ports.add(int(pv))
+        elif isinstance(raw_ports, dict):
+            for pv in raw_ports.keys():
+                s = str(pv).split("/")[0]
+                if s.isdigit():
+                    ports.add(int(s))
+        return ports
+
+    @classmethod
     def _normalize_category(
+        cls,
         raw_cat: str | None,
         tags: list[str],
         unique_code: str,
         description: str = "",
+        *,
+        title: str = "",
+        item_payload: dict[str, Any] | None = None,
     ) -> ChallengeCategory:
         for candidate in [raw_cat or "", *tags]:
             norm = str(candidate).strip().lower()
@@ -209,10 +246,39 @@ class TSecBenchAdapter(PlatformAdapter):
         prefix = unique_code.strip().lower().split("_")[0].split("-")[0]
         if prefix in _CATEGORY_ALIASES:
             return _CATEGORY_ALIASES[prefix]
-        desc_lower = description.lower()
-        if any(kw in desc_lower for kw in ("http", "web", "sql", "xss", "jwt", "php", "cookie", "ssti", "ssrf", "api", "login")):
+
+        ports = cls._extract_ports_from_item(item_payload)
+        ad_core_ports = {88, 135, 139, 389, 445, 464, 3268, 5985}
+        lateral_extra_ports = {22, 3389}
+        if (ports & ad_core_ports) or (len(ports & (ad_core_ports | lateral_extra_ports)) >= 2):
+            return "pentest_lateral_cloud"
+
+        combined_text = f"{unique_code} {title} {description}".lower()
+        lateral_kws = (
+            "active directory",
+            "gpp",
+            "kerberos",
+            "smb",
+            "ldap",
+            "域控",
+            "内网",
+            "横向",
+            "横移",
+            "渗透",
+            "三层",
+            "iptv",
+            "链路",
+            "pivot",
+            "tunnel",
+        )
+        if re.search(r"\bad\b", combined_text) or "域" in combined_text or any(
+            kw in combined_text for kw in lateral_kws
+        ):
+            return "pentest_lateral_cloud"
+
+        if any(kw in combined_text for kw in ("http", "web", "sql", "xss", "jwt", "php", "cookie", "ssti", "ssrf", "api", "login")):
             return "web"
-        if any(kw in desc_lower for kw in ("elf", "binary", "pwn", "reverse", "rop", "rsa")):
+        if any(kw in combined_text for kw in ("elf", "binary", "pwn", "reverse", "rop", "rsa")):
             return "binary_reverse"
         return "unknown"
 
@@ -324,7 +390,15 @@ class TSecBenchAdapter(PlatformAdapter):
                 continue
             raw_tags = [str(t) for t in (item.get("tags") or [])]
             raw_desc = str(item.get("description") or item.get("desc") or "")
-            category = self._normalize_category(item.get("category"), raw_tags, unique_id, raw_desc)
+            raw_title = str(item.get("title") or item.get("name") or unique_id)
+            category = self._normalize_category(
+                item.get("category"),
+                raw_tags,
+                unique_id,
+                raw_desc,
+                title=raw_title,
+                item_payload=item,
+            )
             status_val = str(item.get("status") or "").strip().lower()
             is_solved = bool(
                 item.get("is_completed")
@@ -499,31 +573,29 @@ class TSecBenchAdapter(PlatformAdapter):
         )
 
     async def get_hint_info(self, challenge_id: str) -> HintInfo | None:
+        """Never query GET /hint upfront on TSecBench because GET immediately unlocks & deducts points."""
         if self.hint_mode == "disabled":
             return None
-        status, raw = await self._request(
-            "GET",
-            "/openapi/v1/challenges/hint",
-            params={"unique_code": challenge_id},
-            allow_404=True,
-            return_error_statuses={409},
-        )
-        if status == 409 or not raw or not isinstance(raw, dict):
-            return None
-        payload = raw.get("data") if isinstance(raw.get("data"), dict) else raw
-        if not payload:
-            return None
-        content = payload.get("content") or payload.get("hint")
+        cached = self._unlocked_hints.get(challenge_id)
+        if cached is not None:
+            return HintInfo(
+                hint_id=f"tsecbench-hint-{challenge_id}",
+                cost_points=0,
+                unlocked=True,
+                content=cached,
+            )
         return HintInfo(
-            hint_id=str(payload.get("hint_id") or f"hint-{challenge_id}"),
-            cost_points=int(payload.get("cost_points") or payload.get("cost") or 0),
-            unlocked=bool(payload.get("unlocked") or bool(content)),
-            content=content,
+            hint_id=f"tsecbench-hint-{challenge_id}",
+            cost_points=0,
+            unlocked=False,
+            content=None,
         )
 
     async def unlock_hint(self, challenge_id: str) -> str:
         if self.hint_mode == "disabled":
             raise RuntimeError("Hint unlocking is disabled when HINT_MODE=disabled.")
+        if challenge_id in self._unlocked_hints:
+            return self._unlocked_hints[challenge_id]
         _, raw = await self._request(
             "GET",
             "/openapi/v1/challenges/hint",
@@ -531,7 +603,9 @@ class TSecBenchAdapter(PlatformAdapter):
         )
         data = raw if isinstance(raw, dict) else {}
         payload = data.get("data") if isinstance(data.get("data"), dict) else data
-        return str(payload.get("content") or payload.get("hint") or "")
+        hint_txt = str(payload.get("content") or payload.get("hint") or "")
+        self._unlocked_hints[challenge_id] = hint_txt
+        return hint_txt
 
     async def close_challenge(self, challenge_id: str) -> None:
         rec = self.resource_registry.request_release(self.run_id, challenge_id)

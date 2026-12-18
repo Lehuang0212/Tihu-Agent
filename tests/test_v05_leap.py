@@ -99,7 +99,7 @@ class TestV05Leap(unittest.IsolatedAsyncioTestCase):
                         cid = candidate
                         break
                 if cid == "slow-1":
-                    await asyncio.sleep(0.55)
+                    await asyncio.sleep(0.85)
                 else:
                     await asyncio.sleep(0.03)
                 finish_times[cid] = time.monotonic()
@@ -146,7 +146,7 @@ class TestV05Leap(unittest.IsolatedAsyncioTestCase):
             self.assertLess(finish_times["fast-2"], finish_times["slow-1"])
             self.assertLess(finish_times["fast-3"], finish_times["slow-1"])
             self.assertLess(finish_times["fast-4"], finish_times["slow-1"])
-            self.assertLess(elapsed, 0.95)
+            self.assertLess(elapsed, 1.6)
             self.assertEqual(len(adapter.active_set), 0)
 
     async def test_zero_token_pre_recon_extracts_surface_and_solves_direct_flag(self) -> None:

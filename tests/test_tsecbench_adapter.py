@@ -218,7 +218,7 @@ class TestTSecBenchAdapter(unittest.IsolatedAsyncioTestCase):
         await adapter.close_challenge("web_sql_injection_01")
         self.assertEqual(state.closed, ["web_sql_injection_01"])
 
-        # HINT_MODE=roi_policy sends GET /openapi/v1/challenges/hint?unique_code=...
+        # HINT_MODE=roi_policy get_hint_info MUST send ZERO requests to avoid premature unlock/penalty
         roi_adapter = TSecBenchAdapter(
             base_url="http://benchmark.local:8000",
             token="tsec-secret-token",
@@ -228,7 +228,15 @@ class TestTSecBenchAdapter(unittest.IsolatedAsyncioTestCase):
         h_info = await roi_adapter.get_hint_info("web_sql_injection_01")
         self.assertIsNotNone(h_info)
         assert h_info is not None
-        self.assertEqual(h_info.content, "Check /internal")
+        self.assertFalse(h_info.unlocked)
+        self.assertIsNone(h_info.content)
+        self.assertEqual(state.hint_requests, 0)
+
+        # Explicitly unlocking fires GET /hint once and caches subsequent calls
+        unlocked_txt = await roi_adapter.unlock_hint("web_sql_injection_01")
+        self.assertEqual(unlocked_txt, "Check /internal")
+        self.assertEqual(state.hint_requests, 1)
+        self.assertEqual(await roi_adapter.unlock_hint("web_sql_injection_01"), "Check /internal")
         self.assertEqual(state.hint_requests, 1)
 
     async def test_tsecbench_reclaims_only_owned_active_container_on_409_invalid_state(self) -> None:

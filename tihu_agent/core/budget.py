@@ -408,6 +408,7 @@ class HintChestPolicy:
         hint_info: HintInfo | None,
         available_points: int | None,
         phase: SchedulePhase = "attack",
+        macro_stage: str | None = None,
         pro_approver: Callable[[ChallengeSpec, ChallengeBudgetStats, HintInfo], Awaitable[bool]] | None = None,
     ) -> HintDecision:
         if self.hint_mode == "disabled":
@@ -417,15 +418,16 @@ class HintChestPolicy:
         if hint_info.unlocked:
             return HintDecision(should_unlock=False, reason="hint_already_unlocked")
 
+        is_endgame_or_closing = (phase == "endgame") or (macro_stage == "closing")
         min_steps = (
             self.cfg.hint_min_steps_before_unlock * 2
             if self.hint_mode == "extreme_fallback"
             else self.cfg.hint_min_steps_before_unlock
         )
-        if self.hint_mode == "extreme_fallback" and phase != "endgame":
+        if self.hint_mode == "extreme_fallback" and not is_endgame_or_closing:
             return HintDecision(
                 should_unlock=False,
-                reason=f"extreme_fallback_waits_for_endgame (phase={phase})",
+                reason=f"extreme_fallback_waits_for_endgame (phase={phase}, stage={macro_stage})",
             )
 
         # Condition 1: Enough rounds invested AND consecutive stagnant rounds with no new Fact
@@ -440,18 +442,20 @@ class HintChestPolicy:
                 reason=f"not_stagnant ({stats.stagnant_steps} < {self.cfg.hint_stagnant_steps})",
             )
 
-        # Condition 2: Points balance preserves safety reserve after deducting cost
-        if available_points is None:
-            return HintDecision(should_unlock=False, reason="unknown_points_balance")
-        remaining = available_points - hint_info.cost_points
-        if remaining < self.cfg.hint_min_reserve_points:
-            return HintDecision(
-                should_unlock=False,
-                reason=f"insufficient_margin (remaining {remaining} < {self.cfg.hint_min_reserve_points})",
-            )
+        # Condition 2: Points balance reserve check (when wallet balance exists; skipped on ratio-penalty platforms)
+        if available_points is not None:
+            remaining = available_points - hint_info.cost_points
+            if remaining < self.cfg.hint_min_reserve_points:
+                return HintDecision(
+                    should_unlock=False,
+                    reason=f"insufficient_margin (remaining {remaining} < {self.cfg.hint_min_reserve_points})",
+                )
 
-        # Condition 3: High-stall category check + optional Pro approval
-        if challenge.category not in self.cfg.hint_high_stall_categories:
+        # Condition 3: High-stall category check (extreme_fallback in endgame/closing rescues any 0-pt stall)
+        if (
+            challenge.category not in self.cfg.hint_high_stall_categories
+            and not (self.hint_mode == "extreme_fallback" and is_endgame_or_closing)
+        ):
             return HintDecision(
                 should_unlock=False,
                 reason=f"category_not_high_stall ({challenge.category})",

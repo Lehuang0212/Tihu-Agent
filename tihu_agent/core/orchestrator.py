@@ -41,6 +41,7 @@ class OrchestratorState(BaseModel):
     terminal_failed_ids: list[str] = Field(default_factory=list)
     transient_error_counts: dict[str, int] = Field(default_factory=dict)
     transient_cooldown_until_cycle: dict[str, int] = Field(default_factory=dict)
+    circuit_revive_counts: dict[str, int] = Field(default_factory=dict)
     slot_409_counts: dict[str, int] = Field(default_factory=dict)
     scouted_ids: list[str] = Field(default_factory=list)
     distilled_ids: list[str] = Field(default_factory=list)
@@ -328,6 +329,7 @@ class Orchestrator:
         if macro_stage == "coverage":
             runnable.sort(
                 key=lambda c: (
+                    1 if self.state.circuit_revive_counts.get(c.challenge_id, 0) > 0 else 0,
                     0 if self._effective_confirmed_starts(self.state.manifest.task_coverage.get(c.challenge_id)) == 0 else 1,
                     1 if c.challenge_id in scouted_ids else 0,
                     diff_rank.get(c.difficulty, 1),
@@ -337,7 +339,13 @@ class Orchestrator:
             )
             return runnable
         if macro_stage == "revisit":
-            runnable.sort(key=lambda c: self._challenge_signal_score(c), reverse=True)
+            runnable.sort(
+                key=lambda c: (
+                    0 if self.state.circuit_revive_counts.get(c.challenge_id, 0) > 0 else 1,
+                    *self._challenge_signal_score(c),
+                ),
+                reverse=True,
+            )
             return runnable
         if macro_stage == "closing":
             # In closing phase, focus on targets showing partial progress / high verified density
@@ -346,7 +354,13 @@ class Orchestrator:
                 if self._challenge_signal_score(c)[:3] > (0, 0, 0)
             ]
             pool = promising or runnable
-            pool.sort(key=lambda c: self._challenge_signal_score(c), reverse=True)
+            pool.sort(
+                key=lambda c: (
+                    0 if self.state.circuit_revive_counts.get(c.challenge_id, 0) > 0 else 1,
+                    *self._challenge_signal_score(c),
+                ),
+                reverse=True,
+            )
             return pool
 
         if phase == "scouting":
@@ -479,6 +493,25 @@ class Orchestrator:
         clean_completions_since_409 = 0
         cancelled_exc: asyncio.CancelledError | None = None
 
+        def _has_idle_competitor(exclude_cid: str) -> bool:
+            next_c = dispatch_seq + 1
+            for ch_item in challenges:
+                if ch_item.solved:
+                    continue
+                ch_id = ch_item.challenge_id
+                if ch_id == exclude_cid:
+                    continue
+                if (
+                    ch_id in self.state.solved_ids
+                    or ch_id in self.state.stalled_ids
+                    or ch_id in active_cids
+                ):
+                    continue
+                if next_c < self.state.transient_cooldown_until_cycle.get(ch_id, 0):
+                    continue
+                return True
+            return False
+
         async def _execute_target(
             target: ChallengeSpec,
             *,
@@ -547,6 +580,7 @@ class Orchestrator:
                     continue_on_signal=self.settings.budget.coverage_continue_on_signal,
                     is_small_suite=is_small_suite,
                     remaining_unsolved_count=remaining_unsolved_count,
+                    has_idle_competitor=(lambda _cid=cid: _has_idle_competitor(_cid)),
                     on_lifecycle_event=_lifecycle_cb,
                 )
             except PlatformAPIError as exc:
@@ -702,12 +736,44 @@ class Orchestrator:
                     cov.result_state = "budget_paused"
                     cov.absence_reason = outcome.reason
                 elif outcome.status == "circuit_broken":
-                    if cid not in self.state.circuit_broken_ids:
-                        self.state.circuit_broken_ids.append(cid)
-                    if cid not in self.state.stalled_ids:
-                        self.state.stalled_ids.append(cid)
-                    cov.result_state = "circuit_broken"
-                    cov.absence_reason = outcome.reason
+                    rem_sess_cb = (
+                        self.settings.budget.session_hours * 3600.0
+                    ) - self.state.budget.effective_elapsed_sec()
+                    can_global_cb, _ = self.state.budget.can_continue_global(self.settings.budget)
+                    revive_cnt = self.state.circuit_revive_counts.get(cid, 0)
+                    is_fatal_cb = "reasoner_stopped_or_failed (errors=" in (outcome.reason or "")
+                    if not is_fatal_cb and revive_cnt < 1 and rem_sess_cb > 300.0 and can_global_cb:
+                        self.state.circuit_revive_counts[cid] = revive_cnt + 1
+                        cooldown_cycles = max(4, runnable_count)
+                        self.state.transient_cooldown_until_cycle[cid] = cycle_seq + cooldown_cycles
+                        cov.result_state = "transient_error"
+                        cov.absence_reason = (
+                            f"circuit_broken_long_cooldown (revive=1/1, until_cycle={cycle_seq + cooldown_cycles}): "
+                            f"{outcome.reason[:120]}"
+                        )
+                        cp_rev = self.checkpoints.load_challenge_state(cid, ChallengeCheckpoint)
+                        if cp_rev is not None:
+                            cp_rev.revive_pending = True
+                            cp_rev.stagnant_rounds = 0
+                            self.checkpoints.save_challenge_state(cid, cp_rev)
+                        self.logger.log_event(
+                            "challenge_circuit_cooldown_revive",
+                            challenge_id=cid,
+                            data={
+                                "revive_count": revive_cnt + 1,
+                                "cooldown_cycles": cooldown_cycles,
+                                "until_cycle": cycle_seq + cooldown_cycles,
+                                "rem_session_sec": round(rem_sess_cb, 1),
+                                "reason": outcome.reason[:160],
+                            },
+                        )
+                    else:
+                        if cid not in self.state.circuit_broken_ids:
+                            self.state.circuit_broken_ids.append(cid)
+                        if cid not in self.state.stalled_ids:
+                            self.state.stalled_ids.append(cid)
+                        cov.result_state = "circuit_broken"
+                        cov.absence_reason = outcome.reason
                 else:
                     if (slot_phase == "scouting" or slot_stage == "coverage") and cid not in self.state.scouted_ids:
                         self.state.scouted_ids.append(cid)
@@ -882,7 +948,7 @@ class Orchestrator:
                             slot_stage=macro_stage,
                             is_small_suite=is_small_suite,
                             runnable_count=runnable_count,
-                            remaining_unsolved_count=unsolved_total,
+                            remaining_unsolved_count=len(runnable_pool),
                         )
                     )
                     active_tasks[task] = cid

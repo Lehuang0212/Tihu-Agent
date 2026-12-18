@@ -30,7 +30,7 @@ class DocsSearchTool(BaseTool):
         *,
         project_root: Path | None = None,
         kb_dir: Path | None = None,
-        corpus_version: str = "v0.6.1",
+        corpus_version: str = "v0.6.2",
         enabled: bool = True,
     ) -> None:
         self.project_root = Path(project_root) if project_root else PROJECT_ROOT

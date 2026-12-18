@@ -4,15 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag / image version (e.g. v0.6.0, v0.6.1)"
+        description: "Release tag / image version (e.g. v0.6.1, v0.6.2)"
         required: true
-        default: "v0.6.1"
+        default: "v0.6.2"
 
 permissions:
   contents: write
 
 env:
-  IMAGE_TAG: ${{ inputs.tag || 'v0.6.1' }}
+  IMAGE_TAG: ${{ inputs.tag || 'v0.6.2' }}
 
 jobs:
   build-and-release:
@@ -58,6 +58,11 @@ jobs:
             ffuf -V
             sqlmap --version
             tesseract --version
+            nmap --version
+            smbclient --version
+            ldapsearch -VV || true
+            chisel --version || true
+            python -c "import impacket, ldap3; print(\"ad_tools_ok\")"
             python -c "from tihu_agent.evaluation.docs_index import search_docs; import PIL, pytesseract; hits = search_docs(\"soap\"); print(\"kb_hits=\", len(hits)); assert len(hits) >= 1"
           '
           docker run --rm "tihu-agent:${IMAGE_TAG}" --mode cli --platform mock --offline-mock --max-cycles 3
