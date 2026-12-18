@@ -118,6 +118,7 @@ jobs:
             chisel --version || true
             python -c "import impacket, ldap3, r2pipe; print(\"tools_ok\")"
             r2 -v
+            r2 -N -L | grep -qi "ghidra"
             r2 -N -q -c "pdg?" /bin/ls | grep -qi "pdg"
             python -c '
             import contextlib, sqlite3
