@@ -110,3 +110,11 @@ class PlatformAdapter(ABC):
     async def get_balance_points(self) -> int | None:
         """Optional helper returning current team score/points for HintChestPolicy."""
         return None
+
+    async def is_waiting_for_next_challenge(self) -> bool:
+        """Optional hook indicating a stream platform is waiting between challenge waves."""
+        return False
+
+    async def is_stream_finished(self) -> bool:
+        """Optional hook indicating the stream competition has definitively ended."""
+        return False

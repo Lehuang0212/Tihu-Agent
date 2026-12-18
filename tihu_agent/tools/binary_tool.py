@@ -1,7 +1,9 @@
-"""Read-only binary static inspection tool (file/checksec/strings/readelf/objdump/nm)."""
+"""Read-only binary static inspection & decompilation tool (file/checksec/strings/readelf/objdump/nm/radare2/r2ghidra)."""
 
 from __future__ import annotations
 
+import asyncio
+import importlib
 import re
 import shutil
 import struct
@@ -10,12 +12,17 @@ from typing import Any
 
 from tihu_agent.tools.base import (
     DEFAULT_TOOL_TIMEOUT_SEC,
+    MAX_TOOL_TIMEOUT_SEC,
     MAX_TOOL_SUMMARY_CHARS,
     BaseTool,
     ToolResult,
     run_subprocess_safe,
     truncate_output,
 )
+
+# Optional module hook (kept overridable for offline unit testing)
+r2pipe: Any = None
+_SAFE_R2_FUNC_RE = re.compile(r"^(?:0x[0-9a-fA-F]+|[a-zA-Z0-9_.:$@]{1,80})$")
 
 
 def _python_fallback_file_info(path: Path) -> str:
@@ -56,19 +63,39 @@ def _python_fallback_strings(path: Path, min_len: int, filter_pattern: str) -> s
 
 
 class BinaryTool(BaseTool):
-    """Read-only binary static inspection tool with graceful fallback when utilities are absent."""
+    """Read-only binary static inspection tool with radare2/r2ghidra and graceful fallback."""
 
     name = "binary_inspect"
-    description = "Static binary analysis: 'file', 'checksec', 'strings', 'readelf', 'objdump', 'nm', 'overview'."
+    description = (
+        "Static binary analysis & decompilation: 'file', 'checksec', 'strings', 'readelf', "
+        "'objdump', 'nm', 'overview', 'disasm_func', 'decompile_func'."
+    )
     parameters_schema = {
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["file", "checksec", "strings", "readelf", "objdump", "nm", "overview"],
-                "description": "Static command.",
+                "enum": [
+                    "file",
+                    "checksec",
+                    "strings",
+                    "readelf",
+                    "objdump",
+                    "nm",
+                    "overview",
+                    "disasm_func",
+                    "decompile_func",
+                ],
+                "description": "Static analysis or radare2/r2ghidra action.",
             },
             "binary_path": {"type": "string", "description": "Binary path."},
+            "function_name": {
+                "type": "string",
+                "description": (
+                    "Target function symbol or hex address for disasm_func/decompile_func "
+                    "(default 'main'; use 'list' or 'afl' in disasm_func to list functions)."
+                ),
+            },
             "min_str_len": {"type": "integer", "description": "Min string len (default 4)."},
             "filter_pattern": {"type": "string", "description": "Substring filter."},
             "extra_args": {"type": "array", "items": {"type": "string"}, "description": "Safe CLI flags."},
@@ -77,6 +104,220 @@ class BinaryTool(BaseTool):
         "required": ["action", "binary_path"],
         "additionalProperties": False,
     }
+
+    @staticmethod
+    def _validate_function_name(raw_fn: Any) -> str | None:
+        if raw_fn is None or raw_fn == "":
+            return "main"
+        fn = str(raw_fn)
+        if not _SAFE_R2_FUNC_RE.fullmatch(fn):
+            return None
+        return fn
+
+    @staticmethod
+    def _get_r2pipe() -> Any | None:
+        if r2pipe is not None:
+            return r2pipe
+        try:
+            return importlib.import_module("r2pipe")
+        except Exception:
+            return None
+
+    @staticmethod
+    def _is_r2_lookup_failure(out: str) -> bool:
+        low = out.strip().lower()
+        if not low:
+            return True
+        return any(
+            msg in low
+            for msg in (
+                "cannot find function",
+                "cannot find symbol",
+                "invalid address",
+                "not a function",
+            )
+        )
+
+    @staticmethod
+    def _is_pdg_unavailable(out: str) -> bool:
+        low = out.strip().lower()
+        if not low:
+            return True
+        return any(
+            msg in low
+            for msg in (
+                "invalid command",
+                "unknown command",
+                "cannot find pdg",
+                "no languages available",
+                "r2ghidra.sleighhome",
+                "failed to initialize ghidra",
+                "r2ghidra not",
+                "r2ghidra plugin",
+            )
+        )
+
+    async def _run_r2_action(
+        self,
+        *,
+        action: str,
+        path: Path,
+        fn: str,
+        timeout_sec: float,
+        log_dir: Path | None,
+    ) -> ToolResult:
+        effective_timeout = max(0.1, min(float(timeout_sec), float(MAX_TOOL_TIMEOUT_SEC)))
+        r2p = self._get_r2pipe()
+        r2_exe = shutil.which("r2") or shutil.which("radare2")
+
+        if r2p is not None:
+            proc_holder: dict[str, Any] = {"r2": None}
+
+            def _sync_worker() -> tuple[bool, str, str]:
+                r2 = r2p.open(str(path), flags=["-N", "-q"])
+                proc_holder["r2"] = r2
+                try:
+                    r2.cmd("aaa")
+                    if action == "disasm_func":
+                        if fn.lower() in ("list", "afl"):
+                            afl_out = str(r2.cmd("afl") or "").strip()
+                            return True, afl_out or "(no functions discovered by afl)", ""
+                        out = str(r2.cmd(f"pdf @ {fn}") or "").strip()
+                        if self._is_r2_lookup_failure(out) and not fn.startswith(("0x", "sym.", "fcn.", "entry")):
+                            sym_out = str(r2.cmd(f"pdf @ sym.{fn}") or "").strip()
+                            if sym_out and not self._is_r2_lookup_failure(sym_out):
+                                out = sym_out
+                        if not out or self._is_r2_lookup_failure(out):
+                            afl_out = str(r2.cmd("afl") or "").strip()
+                            pd_out = str(r2.cmd(f"pd 64 @ {fn}") or "").strip()
+                            combined = "\n".join(p for p in (out, pd_out, f"[functions]\n{afl_out}" if afl_out else "") if p)
+                            return True, combined or f"(no disassembly output for {fn})", ""
+                        return True, out, ""
+
+                    # decompile_func
+                    if fn.lower() in ("list", "afl"):
+                        afl_out = str(r2.cmd("afl") or "").strip()
+                        return True, afl_out or "(no functions discovered by afl)", ""
+                    pdg_out = str(r2.cmd(f"pdg @ {fn}") or "").strip()
+                    if (self._is_r2_lookup_failure(pdg_out) or self._is_pdg_unavailable(pdg_out)) and not fn.startswith(
+                        ("0x", "sym.", "fcn.", "entry")
+                    ):
+                        sym_pdg = str(r2.cmd(f"pdg @ sym.{fn}") or "").strip()
+                        if sym_pdg and not self._is_r2_lookup_failure(sym_pdg) and not self._is_pdg_unavailable(sym_pdg):
+                            pdg_out = sym_pdg
+                    if pdg_out and not self._is_pdg_unavailable(pdg_out) and not self._is_r2_lookup_failure(pdg_out):
+                        return True, pdg_out, ""
+
+                    # Graceful fallback to radare2 assembly disassembly when pdg/r2ghidra is missing
+                    pdf_out = str(r2.cmd(f"pdf @ {fn}") or "").strip()
+                    if self._is_r2_lookup_failure(pdf_out) and not fn.startswith(("0x", "sym.", "fcn.", "entry")):
+                        sym_pdf = str(r2.cmd(f"pdf @ sym.{fn}") or "").strip()
+                        if sym_pdf and not self._is_r2_lookup_failure(sym_pdf):
+                            pdf_out = sym_pdf
+                    if not pdf_out or self._is_r2_lookup_failure(pdf_out):
+                        pdf_out = str(r2.cmd(f"pd 64 @ {fn}") or "").strip()
+                    notice = "[r2ghidra pdg unavailable -> graceful fallback to radare2 pdf disassembly]"
+                    if pdg_out and not self._is_pdg_unavailable(pdg_out):
+                        notice = f"[r2ghidra pdg lookup fallback -> radare2 disassembly] ({pdg_out[:120]})"
+                    return True, f"{notice}\n{pdf_out or '(empty disassembly output)'}", ""
+                finally:
+                    try:
+                        r2.quit()
+                    except Exception:
+                        pass
+
+            try:
+                ok_flag, raw_text, err_code = await asyncio.wait_for(
+                    asyncio.to_thread(_sync_worker),
+                    timeout=effective_timeout,
+                )
+            except asyncio.TimeoutError:
+                r2_obj = proc_holder.get("r2")
+                proc = getattr(r2_obj, "process", None) if r2_obj is not None else None
+                if proc is not None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                return ToolResult(
+                    ok=False,
+                    summary=f"radare2 {action} timed out after {effective_timeout:.1f}s.",
+                    error="timeout",
+                )
+            except FileNotFoundError:
+                return ToolResult(
+                    ok=False,
+                    summary="Binary inspection utility 'radare2' (r2) is not installed in this environment.",
+                    error="tool_not_found:radare2",
+                )
+            except Exception as exc:
+                return ToolResult(
+                    ok=False,
+                    summary=f"radare2 {action} failed ({type(exc).__name__}): {exc}",
+                    error=f"r2_error:{type(exc).__name__}",
+                )
+
+            summary, truncated, full_log = truncate_output(
+                raw_text,
+                max_chars=MAX_TOOL_SUMMARY_CHARS,
+                log_dir=log_dir,
+                tool_name=self.name,
+            )
+            return ToolResult(
+                ok=ok_flag,
+                summary=summary,
+                error=err_code or None,
+                full_log_path=full_log,
+                truncated=truncated,
+            )
+
+        if r2_exe:
+            if action == "disasm_func":
+                r2_cmd = "aaa;afl" if fn.lower() in ("list", "afl") else f"aaa;pdf @ {fn}"
+                return await run_subprocess_safe(
+                    [r2_exe, "-N", "-q", "-c", r2_cmd, str(path)],
+                    shell=False,
+                    timeout_sec=effective_timeout,
+                    log_dir=log_dir,
+                    tool_name=self.name,
+                )
+            # decompile_func CLI fallback
+            res = await run_subprocess_safe(
+                [r2_exe, "-N", "-q", "-c", f"aaa;pdg @ {fn}", str(path)],
+                shell=False,
+                timeout_sec=effective_timeout,
+                log_dir=log_dir,
+                tool_name=self.name,
+            )
+            if not res.ok or self._is_pdg_unavailable(res.summary) or self._is_r2_lookup_failure(res.summary):
+                pdf_res = await run_subprocess_safe(
+                    [r2_exe, "-N", "-q", "-c", f"aaa;pdf @ {fn}", str(path)],
+                    shell=False,
+                    timeout_sec=effective_timeout,
+                    log_dir=log_dir,
+                    tool_name=self.name,
+                )
+                body = f"[r2ghidra pdg unavailable -> graceful fallback to radare2 pdf disassembly]\n{pdf_res.summary}"
+                summary, truncated, full_log = truncate_output(
+                    body,
+                    max_chars=MAX_TOOL_SUMMARY_CHARS,
+                    log_dir=log_dir,
+                    tool_name=self.name,
+                )
+                return ToolResult(
+                    ok=pdf_res.ok,
+                    summary=summary,
+                    error=pdf_res.error,
+                    full_log_path=pdf_res.full_log_path or full_log,
+                    truncated=truncated,
+                )
+            return res
+
+        return ToolResult(
+            ok=False,
+            summary="Binary inspection utility 'radare2' / 'r2pipe' is not installed in this environment.",
+            error="tool_not_found:radare2",
+        )
 
     async def execute(self, *, log_dir: Path | None = None, **kwargs: Any) -> ToolResult:
         action = str(kwargs.get("action", "")).strip()
@@ -92,6 +333,25 @@ class BinaryTool(BaseTool):
         min_str_len = max(2, int(kwargs.get("min_str_len", 4)))
         filter_pattern = str(kwargs.get("filter_pattern", ""))
         extra_args = [str(a) for a in (kwargs.get("extra_args") or [])]
+
+        if action in ("disasm_func", "decompile_func"):
+            fn = self._validate_function_name(kwargs.get("function_name"))
+            if fn is None:
+                return ToolResult(
+                    ok=False,
+                    summary=(
+                        "Rejected unsafe 'function_name': must be hex address (0x...) or "
+                        "alphanumeric symbol [a-zA-Z0-9_.:$@] without shell/r2 metacharacters."
+                    ),
+                    error="invalid_function_name",
+                )
+            return await self._run_r2_action(
+                action=action,
+                path=path,
+                fn=fn,
+                timeout_sec=timeout_sec,
+                log_dir=log_dir,
+            )
 
         if action == "file":
             exe = shutil.which("file")

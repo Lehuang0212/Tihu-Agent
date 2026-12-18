@@ -1,11 +1,98 @@
 # Tihu-Agent Unified Competition Runtime Image
 # Meets linux/amd64, non-root user, and < 2.5GB size constraints (TSecBench & Aliyun).
 
+FROM --platform=linux/amd64 python:3.12-slim AS r2_builder
+
+ARG USE_CN_MIRROR=1
+
+RUN bash -c ' \
+    set -euo pipefail; \
+    if [ "${USE_CN_MIRROR}" = "1" ]; then \
+        MIRROR="mirrors.aliyun.com"; \
+        if timeout 2 bash -c "</dev/tcp/mirrors.cloud.aliyuncs.com/80" 2>/dev/null; then \
+            MIRROR="mirrors.cloud.aliyuncs.com"; \
+        fi; \
+        for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; do \
+            if [ -f "$f" ]; then \
+                sed -i "s|deb.debian.org|$MIRROR|g; s|security.debian.org|$MIRROR|g" "$f"; \
+            fi; \
+        done; \
+    fi; \
+    printf "Acquire::http::Pipeline-Depth \"0\";\nAcquire::Retries \"3\";\nAcquire::http::Timeout \"15\";\n" > /etc/apt/apt.conf.d/99tihu-retries; \
+    DEBIAN_FRONTEND=noninteractive apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        build-essential \
+        cmake \
+        meson \
+        ninja-build \
+        git \
+        pkg-config \
+        bison \
+        flex \
+        libzip-dev \
+        zlib1g-dev \
+        ca-certificates \
+        curl \
+        patch \
+    && rm -rf /var/lib/apt/lists/* \
+'
+
+RUN bash -c ' \
+    set -euo pipefail; \
+    find /usr/local -mindepth 1 | sort > /tmp/usr_local_before.txt; \
+    clone_with_fallback() { \
+        local repo_url="$1"; local dest="$2"; shift 2; \
+        local urls=("$repo_url"); \
+        if [ "${USE_CN_MIRROR}" = "1" ]; then \
+            urls=("https://ghfast.top/$repo_url" "https://gh-proxy.org/$repo_url" "$repo_url"); \
+        fi; \
+        for u in "${urls[@]}"; do \
+            rm -rf "$dest"; \
+            echo "Cloning $u -> $dest"; \
+            if git clone "$@" "$u" "$dest"; then return 0; fi; \
+        done; \
+        return 1; \
+    }; \
+    if [ "${USE_CN_MIRROR}" = "1" ]; then \
+        if curl -fsSL --connect-timeout 3 --max-time 5 https://ghfast.top/https://github.com/radareorg/radare2 >/dev/null 2>&1; then \
+            git config --global url."https://ghfast.top/https://github.com/".insteadOf "https://github.com/"; \
+        fi; \
+    fi; \
+    clone_with_fallback "https://github.com/radareorg/radare2.git" /tmp/radare2 --depth 1; \
+    cd /tmp/radare2 && ./configure --prefix=/usr/local && make -j"$(nproc)" && make install && ldconfig; \
+    rm -rf /tmp/radare2; \
+    r2 -v; \
+    clone_with_fallback "https://github.com/radareorg/r2ghidra.git" /tmp/r2ghidra --depth 1 --recursive --shallow-submodules; \
+    cd /tmp/r2ghidra; \
+    if [ -f meson.build ]; then \
+        meson setup build --prefix=/usr/local && ninja -C build -j"$(nproc)" && ninja -C build install; \
+    elif [ -f configure ]; then \
+        ./configure --prefix=/usr/local && make -j"$(nproc)" && make install; \
+    else \
+        cmake -B build -DCMAKE_INSTALL_PREFIX=/usr/local -DBUILD_CUTTER_PLUGIN=OFF . && cmake --build build -j"$(nproc)" && cmake --install build; \
+    fi; \
+    ldconfig; \
+    rm -rf /tmp/r2ghidra; \
+    test -n "$(r2 -N -q -c "pdg?" /bin/ls)" && r2 -N -q -c "pdg?" /bin/ls | grep -qi "pdg"; \
+    find /usr/local -type f -name "*.a" -delete; \
+    find /usr/local/bin /usr/local/lib -type f \( -executable -o -name "*.so*" \) -exec strip --strip-unneeded {} + 2>/dev/null || true; \
+    find /usr/local -mindepth 1 | sort > /tmp/usr_local_after.txt; \
+    mkdir -p /opt/r2-stage; \
+    comm -13 /tmp/usr_local_before.txt /tmp/usr_local_after.txt | while IFS= read -r p; do \
+        if [ -e "$p" ] && [ ! -d "$p" ]; then \
+            case "$p" in \
+                /usr/local/include/*|/usr/local/share/man/*|/usr/local/share/doc/*) continue ;; \
+            esac; \
+            cp -a --parents "$p" /opt/r2-stage/; \
+        fi; \
+    done \
+'
+
 FROM --platform=linux/amd64 python:3.12-slim
 
 ARG USE_CN_MIRROR=1
 ARG GIT_COMMIT=unknown
-ARG APP_VERSION=0.6.3
+ARG APP_VERSION=0.7.0
 
 LABEL org.opencontainers.image.revision="${GIT_COMMIT}" \
       org.opencontainers.image.version="${APP_VERSION}"
@@ -97,6 +184,10 @@ RUN bash -c ' \
     fi \
 '
 
+# Stage stripped radare2 + r2ghidra decompiler artifacts from builder without build toolchain
+COPY --from=r2_builder /opt/r2-stage/ /
+RUN ldconfig && chmod -R a+rX /usr/local/lib /usr/local/share /usr/local/bin
+
 # Cache Python build, third-party dependencies, and compact security helper libraries
 RUN pip install --no-cache-dir \
     "setuptools>=68.0" \
@@ -112,6 +203,7 @@ RUN pip install --no-cache-dir \
     "pycryptodome>=3.20.0" \
     "beautifulsoup4>=4.12.0" \
     "pwntools>=4.12.0" \
+    "r2pipe>=1.8.0" \
     "z3-solver>=4.13.0" \
     "sqlmap>=1.8.0" \
     "impacket>=0.12.0" \
@@ -139,6 +231,8 @@ RUN pip install --no-cache-dir --no-deps --no-build-isolation . \
     && chown -R tihu:tihu /app/workspace_data
 
 USER tihu
+
+RUN r2 -v && python -c "import r2pipe; print('r2pipe_ok')" && r2 -N -q -c "pdg?" /bin/ls | grep -qi "pdg"
 
 VOLUME ["/app/workspace_data"]
 

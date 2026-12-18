@@ -178,6 +178,32 @@ class LLMRouter:
         self.on_receipt = on_receipt
         self.budget = budget
         self.sent_payloads: list[dict[str, Any]] = []
+        self._inflight_semaphores: dict[int, asyncio.Semaphore] = {}
+
+    def _resolve_max_inflight_limit(self) -> int:
+        configured = int(getattr(self.settings.llm, "max_inflight_requests", 0) or 0)
+        if configured > 0:
+            return configured
+        if getattr(self.settings.budget, "schedule_mode", "multi_slot_coverage") == "single_challenge_stream":
+            return 4
+        return 0
+
+    @property
+    def effective_max_inflight(self) -> int:
+        """Resolved concurrent LLM request cap (0 = unlimited)."""
+        return self._resolve_max_inflight_limit()
+
+    def _get_inflight_semaphore(self) -> asyncio.Semaphore | None:
+        limit = self._resolve_max_inflight_limit()
+        if limit <= 0:
+            return None
+        loop = asyncio.get_running_loop()
+        loop_id = id(loop)
+        sem = self._inflight_semaphores.get(loop_id)
+        if sem is None:
+            sem = asyncio.Semaphore(limit)
+            self._inflight_semaphores[loop_id] = sem
+        return sem
 
     def _build_client(self, timeout_sec: float) -> httpx.AsyncClient:
         t = max(1.0, float(timeout_sec))
@@ -299,7 +325,59 @@ class LLMRouter:
         challenge_id: str | None = None,
         estimated_cost_usd: float | None = None,
     ) -> LLMResponse:
-        """Send an OpenAI-compatible chat completion request with exponential-backoff retries."""
+        """Send an OpenAI-compatible chat completion request guarded by global inflight semaphore."""
+        sem = self._get_inflight_semaphore()
+        if sem is None:
+            return await self._chat_impl(
+                tier=tier,
+                messages=messages,
+                tools=tools,
+                reasoning_effort=reasoning_effort,
+                temperature=temperature,
+                record_payload=record_payload,
+                scope_key=scope_key,
+                role=role,
+                logical_call_id=logical_call_id,
+                budget=budget,
+                challenge_id=challenge_id,
+                estimated_cost_usd=estimated_cost_usd,
+            )
+        await sem.acquire()
+        try:
+            return await self._chat_impl(
+                tier=tier,
+                messages=messages,
+                tools=tools,
+                reasoning_effort=reasoning_effort,
+                temperature=temperature,
+                record_payload=record_payload,
+                scope_key=scope_key,
+                role=role,
+                logical_call_id=logical_call_id,
+                budget=budget,
+                challenge_id=challenge_id,
+                estimated_cost_usd=estimated_cost_usd,
+            )
+        finally:
+            sem.release()
+
+    async def _chat_impl(
+        self,
+        *,
+        tier: ModelTier,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        reasoning_effort: str | None = None,
+        temperature: float = 0.2,
+        record_payload: bool = True,
+        scope_key: str = "default",
+        role: UsageRole = "solver",
+        logical_call_id: str | None = None,
+        budget: BudgetTracker | None = None,
+        challenge_id: str | None = None,
+        estimated_cost_usd: float | None = None,
+    ) -> LLMResponse:
+        """Inner OpenAI-compatible chat completion request with exponential-backoff retries."""
         base_url, api_key, model_name, default_effort = self.settings.llm.resolve_tier_endpoint(tier)
         effort = reasoning_effort or default_effort
         lcall_id = logical_call_id or f"lcall_{uuid4().hex[:12]}"

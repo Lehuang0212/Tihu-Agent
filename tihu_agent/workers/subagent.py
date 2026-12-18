@@ -710,6 +710,7 @@ class IntentWorker:
         initial_sessions: dict[str, dict[str, str]] | None = None,
         blackboard: Any = None,
         step_limit_override: int | None = None,
+        experiences_md: str = "",
     ) -> IntentObservation:
         """Execute a bounded stateless exploration branch inside an isolated ContextVar scope."""
         max_steps_cap = max(1, min(int(ticket.max_steps), int(self.settings.budget.intent_worker_max_steps), 10))
@@ -742,6 +743,8 @@ class IntentWorker:
             f"- 约束:\n{constraints_txt}\n"
             f"- 避坑清单（勿重试）:\n{avoid_txt}"
         )
+        if experiences_md and experiences_md.strip():
+            sections.append(experiences_md.strip())
 
         # Static messages[0] + skill-first messages[1] for Prefix Caching invariance across concurrent workers
         messages: list[dict[str, Any]] = [
@@ -830,6 +833,7 @@ class IntentWorker:
                         logs_dir=log_dir or self.settings.logs_dir,
                         scope_key=worker_scope,
                         challenge_id=challenge.challenge_id,
+                        low_watermark_tokens=23000,
                     )
                     resp = await self.llm_router.chat(
                         tier="fast",

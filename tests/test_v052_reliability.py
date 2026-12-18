@@ -445,7 +445,7 @@ class TestV052DocsIndexSecurityAndFencing(unittest.TestCase):
             hits = search_docs("unique_tail_marker_xyz", project_root=root, kb_dir=kb)
             self.assertEqual(len(hits), 1)
             hit = hits[0]
-            self.assertTrue(hit.revision.startswith("v0.6.3:"))
+            self.assertTrue(hit.revision.startswith("v0.7.0:"))
             self.assertIn("unique_tail_marker_xyz", hit.snippet)
             self.assertLessEqual(len(hit.snippet), 1200)
             self.assertFalse(hit.span.startswith("L4-"))

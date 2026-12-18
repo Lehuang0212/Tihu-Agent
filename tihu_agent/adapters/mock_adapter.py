@@ -42,6 +42,7 @@ class MockAdapter(PlatformAdapter):
         self,
         challenges: list[MockChallengeRecord] | None = None,
         initial_points: int = 300,
+        stream_ended: bool | None = None,
     ) -> None:
         records = challenges or self._default_challenges()
         self._challenges: dict[str, MockChallengeRecord] = {}
@@ -53,6 +54,8 @@ class MockAdapter(PlatformAdapter):
             self._challenges[copied.spec.challenge_id] = copied
         self._balance_points: int = initial_points
         self._injected_messages: deque[str] = deque()
+        self._stream_ended: bool | None = stream_ended
+        self._waiting_for_next: bool = False
         self.submission_log: list[dict[str, Any]] = []
         self.started_challenges: list[str] = []
         self.closed_challenges: list[str] = []
@@ -229,3 +232,11 @@ class MockAdapter(PlatformAdapter):
 
     async def get_balance_points(self) -> int | None:
         return self._balance_points
+
+    async def is_waiting_for_next_challenge(self) -> bool:
+        return self._waiting_for_next
+
+    async def is_stream_finished(self) -> bool:
+        if self._stream_ended is not None:
+            return self._stream_ended
+        return bool(self._challenges) and all(rec.spec.solved for rec in self._challenges.values())

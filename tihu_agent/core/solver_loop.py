@@ -464,6 +464,34 @@ class SolverLoop:
             logger=logger,
         )
 
+    @staticmethod
+    def _extract_runtime_signals(blackboard: Blackboard) -> str:
+        """Collect sanitized runtime technology/component/header fingerprints for EvolutionMemory."""
+        parts: list[str] = []
+        for f in blackboard.verified_only()[-8:]:
+            parts.append(f.statement)
+            if f.evidence:
+                parts.append(f.evidence[:120])
+        for c in blackboard.candidate_only()[-6:]:
+            parts.append(c.statement)
+        for node in list(blackboard.attack_surface.values())[:15]:
+            parts.append(f"{node.surface_type} {node.target} {node.notes}")
+        return " ".join(parts)[:1800]
+
+    def _retrieve_experiences_md(
+        self,
+        challenge: ChallengeSpec,
+        blackboard: Blackboard,
+    ) -> str:
+        signals = self._extract_runtime_signals(blackboard)
+        experiences = self.evolution.retrieve_top_k(
+            challenge,
+            k=3,
+            corpus_version=self.settings.corpus_version,
+            runtime_signals=signals or None,
+        )
+        return self.evolution.format_experiences_markdown(experiences)
+
     def _build_fresh_epoch_messages(
         self,
         challenge: ChallengeSpec,
@@ -471,8 +499,7 @@ class SolverLoop:
         handoff_summary: str | None,
     ) -> list[dict[str, Any]]:
         skill_content = load_skill_prompts(self.settings.prompts_dir, challenge)
-        experiences = self.evolution.retrieve_top_k(challenge, k=3)
-        experiences_md = self.evolution.format_experiences_markdown(experiences)
+        experiences_md = self._retrieve_experiences_md(challenge, blackboard)
         return build_epoch_initial_messages(
             system_prompt=self.system_prompt,
             challenge=challenge,
@@ -573,6 +600,7 @@ class SolverLoop:
         is_small_suite: bool = False,
         remaining_unsolved_count: int | None = None,
         has_idle_competitor: Callable[[], bool] | None = None,
+        schedule_mode: Literal["multi_slot_coverage", "single_challenge_stream"] | None = None,
         on_lifecycle_event: Callable[[str, bool], None] | None = None,
     ) -> SolveOutcome:
         """Run or resume solving a single challenge via Cairn DAG or legacy ReAct."""
@@ -702,6 +730,7 @@ class SolverLoop:
                         is_small_suite=is_small_suite,
                         remaining_unsolved_count=remaining_unsolved_count,
                         has_idle_competitor=has_idle_competitor,
+                        schedule_mode=schedule_mode,
                         initial_force_pro_takeover=initial_force_pro_takeover,
                         on_lifecycle_event=on_lifecycle_event,
                         scope_key=scope_key,
@@ -917,6 +946,7 @@ class SolverLoop:
                 logs_dir=self.settings.logs_dir,
                 scope_key=f"{challenge.challenge_id}::gen={state.instance_generation}::{role}",
                 challenge_id=challenge.challenge_id,
+                low_watermark_tokens=23000,
             )
             resp = await self.llm_router.chat(
                 tier=tier,
@@ -1268,6 +1298,7 @@ class SolverLoop:
         remaining_steps: int,
         phase: SchedulePhase,
         macro_stage: str,
+        experiences_md: str = "",
     ) -> list[dict[str, Any]]:
         """Build zero-history Pro Reasoner packet strictly from Blackboard + EvidenceStore + AdvisorReview."""
         cstats = self.budget.get_challenge_stats(challenge.challenge_id)
@@ -1303,6 +1334,7 @@ class SolverLoop:
             "",
             self._ensure_clean_blackboard_snapshot(challenge, state),
             "",
+            *([experiences_md, ""] if experiences_md and experiences_md.strip() else []),
             "## 证据账本与审校状态",
             f"- 声明统计: 已验证={verified_cnt}, 待验证={candidate_cnt}, 争议={disputed_cnt}, 数据库行数={len(claims)}",
             f"- 审校裁决: {verdict.verdict} | 原因码={verdict.reason_codes}",
@@ -1431,12 +1463,14 @@ class SolverLoop:
         is_small_suite: bool = False,
         remaining_unsolved_count: int | None = None,
         has_idle_competitor: Callable[[], bool] | None = None,
+        schedule_mode: Literal["multi_slot_coverage", "single_challenge_stream"] | None = None,
         initial_force_pro_takeover: bool = False,
         on_lifecycle_event: Callable[[str, bool], None] | None = None,
         scope_key: str,
         ctx: _SolverRuntimeContext,
     ) -> SolveOutcome:
         """Cairn v0.4.1 macro DAG: Bootstrap -> Reason -> Explore (parallel|deep_single) -> Conclude."""
+        effective_schedule_mode = schedule_mode or self.settings.budget.schedule_mode
         challenge = self._bind_tools_in_scope(challenge, state)
         ctx.challenge_id = challenge.challenge_id
         ctx.blackboard = state.blackboard
@@ -1446,10 +1480,7 @@ class SolverLoop:
 
         steps_executed_ref = [0]
         skill_content = load_skill_prompts(self.settings.prompts_dir, challenge)
-        experiences = self.evolution.retrieve_top_k(
-            challenge, k=3, corpus_version=self.settings.corpus_version
-        )
-        experiences_md = self.evolution.format_experiences_markdown(experiences)
+        experiences_md = self._retrieve_experiences_md(challenge, state.blackboard)
 
         # Phase 0: 0-Token Deterministic HTTP Pre-Recon
         if not state.pre_recon_done:
@@ -1643,6 +1674,7 @@ class SolverLoop:
                     blackboard=state.blackboard,
                 )
             state.bootstrapped = True
+            experiences_md = self._retrieve_experiences_md(challenge, state.blackboard)
             self._save_checkpoint(state)
             if term_status == "budget_paused":
                 await self._release_instance(
@@ -1717,7 +1749,12 @@ class SolverLoop:
                         reason=f"cairn_round_slice_done ({rounds_this_slice})",
                         blackboard=state.blackboard,
                     )
-            if (not is_small_suite) and macro_stage == "coverage" and rounds_this_slice >= 1:
+            if (
+                effective_schedule_mode != "single_challenge_stream"
+                and (not is_small_suite)
+                and macro_stage == "coverage"
+                and rounds_this_slice >= 1
+            ):
                 has_time = round_deadline is None or (round_deadline - time.monotonic()) > 45.0
                 round_cap = (
                     self.settings.budget.promising_max_rounds_cap
@@ -1852,6 +1889,7 @@ class SolverLoop:
             cstats = self.budget.get_challenge_stats(challenge.challenge_id)
             step_cap = eff_step_cap
             remaining_steps = max(1, step_cap - cstats.steps_used)
+            experiences_md = self._retrieve_experiences_md(challenge, state.blackboard)
             reasoner_msgs = self._build_reasoner_messages(
                 challenge=challenge,
                 state=state,
@@ -1860,6 +1898,7 @@ class SolverLoop:
                 remaining_steps=remaining_steps,
                 phase=phase,
                 macro_stage=macro_stage,
+                experiences_md=experiences_md,
             )
 
             decision = ReasonerDecision()
@@ -1968,18 +2007,27 @@ class SolverLoop:
                 if (
                     decision.stop_challenge
                     and state.consecutive_reasoner_errors < 5
-                    and is_small_suite
-                    and remaining_unsolved_count is not None
-                    and remaining_unsolved_count <= 2
+                    and (
+                        effective_schedule_mode == "single_challenge_stream"
+                        or (
+                            is_small_suite
+                            and remaining_unsolved_count is not None
+                            and remaining_unsolved_count <= 2
+                        )
+                    )
                     and rem_sess_rs > 180.0
                     and (round_deadline is None or (round_deadline - time.monotonic()) > 180.0)
                     and can_keep_rs
                 ):
                     state.stagnant_rounds = 0
                     decision.stop_challenge = False
-                    state.last_reason_note = "少题尾声禁止早退：强制重置停滞计数并切换攻击面重构利用链"
+                    state.last_reason_note = (
+                        "单题流式/尾声模式禁止早退：强制重置停滞计数并切换攻击面重构利用链"
+                    )
                     self.logger.log_event(
-                        "small_suite_stagnation_reset",
+                        "stream_mode_stagnation_reset"
+                        if effective_schedule_mode == "single_challenge_stream"
+                        else "small_suite_stagnation_reset",
                         challenge_id=challenge.challenge_id,
                         data={"round": state.cairn_round, "trigger": "reasoner_stop_challenge"},
                     )
@@ -2434,6 +2482,7 @@ class SolverLoop:
                             initial_sessions=seed_sessions or None,
                             blackboard=state.blackboard,
                             step_limit_override=eff_step_cap,
+                            experiences_md=experiences_md,
                         )
                         for tk in tickets
                     ),
@@ -2724,18 +2773,27 @@ class SolverLoop:
                     cost_limit_multiplier=eff_cost_mult,
                 )
                 if (
-                    is_small_suite
-                    and remaining_unsolved_count is not None
-                    and remaining_unsolved_count <= 2
+                    (
+                        effective_schedule_mode == "single_challenge_stream"
+                        or (
+                            is_small_suite
+                            and remaining_unsolved_count is not None
+                            and remaining_unsolved_count <= 2
+                        )
+                    )
                     and rem_sess_st > 180.0
                     and (round_deadline is None or (round_deadline - time.monotonic()) > 180.0)
                     and can_keep_st
                 ):
                     state.stagnant_rounds = 0
                     force_pro_takeover_next = True
-                    state.last_reason_note = "少题尾声深度重构视角：禁止重复已失败路径，请切换攻击家族或依赖注入/反序列化链"
+                    state.last_reason_note = (
+                        "单题流式/少题尾声深度重构视角：禁止重复已失败路径，请切换攻击家族或依赖注入/反序列化链"
+                    )
                     self.logger.log_event(
-                        "small_suite_stagnation_reset",
+                        "stream_mode_stagnation_reset"
+                        if effective_schedule_mode == "single_challenge_stream"
+                        else "small_suite_stagnation_reset",
                         challenge_id=challenge.challenge_id,
                         data={
                             "round": state.cairn_round,

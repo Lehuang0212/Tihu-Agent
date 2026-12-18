@@ -1,4 +1,9 @@
-"""Placeholder adapter for Aliyun Agent Challenge platform (Milestone 4, post 01-11)."""
+"""Placeholder adapter for Aliyun Agent Challenge platform (Milestone 4, post 01-11).
+
+Supports `single_challenge_stream` scheduling contract (including
+`is_waiting_for_next_challenge()` / `is_stream_finished()` stream wave hooks)
+and remains intentionally stubbed until the official 01-11 manual arrives.
+"""
 
 from __future__ import annotations
 
@@ -12,7 +17,7 @@ from tihu_agent.adapters.base import (
 
 
 class AliyunPlatformAdapter(PlatformAdapter):
-    """Stub adapter to be implemented once the official 01-11 integration manual is released."""
+    """Stub adapter awaiting the official 01-11 Aliyun Agent Challenge integration spec."""
 
     def __init__(self, base_url: str = "", token: str = "") -> None:
         self.base_url = base_url

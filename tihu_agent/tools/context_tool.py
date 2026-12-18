@@ -89,6 +89,14 @@ def _summarize_archived_slice(slice_msgs: list[dict[str, Any]]) -> str:
     return " | ".join(parts) + suffix
 
 
+def _is_archive_index_msg(msg: dict[str, Any]) -> bool:
+    return (
+        msg.get("role") == "user"
+        and isinstance(msg.get("content"), str)
+        and msg["content"].startswith("[上下文归档索引]")
+    )
+
+
 def archive_overflow_messages(
     messages: list[dict[str, Any]],
     *,
@@ -97,12 +105,15 @@ def archive_overflow_messages(
     challenge_id: str | None = None,
     keep_recent_turns: int = _DEFAULT_KEEP_RECENT_TURNS,
     max_est_tokens: int = _DEFAULT_MAX_EST_TOKENS,
+    low_watermark_tokens: int | None = None,
+    min_keep_turns: int = 2,
+    hysteresis_turns: int = 2,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Archive older turns into JSONL when estimated tokens exceed `max_est_tokens`.
 
     Preserves `messages[0]` (static system prefix) and `messages[1]` (task/skill card)
-    byte-for-byte, keeps the last `keep_recent_turns` turns intact, and inserts a compact
-    archive index card referencing `archive_id`.
+    byte-for-byte, keeps recent turns intact with hysteresis to prevent consecutive-step
+    KV Cache thrashing, and inserts a compact archive index card referencing `archive_id`.
     """
     if len(messages) <= 3:
         return messages, None
@@ -114,11 +125,39 @@ def archive_overflow_messages(
     prefix = messages[:2]
     tail = messages[2:]
     turns = _split_into_turns(tail)
-    if len(turns) <= max(1, keep_recent_turns):
+    has_prior_index = bool(tail and _is_archive_index_msg(tail[0]))
+    if has_prior_index:
+        turns_after_index = max(0, len(turns) - 1)
+        hard_ceiling = int(max_est_tokens * 1.15)
+        if turns_after_index < max(1, keep_recent_turns) + max(1, hysteresis_turns) and est_tokens <= hard_ceiling:
+            return messages, None
+
+    base_keep = max(1, int(keep_recent_turns))
+    if len(turns) <= base_keep:
         return messages, None
 
-    evict_turns = turns[: len(turns) - keep_recent_turns]
-    keep_turns = turns[len(turns) - keep_recent_turns :]
+    target_keep = base_keep
+    min_keep_floor = max(1, min(base_keep, int(min_keep_turns)))
+    if low_watermark_tokens is not None and low_watermark_tokens > 0:
+        half_keep = max(min_keep_floor, len(turns) // 2)
+        if len(turns) > half_keep and target_keep > half_keep:
+            target_keep = half_keep
+        while target_keep > min_keep_floor:
+            cand_keep_msgs = [m for g in turns[len(turns) - target_keep :] for m in g]
+            if estimate_messages_tokens([*prefix, *cand_keep_msgs]) <= low_watermark_tokens:
+                break
+            target_keep -= 1
+    elif has_prior_index:
+        cand_keep_msgs = [m for g in turns[len(turns) - target_keep :] for m in g]
+        if estimate_messages_tokens([*prefix, *cand_keep_msgs]) > int(max_est_tokens * 0.75):
+            while target_keep > min_keep_floor:
+                target_keep -= 1
+                cand_keep_msgs = [m for g in turns[len(turns) - target_keep :] for m in g]
+                if estimate_messages_tokens([*prefix, *cand_keep_msgs]) <= int(max_est_tokens * 0.65):
+                    break
+
+    evict_turns = turns[: len(turns) - target_keep]
+    keep_turns = turns[len(turns) - target_keep :]
     evict_msgs = [m for g in evict_turns for m in g]
     keep_msgs = [m for g in keep_turns for m in g]
     if not evict_msgs:
@@ -152,9 +191,9 @@ def archive_overflow_messages(
         "role": "user",
         "content": (
             f"[上下文归档索引] 已将早期 {len(evict_msgs)} 条对话消息归档至 "
-            f"`archive_id={archive_id}`（总行数: {len(evict_msgs)}，原估算 Tokens: {est_tokens}）。\n"
+            f"`archive_id={archive_id}`（总行数: {len(evict_msgs)}，原估算 Tokens: {est_tokens}，保留近期 {target_keep} 轮以维持后续 Append-Only KV 缓存）。\n"
             f"归档摘要: {digest_summary}\n"
-            f"如需回查具体工具输出或历史细节，请调用 `read_context(archive_id=\"{archive_id}\", offset=0, limit=10)`。"
+            f"如需回查具体工具输出或历史细节，请调用 `read_context(archive_id=\"{archive_id}\", offset=0, limit=10)`，并结合黑板中记录的原始日志 `full_log_path`（使用 `code_inspect read_lines`）核对完整上下文。"
         ),
     }
     return [*prefix, index_msg, *keep_msgs], archive_id

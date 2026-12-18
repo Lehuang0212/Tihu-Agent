@@ -569,11 +569,14 @@ class EvidenceStore:
                         outcome, payload_json, created_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(card_id) DO UPDATE SET
+                        corpus_version=excluded.corpus_version,
+                        solved=excluded.solved,
                         signal_pattern=excluded.signal_pattern,
                         verification_method=excluded.verification_method,
                         boundary_pattern=excluded.boundary_pattern,
                         outcome=excluded.outcome,
-                        payload_json=excluded.payload_json
+                        payload_json=excluded.payload_json,
+                        created_at=excluded.created_at
                     """,
                     (
                         card_id,

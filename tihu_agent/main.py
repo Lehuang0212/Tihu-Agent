@@ -329,6 +329,8 @@ async def run_agent(args: argparse.Namespace) -> int:
             "pro_model": settings.llm.pro_model,
             "offpeak": settings.offpeak_mode,
             "solver_mode": settings.budget.solver_mode,
+            "schedule_mode": settings.budget.schedule_mode,
+            "max_inflight_requests": settings.llm.max_inflight_requests,
             "max_concurrent_challenges": settings.budget.max_concurrent_challenges,
             "enable_docs_search": settings.enable_docs_search,
             "enable_advisor_review": settings.enable_advisor_review,

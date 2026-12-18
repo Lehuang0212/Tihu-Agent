@@ -55,6 +55,7 @@ class LLMConfig(BaseModel):
     request_timeout_sec: float = 90.0
     max_retries: int = 3
     retry_backoff_sec: float = 1.0
+    max_inflight_requests: int = 0
 
     def resolve_tier_endpoint(self, tier: Literal["fast", "pro"]) -> tuple[str, str, str, str | None]:
         """Return (base_url, api_key, model, reasoning_effort) for the requested tier."""
@@ -125,6 +126,8 @@ class BudgetConfig(BaseModel):
     pro_takeover_min_cairn_round: int = 3
     pro_takeover_min_global_step: int = 18
     reasoner_tier: Literal["pro", "fast"] = "pro"
+    schedule_mode: Literal["multi_slot_coverage", "single_challenge_stream"] = "multi_slot_coverage"
+    stream_poll_interval_sec: float = 5.0
 
     hint_min_steps_before_unlock: int = 10
     hint_stagnant_steps: int = 4
@@ -189,7 +192,7 @@ class Settings(BaseSettings):
     offpeak_mode: bool = False
     enable_docs_search: bool = True
     enable_advisor_review: bool = True
-    corpus_version: str = "v0.6.3"
+    corpus_version: str = "v0.7.0"
     max_concurrent_challenges: int | None = Field(
         default=None,
         validation_alias=AliasChoices("TIHU_MAX_CONCURRENT_CHALLENGES", "MAX_CONCURRENT_CHALLENGES"),
