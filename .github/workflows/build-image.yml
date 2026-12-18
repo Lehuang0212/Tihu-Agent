@@ -4,15 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag / image version (e.g. v0.6.3, v0.7.0)"
+        description: "Release tag / image version (e.g. v0.7.0, v0.7.1)"
         required: true
-        default: "v0.7.0"
+        default: "v0.7.1"
 
 permissions:
   contents: write
 
 env:
-  IMAGE_TAG: ${{ inputs.tag || 'v0.7.0' }}
+  IMAGE_TAG: ${{ inputs.tag || 'v0.7.1' }}
 
 jobs:
   build-and-release:
@@ -65,7 +65,7 @@ jobs:
             python -c "import impacket, ldap3, r2pipe; print(\"tools_ok\")"
             r2 -v
             r2 -N -q -c "pdg?" /bin/ls | grep -qi "pdg"
-            python -c "from tihu_agent.evaluation.docs_index import search_docs; import PIL, pytesseract; hits = search_docs(\"soap\"); print(\"kb_hits=\", len(hits)); assert len(hits) >= 1"
+            python -c "from tihu_agent.evaluation.docs_index import search_docs; import PIL, pytesseract; h1 = search_docs(\"cve\"); h2 = search_docs(\"ad\"); h3 = search_docs(\"r2ghidra\"); print(\"kb_hits=\", len(h1), len(h2), len(h3)); assert len(h1) >= 1 and len(h2) >= 1 and len(h3) >= 1"
           '
           docker run --rm "tihu-agent:${IMAGE_TAG}" --mode cli --platform mock --offline-mock --max-cycles 3
 

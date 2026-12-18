@@ -226,12 +226,7 @@ class BinaryTool(BaseTool):
                     except Exception:
                         pass
 
-            try:
-                ok_flag, raw_text, err_code = await asyncio.wait_for(
-                    asyncio.to_thread(_sync_worker),
-                    timeout=effective_timeout,
-                )
-            except asyncio.TimeoutError:
+            def _kill_r2_proc() -> None:
                 r2_obj = proc_holder.get("r2")
                 proc = getattr(r2_obj, "process", None) if r2_obj is not None else None
                 if proc is not None:
@@ -239,6 +234,17 @@ class BinaryTool(BaseTool):
                         proc.kill()
                     except Exception:
                         pass
+
+            try:
+                ok_flag, raw_text, err_code = await asyncio.wait_for(
+                    asyncio.to_thread(_sync_worker),
+                    timeout=effective_timeout,
+                )
+            except asyncio.CancelledError:
+                _kill_r2_proc()
+                raise
+            except asyncio.TimeoutError:
+                _kill_r2_proc()
                 return ToolResult(
                     ok=False,
                     summary=f"radare2 {action} timed out after {effective_timeout:.1f}s.",
@@ -250,7 +256,8 @@ class BinaryTool(BaseTool):
                     summary="Binary inspection utility 'radare2' (r2) is not installed in this environment.",
                     error="tool_not_found:radare2",
                 )
-            except Exception as exc:
+            except BaseException as exc:
+                _kill_r2_proc()
                 return ToolResult(
                     ok=False,
                     summary=f"radare2 {action} failed ({type(exc).__name__}): {exc}",
@@ -289,6 +296,8 @@ class BinaryTool(BaseTool):
                 log_dir=log_dir,
                 tool_name=self.name,
             )
+            if res.error == "timeout":
+                return res
             if not res.ok or self._is_pdg_unavailable(res.summary) or self._is_r2_lookup_failure(res.summary):
                 pdf_res = await run_subprocess_safe(
                     [r2_exe, "-N", "-q", "-c", f"aaa;pdf @ {fn}", str(path)],

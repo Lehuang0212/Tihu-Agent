@@ -53,11 +53,6 @@ RUN bash -c ' \
         done; \
         return 1; \
     }; \
-    if [ "${USE_CN_MIRROR}" = "1" ]; then \
-        if curl -fsSL --connect-timeout 3 --max-time 5 https://ghfast.top/https://github.com/radareorg/radare2 >/dev/null 2>&1; then \
-            git config --global url."https://ghfast.top/https://github.com/".insteadOf "https://github.com/"; \
-        fi; \
-    fi; \
     clone_with_fallback "https://github.com/radareorg/radare2.git" /tmp/radare2 --depth 1; \
     cd /tmp/radare2 && ./configure --prefix=/usr/local && make -j"$(nproc)" && make install && ldconfig; \
     rm -rf /tmp/radare2; \
@@ -92,7 +87,7 @@ FROM --platform=linux/amd64 python:3.12-slim
 
 ARG USE_CN_MIRROR=1
 ARG GIT_COMMIT=unknown
-ARG APP_VERSION=0.7.0
+ARG APP_VERSION=0.7.1
 
 LABEL org.opencontainers.image.revision="${GIT_COMMIT}" \
       org.opencontainers.image.version="${APP_VERSION}"
@@ -220,14 +215,16 @@ COPY pyproject.toml README.md CHALLENGES_API.md SDK_API.md Global-Plan.md ./
 COPY config/ ./config/
 COPY tihu_agent/ ./tihu_agent/
 COPY wordlists/ ./wordlists/
+COPY scripts/ ./scripts/
 
-RUN pip install --no-cache-dir --no-deps --no-build-isolation . \
+RUN python scripts/build_offline_kb.py --kb-dir tihu_agent/kb --output tihu_agent/kb/prebuilt_kb.sqlite \
+    && pip install --no-cache-dir --no-deps --no-build-isolation . \
     && useradd -m -u 10001 -s /bin/bash tihu \
     && mkdir -p /app/workspace_data/checkpoints \
                 /app/workspace_data/evolution_db/custom_scripts \
                 /app/workspace_data/logs \
-    && chown -R root:root /app/config /app/tihu_agent /app/wordlists /app/pyproject.toml /app/README.md /app/CHALLENGES_API.md /app/SDK_API.md /app/Global-Plan.md \
-    && chmod -R a-w /app/config /app/tihu_agent /app/wordlists /app/pyproject.toml /app/README.md /app/CHALLENGES_API.md /app/SDK_API.md /app/Global-Plan.md \
+    && chown -R root:root /app/config /app/tihu_agent /app/wordlists /app/scripts /app/pyproject.toml /app/README.md /app/CHALLENGES_API.md /app/SDK_API.md /app/Global-Plan.md \
+    && chmod -R a-w /app/config /app/tihu_agent /app/wordlists /app/scripts /app/pyproject.toml /app/README.md /app/CHALLENGES_API.md /app/SDK_API.md /app/Global-Plan.md \
     && chown -R tihu:tihu /app/workspace_data
 
 USER tihu

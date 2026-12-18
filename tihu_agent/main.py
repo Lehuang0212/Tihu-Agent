@@ -347,6 +347,7 @@ async def run_agent(args: argparse.Namespace) -> int:
         kb_dir=settings.kb_dir,
         corpus_version=settings.corpus_version,
         enabled=settings.enable_docs_search,
+        evolution_db_dir=settings.evolution_db_dir,
     )
     ledger_tool_sub = LedgerQueryTool()
     ledger_tool_main = LedgerQueryTool()

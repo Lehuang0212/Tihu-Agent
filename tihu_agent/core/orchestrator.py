@@ -761,19 +761,39 @@ class Orchestrator:
                     is_fatal_cb = "reasoner_stopped_or_failed (errors=" in (outcome.reason or "")
                     if stream_mode:
                         # Single-challenge stream mode never abandons sole active task into stalled_ids
-                        self.state.transient_cooldown_until_cycle[cid] = dispatch_seq + 1
-                        cov.result_state = "transient_error"
-                        cov.absence_reason = f"stream_circuit_retry: {outcome.reason[:140]}"
-                        cp_rev = self.checkpoints.load_challenge_state(cid, ChallengeCheckpoint)
-                        if cp_rev is not None:
-                            cp_rev.revive_pending = True
-                            cp_rev.stagnant_rounds = 0
-                            self.checkpoints.save_challenge_state(cid, cp_rev)
-                        self.logger.log_event(
-                            "stream_circuit_retry",
-                            challenge_id=cid,
-                            data={"dispatch_seq": dispatch_seq, "reason": outcome.reason[:160]},
-                        )
+                        if rem_sess_cb <= 180.0 or not can_global_cb:
+                            cov.result_state = "paused"
+                            cov.absence_reason = (
+                                f"stream_time_or_budget_exhausted (rem={rem_sess_cb:.1f}s): {outcome.reason[:100]}"
+                            )
+                            stop_reason = stop_reason or (
+                                "session_time_limit" if rem_sess_cb <= 180.0 else "global_budget_exhausted"
+                            )
+                            should_stop = True
+                            self.logger.log_event(
+                                "orchestrator_stop",
+                                challenge_id=cid,
+                                data={"reason": stop_reason, "rem_session_sec": round(rem_sess_cb, 1)},
+                            )
+                        else:
+                            self.state.transient_cooldown_until_cycle[cid] = dispatch_seq + 2
+                            cov.result_state = "transient_error"
+                            cov.absence_reason = f"stream_circuit_retry: {outcome.reason[:140]}"
+                            cp_rev = self.checkpoints.load_challenge_state(cid, ChallengeCheckpoint)
+                            if cp_rev is not None:
+                                cp_rev.revive_pending = True
+                                cp_rev.stagnant_rounds = 0
+                                cp_rev.consecutive_reasoner_errors = 0
+                                self.checkpoints.save_challenge_state(cid, cp_rev)
+                            self.logger.log_event(
+                                "stream_circuit_retry",
+                                challenge_id=cid,
+                                data={
+                                    "dispatch_seq": dispatch_seq,
+                                    "until_cycle": dispatch_seq + 2,
+                                    "reason": outcome.reason[:160],
+                                },
+                            )
                     elif not is_fatal_cb and revive_cnt < 1 and rem_sess_cb > 300.0 and can_global_cb:
                         self.state.circuit_revive_counts[cid] = revive_cnt + 1
                         cooldown_cycles = max(4, runnable_count)

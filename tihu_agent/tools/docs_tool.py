@@ -5,21 +5,30 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from tihu_agent.evaluation.docs_index import PROJECT_ROOT, search_docs
+from tihu_agent.evaluation.docs_index import PROJECT_ROOT, CategoryMode, search_docs
 from tihu_agent.tools.base import MAX_TOOL_SUMMARY_CHARS, BaseTool, ToolResult, truncate_output
+
+_VALID_MODES: frozenset[str] = frozenset({"all", "technique", "advisory", "payload", "experience"})
 
 
 class DocsSearchTool(BaseTool):
-    """Search Tihu-Agent KB playbooks, prompt guides, and API specifications (read-only)."""
+    """Search Tihu-Agent KB playbooks, prompt guides, advisories, and ExperienceMemory (read-only)."""
 
     name = "search_docs"
     default_timeout_sec = 10.0
-    description = "Search read-only local KB playbooks (tihu_agent/kb/) and project docs."
+    description = (
+        "Search read-only FTS5 offline KB, CVE advisories, payloads, docs, and runtime experiences."
+    )
     parameters_schema = {
         "type": "object",
         "properties": {
-            "query": {"type": "string", "description": "Keywords (e.g. 'sqli blind', 'jwt', 'ffuf')."},
+            "query": {"type": "string", "description": "Keywords (e.g. 'CVE-2024-38816', 'sqli blind', 'ffuf')."},
             "limit": {"type": "integer", "description": "Max hits (1-8, default 4)."},
+            "mode": {
+                "type": "string",
+                "enum": ["all", "technique", "advisory", "payload", "experience"],
+                "description": "Category filter (default 'all').",
+            },
         },
         "required": ["query"],
         "additionalProperties": False,
@@ -30,13 +39,17 @@ class DocsSearchTool(BaseTool):
         *,
         project_root: Path | None = None,
         kb_dir: Path | None = None,
-        corpus_version: str = "v0.7.0",
+        corpus_version: str = "v0.7.1",
         enabled: bool = True,
+        prebuilt_db_path: Path | None = None,
+        evolution_db_dir: Path | None = None,
     ) -> None:
         self.project_root = Path(project_root) if project_root else PROJECT_ROOT
         self.kb_dir = Path(kb_dir) if kb_dir else (self.project_root / "tihu_agent" / "kb")
         self.corpus_version = corpus_version
         self.enabled = enabled
+        self.prebuilt_db_path = Path(prebuilt_db_path) if prebuilt_db_path else None
+        self.evolution_db_dir = Path(evolution_db_dir) if evolution_db_dir else None
 
     async def execute(self, *, log_dir: Path | None = None, **kwargs: Any) -> ToolResult:
         query = str(kwargs.get("query", "")).strip()
@@ -46,6 +59,8 @@ class DocsSearchTool(BaseTool):
             return ToolResult(ok=False, summary="search_docs is disabled by configuration.", error="disabled")
 
         limit = max(1, min(int(kwargs.get("limit", 4) or 4), 8))
+        raw_mode = str(kwargs.get("mode", "all") or "all").strip().lower()
+        mode: CategoryMode = raw_mode if raw_mode in _VALID_MODES else "all"  # type: ignore[assignment]
         hits = search_docs(
             query,
             corpus_version=self.corpus_version,
@@ -53,6 +68,9 @@ class DocsSearchTool(BaseTool):
             project_root=self.project_root,
             kb_dir=self.kb_dir,
             enabled=self.enabled,
+            mode=mode,
+            prebuilt_db_path=self.prebuilt_db_path,
+            evolution_db_dir=self.evolution_db_dir,
         )
         if not hits:
             return ToolResult(ok=True, summary=f"No KB/doc matches found for query: {query!r}")

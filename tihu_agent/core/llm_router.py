@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+import weakref
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal
@@ -178,7 +179,9 @@ class LLMRouter:
         self.on_receipt = on_receipt
         self.budget = budget
         self.sent_payloads: list[dict[str, Any]] = []
-        self._inflight_semaphores: dict[int, asyncio.Semaphore] = {}
+        self._inflight_semaphores: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, asyncio.Semaphore
+        ] = weakref.WeakKeyDictionary()
 
     def _resolve_max_inflight_limit(self) -> int:
         configured = int(getattr(self.settings.llm, "max_inflight_requests", 0) or 0)
@@ -198,11 +201,10 @@ class LLMRouter:
         if limit <= 0:
             return None
         loop = asyncio.get_running_loop()
-        loop_id = id(loop)
-        sem = self._inflight_semaphores.get(loop_id)
+        sem = self._inflight_semaphores.get(loop)
         if sem is None:
             sem = asyncio.Semaphore(limit)
-            self._inflight_semaphores[loop_id] = sem
+            self._inflight_semaphores[loop] = sem
         return sem
 
     def _build_client(self, timeout_sec: float) -> httpx.AsyncClient:

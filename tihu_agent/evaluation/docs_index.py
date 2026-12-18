@@ -1,10 +1,13 @@
-"""Read-only project specification and skill guide search (strictly excludes secrets/traces/answers)."""
+"""Read-only SQLite FTS5 + BM25 documentation, KB, and Experience search engine (v0.7.1)."""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import re
+import sqlite3
 from pathlib import Path
+from typing import Any, Literal
 
 from pydantic import BaseModel
 
@@ -13,6 +16,8 @@ _SAFE_TOP_DOCS = ("README.md", "Global-Plan.md", "CHALLENGES_API.md", "SDK_API.m
 _TOKEN_RE = re.compile(
     r"cve-\d{4}-\d{4,7}|\d+(?:\.\d+){1,3}[a-z0-9-]*|[a-zA-Z0-9_]{2,}|[\u4e00-\u9fff]{2,}"
 )
+_COMMUNITY_PREFIX = "[参考假设·须结合靶机实证] "
+CategoryMode = Literal["all", "technique", "advisory", "payload", "topic", "experience"]
 
 
 class DocSearchHit(BaseModel):
@@ -54,6 +59,11 @@ def _tokenize(text: str) -> set[str]:
     return tokens
 
 
+def _tokens_to_fts_text(text: str) -> str:
+    """Materialize normalized ASCII/version/CVE/CJK-bigram tokens for SQLite FTS5 indexing."""
+    return " ".join(sorted(_tokenize(text)))
+
+
 def _expand_query_synonyms(query: str, core_tokens: set[str]) -> set[str]:
     q_low = query.lower()
     expanded: set[str] = set()
@@ -64,6 +74,54 @@ def _expand_query_synonyms(query: str, core_tokens: set[str]) -> set[str]:
     if "prompt injection" in q_low or "提示注入" in q_low:
         expanded |= {"prompt", "injection", "提示注入", "提示", "注入"}
     return expanded - core_tokens
+
+
+def _sanitize_fts_term(raw: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_\u4e00-\u9fff.-]", "", raw.lower()).strip(".-")
+    return cleaned
+
+
+def _build_safe_fts5_query(query: str, core_tokens: set[str], syn_tokens: set[str]) -> str:
+    """Escape untrusted query strings into safe double-quoted FTS5 MATCH clauses."""
+    ordered: list[str] = []
+    seen: set[str] = set()
+    # Prefer longest/most specific core tokens first, then synonyms
+    for tok in sorted(core_tokens, key=lambda t: (-len(t), t)):
+        safe = _sanitize_fts_term(tok)
+        if safe and safe not in seen:
+            seen.add(safe)
+            ordered.append(f'"{safe}"')
+            if len(ordered) >= 18:
+                break
+    for tok in sorted(syn_tokens, key=lambda t: (-len(t), t)):
+        if len(ordered) >= 24:
+            break
+        safe = _sanitize_fts_term(tok)
+        if safe and safe not in seen:
+            seen.add(safe)
+            ordered.append(f'"{safe}"')
+    if not ordered:
+        for tok in re.findall(r"[a-zA-Z0-9_]+|[\u4e00-\u9fff]+", query.lower()):
+            safe = _sanitize_fts_term(tok)
+            if safe and safe not in seen:
+                seen.add(safe)
+                ordered.append(f'"{safe}"')
+                if len(ordered) >= 16:
+                    break
+    return " OR ".join(ordered)
+
+
+def _infer_category_mode(doc_id: str, is_kb: bool, is_prompt: bool) -> str:
+    low = doc_id.lower()
+    if "cve_advisories" in low or "advisories" in low:
+        return "advisory"
+    if is_kb:
+        if "xss_ssti_deser" in low or "payload" in low:
+            return "payload"
+        return "technique"
+    if is_prompt:
+        return "technique"
+    return "topic"
 
 
 def _collect_safe_doc_files(
@@ -134,7 +192,6 @@ def _extract_keyword_centered_snippet(
         return chunk[:cap]
 
     anchor = min(positions)
-    prefix = ""
     if heading and len(heading) + 8 < cap // 2:
         prefix = f"{heading}\n... "
     else:
@@ -182,7 +239,6 @@ def _split_markdown_chunks(lines: list[str]) -> list[tuple[int, int, str, str, b
     fence_char = None
     fence_len = 0
     if not h2_indices:
-        # Plain/unsectioned doc: sliding 8-line windows
         out: list[tuple[int, int, str, str, bool]] = []
         for start in range(0, max(1, len(lines)), 4):
             end = min(len(lines), start + 8)
@@ -214,7 +270,6 @@ def _split_markdown_chunks(lines: list[str]) -> list[tuple[int, int, str, str, b
         if len(sec_text) <= 1200 or len(sec_lines) <= 16:
             chunks.append((h_start + 1, h_end, heading, sec_text, False))
         else:
-            # Oversized section (e.g. README/Global-Plan): window within the section carrying heading context
             for sub_start in range(h_start, h_end, 6):
                 sub_end = min(h_end, sub_start + 12)
                 sub_txt = "\n".join(lines[sub_start:sub_end]).strip()
@@ -223,101 +278,417 @@ def _split_markdown_chunks(lines: list[str]) -> list[tuple[int, int, str, str, b
     return chunks
 
 
-def search_docs(
-    query: str,
-    *,
-    corpus_version: str = "v0.7.0",
-    limit: int = 5,
-    project_root: Path | None = None,
-    kb_dir: Path | None = None,
-    enabled: bool = True,
-) -> list[DocSearchHit]:
-    """Search ONLY whitelisted specs, KB guides, and prompt guides (read-only, zero secrets/traces)."""
-    if not enabled or limit <= 0:
-        return []
-    q_tokens = _tokenize(query)
-    if not q_tokens:
-        return []
-    syn_tokens = _expand_query_synonyms(query, q_tokens)
+def _create_fts5_table(conn: sqlite3.Connection, table_name: str = "kb_fts") -> None:
+    conn.execute(
+        f"""
+        CREATE VIRTUAL TABLE IF NOT EXISTS {table_name} USING fts5(
+            doc_id UNINDEXED,
+            category_mode UNINDEXED,
+            title,
+            content,
+            search_tokens,
+            span UNINDEXED,
+            source_priority UNINDEXED,
+            is_community UNINDEXED,
+            revision UNINDEXED,
+            is_intro UNINDEXED,
+            tokenize='unicode61'
+        )
+        """
+    )
 
-    root = (project_root or PROJECT_ROOT).resolve()
-    scored_hits: list[tuple[tuple[float, int, int, int], DocSearchHit]] = []
+
+def _populate_local_markdown_fts(
+    conn: sqlite3.Connection,
+    *,
+    root: Path,
+    kb_dir: Path | None,
+    corpus_version: str,
+    exclude_doc_ids: set[str] | None = None,
+) -> None:
+    excluded = exclude_doc_ids or set()
+    rows: list[tuple[str, str, str, str, str, str, int, int, str, int]] = []
     for doc_id, path, is_kb, is_prompt in _collect_safe_doc_files(root, kb_dir=kb_dir):
+        if doc_id in excluded:
+            continue
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
         file_rev = f"{corpus_version}:{hashlib.sha256(text.encode('utf-8')).hexdigest()[:10]}"
+        cat_mode = _infer_category_mode(doc_id, is_kb, is_prompt)
+        src_prio = 1 if is_kb else 2
         lines = text.splitlines()
-
-        doc_candidates: list[tuple[tuple[float, int, int, int], str, DocSearchHit]] = []
         seen_spans: set[str] = set()
-
         for s_line, e_line, heading, chunk, is_intro in _split_markdown_chunks(lines):
-            c_tokens = _tokenize(chunk)
-            core_matched = q_tokens & c_tokens
-            syn_matched = syn_tokens & c_tokens
-            matched = core_matched | syn_matched
-            if not matched:
-                continue
-
-            overlap_weight = float(len(core_matched)) + 0.7 * float(len(syn_matched))
-            h_tokens = _tokenize(heading) if heading else set()
-            heading_hits = float(len(q_tokens & h_tokens)) + 0.7 * float(len(syn_tokens & h_tokens))
-            chunk_low = chunk.lower()
-            tf_hits = sum(chunk_low.count(tok) for tok in matched)
-
-            score = overlap_weight / (len(q_tokens) ** 0.5)
-            score += 0.6 * heading_hits
-            score += sum(1.0 for tok in core_matched if "." in tok or tok.startswith("cve-"))
-            score += min(0.8, 0.08 * float(tf_hits))
-            # Mild length normalization so bloated chunks do not crowd out crisp KB blocks
-            len_norm = 1.0 / (1.0 + 0.06 * max(0.0, (len(chunk) / 400.0) - 1.0))
-            score *= len_norm
-            if is_intro:
-                score *= 0.5
-            if is_kb:
-                score *= 1.5
-                if "cve_advisories" in doc_id.lower():
-                    score *= 1.35
-            elif is_prompt:
-                score *= 1.1
-
             span_str = f"L{s_line}-L{e_line}"
             if span_str in seen_spans:
                 continue
             seen_spans.add(span_str)
-            cap = 1200 if is_kb else 800
-            snippet = _extract_keyword_centered_snippet(
-                chunk, heading, matched, query, cap
-            )
-            rank_key = (round(score, 6), len(core_matched), tf_hits, 1 if is_kb else 0)
-            sec_key = heading if heading else span_str
-            doc_candidates.append(
+            rows.append(
                 (
-                    rank_key,
-                    sec_key,
-                    DocSearchHit(
-                        doc_id=doc_id,
-                        revision=file_rev,
-                        span=span_str,
-                        score=round(rank_key[0], 4),
-                        snippet=snippet,
-                    ),
+                    doc_id,
+                    cat_mode,
+                    heading,
+                    chunk,
+                    _tokens_to_fts_text(f"{heading} {chunk}"),
+                    span_str,
+                    src_prio,
+                    0,
+                    file_rev,
+                    1 if is_intro else 0,
                 )
             )
+    if rows:
+        conn.executemany(
+            "INSERT INTO kb_fts (doc_id, category_mode, title, content, search_tokens, span, "
+            "source_priority, is_community, revision, is_intro) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
 
-        doc_candidates.sort(key=lambda item: item[0], reverse=True)
-        selected_doc_hits: list[tuple[tuple[float, int, int, int], DocSearchHit]] = []
-        seen_section_keys: set[str] = set()
-        for rkey, sec_key, hit in doc_candidates:
-            if sec_key in seen_section_keys:
+
+def _populate_experience_fts(
+    conn: sqlite3.Connection,
+    *,
+    evolution_db_dir: Path,
+) -> bool:
+    exp_path = Path(evolution_db_dir) / "experiences.jsonl"
+    if not exp_path.is_file():
+        return False
+    rows: list[tuple[str, str, str, str, str, str, int, int, str, int]] = []
+    try:
+        raw_lines = exp_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    for line in raw_lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            rec = json.loads(stripped)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        cid = str(rec.get("challenge_id") or "exp")
+        card_id = str(rec.get("card_id") or cid)
+        domain = str(rec.get("domain") or "unknown")
+        solved = bool(rec.get("solved", False))
+        sigs = [str(x) for x in (rec.get("target_signatures") or []) if str(x).strip()]
+        tactics = [str(x) for x in (rec.get("effective_tactics") or []) if str(x).strip()]
+        dead_ends = [str(x) for x in (rec.get("dead_ends") or []) if str(x).strip()]
+        scripts = [str(x) for x in (rec.get("reusable_script_paths") or []) if str(x).strip()]
+        sig_pat = str(rec.get("signal_pattern") or "").strip()
+        if not tactics and not dead_ends:
+            continue
+        status_zh = "已解出" if solved else "未解出"
+        title = f"[{domain} | {status_zh}] {' '.join(sigs[:5])}".strip()
+        content_parts = [
+            f"有效策略: {'; '.join(tactics[:5]) or '无'}",
+            f"避坑死路: {'; '.join(dead_ends[:3]) or '无'}",
+        ]
+        if sig_pat:
+            content_parts.append(f"特征: {sig_pat}")
+        if scripts:
+            content_parts.append(f"可复用脚本: {', '.join(scripts[:3])}")
+        content = "\n".join(content_parts)
+        rows.append(
+            (
+                f"experience:{cid}",
+                "experience",
+                title,
+                content,
+                _tokens_to_fts_text(f"{domain} {' '.join(sigs)} {content}"),
+                f"EXP:{card_id}",
+                1 if solved else 2,
+                0,
+                str(rec.get("corpus_version") or "*"),
+                0,
+            )
+        )
+    if not rows:
+        return False
+    _create_fts5_table(conn, "experiences_fts")
+    conn.executemany(
+        "INSERT INTO experiences_fts (doc_id, category_mode, title, content, search_tokens, span, "
+        "source_priority, is_community, revision, is_intro) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        rows,
+    )
+    return True
+
+
+def _query_fts5_table(
+    conn: sqlite3.Connection,
+    table_name: str,
+    *,
+    fts_query: str,
+    mode: str,
+    query: str,
+    q_tokens: set[str],
+    syn_tokens: set[str],
+) -> list[tuple[tuple[float, int, int, int], str, DocSearchHit]]:
+    if not fts_query:
+        return []
+    cols_info = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+    col_names = {str(r[1]) for r in cols_info}
+    has_search_tokens = "search_tokens" in col_names
+    has_is_community = "is_community" in col_names
+    has_revision = "revision" in col_names
+    has_is_intro = "is_intro" in col_names
+
+    select_cols = [
+        "doc_id",
+        "category_mode",
+        "title",
+        "content",
+        "span",
+        "source_priority",
+        "is_community" if has_is_community else "0",
+        "revision" if has_revision else "'prebuilt'",
+        "is_intro" if has_is_intro else "0",
+        (
+            f"bm25({table_name}, 2.5, 1.0, 0.8)"
+            if has_search_tokens
+            else f"bm25({table_name})"
+        ),
+    ]
+    where_sql = f"{table_name} MATCH ?"
+    params: list[Any] = [fts_query]
+    if mode != "all":
+        where_sql += " AND category_mode = ?"
+        params.append(mode)
+
+    sql = f"SELECT {', '.join(select_cols)} FROM {table_name} WHERE {where_sql} ORDER BY 10 ASC LIMIT 120"
+    try:
+        raw_rows = conn.execute(sql, params).fetchall()
+    except sqlite3.OperationalError:
+        fallback_terms = [
+            f'"{_sanitize_fts_term(t)}"'
+            for t in re.findall(r"[a-zA-Z0-9]+|[\u4e00-\u9fff]+", query.lower())
+            if _sanitize_fts_term(t)
+        ]
+        if not fallback_terms:
+            return []
+        safe_fb = " OR ".join(fallback_terms[:8])
+        params[0] = safe_fb
+        try:
+            raw_rows = conn.execute(sql, params).fetchall()
+        except sqlite3.OperationalError:
+            return []
+
+    scored_by_doc: dict[str, list[tuple[tuple[float, int, int, int], str, DocSearchHit]]] = {}
+    for row in raw_rows:
+        doc_id = str(row[0] or "")
+        cat_mode = str(row[1] or "technique")
+        heading = str(row[2] or "")
+        chunk = str(row[3] or "")
+        span_str = str(row[4] or "L1-L1")
+        src_prio = int(row[5] if row[5] is not None else 2)
+        is_community = bool(int(row[6] or 0))
+        revision = str(row[7] or "prebuilt")
+        is_intro = bool(int(row[8] or 0))
+        bm25_raw = float(row[9] or 0.0)
+
+        c_tokens = _tokenize(f"{heading}\n{chunk}")
+        core_matched = q_tokens & c_tokens
+        syn_matched = syn_tokens & c_tokens
+        matched = core_matched | syn_matched
+        if not matched:
+            continue
+
+        bm25_mag = max(0.05, -bm25_raw)
+        overlap_weight = float(len(core_matched)) + 0.7 * float(len(syn_matched))
+        h_tokens = _tokenize(heading) if heading else set()
+        heading_hits = float(len(q_tokens & h_tokens)) + 0.7 * float(len(syn_tokens & h_tokens))
+        chunk_low = chunk.lower()
+        tf_hits = sum(chunk_low.count(tok) for tok in matched)
+
+        score = overlap_weight / (max(1, len(q_tokens)) ** 0.5)
+        score += 0.65 * heading_hits
+        score += min(1.5, 0.25 * bm25_mag)
+        score += sum(1.0 for tok in core_matched if "." in tok or tok.startswith("cve-"))
+        score += min(0.8, 0.08 * float(tf_hits))
+        len_norm = 1.0 / (1.0 + 0.06 * max(0.0, (len(chunk) / 400.0) - 1.0))
+        score *= len_norm
+
+        if is_intro:
+            score *= 0.5
+        if src_prio == 1 and not is_community:
+            score *= 2.1
+            if "cve_advisories" in doc_id.lower() or cat_mode == "advisory":
+                score *= 1.25
+        elif src_prio == 2 and not is_community:
+            if "prompts/" in doc_id:
+                score *= 1.15
+            elif cat_mode == "topic":
+                score *= 0.75
+        elif is_community:
+            score *= 1.1
+        if cat_mode == "experience":
+            score *= 1.35 if mode == "experience" else 1.05
+
+        cap = 1200 if (src_prio == 1 or is_community or cat_mode == "experience") else 800
+        if is_community:
+            inner_cap = max(120, cap - len(_COMMUNITY_PREFIX))
+            snippet_body = _extract_keyword_centered_snippet(chunk, heading, matched, query, inner_cap)
+            snippet = f"{_COMMUNITY_PREFIX}{snippet_body}"[:cap]
+        else:
+            snippet = _extract_keyword_centered_snippet(chunk, heading, matched, query, cap)
+
+        rank_key = (
+            round(score, 6),
+            len(core_matched),
+            tf_hits,
+            1 if (src_prio == 1 and not is_community) else 0,
+        )
+        sec_key = heading if heading else span_str
+        scored_by_doc.setdefault(doc_id, []).append(
+            (
+                rank_key,
+                sec_key,
+                DocSearchHit(
+                    doc_id=doc_id,
+                    revision=revision,
+                    span=span_str,
+                    score=round(rank_key[0], 4),
+                    snippet=snippet,
+                ),
+            )
+        )
+
+    out: list[tuple[tuple[float, int, int, int], str, DocSearchHit]] = []
+    for doc_id, cands in scored_by_doc.items():
+        cands.sort(key=lambda item: item[0], reverse=True)
+        seen_sec: set[str] = set()
+        picked = 0
+        for rkey, sec_key, hit in cands:
+            if sec_key in seen_sec:
                 continue
-            seen_section_keys.add(sec_key)
-            selected_doc_hits.append((rkey, hit))
-            if len(selected_doc_hits) >= 2:
+            seen_sec.add(sec_key)
+            out.append((rkey, sec_key, hit))
+            picked += 1
+            if picked >= 2:
                 break
-        scored_hits.extend(selected_doc_hits)
+    return out
 
-    scored_hits.sort(key=lambda item: item[0], reverse=True)
-    return [hit for _, hit in scored_hits[:limit]]
+
+def search_docs(
+    query: str,
+    *,
+    corpus_version: str = "v0.7.1",
+    limit: int = 5,
+    project_root: Path | None = None,
+    kb_dir: Path | None = None,
+    enabled: bool = True,
+    mode: CategoryMode = "all",
+    prebuilt_db_path: Path | None = None,
+    evolution_db_dir: Path | None = None,
+) -> list[DocSearchHit]:
+    """Search prebuilt SQLite FTS5 corpus, local KB/docs fallback, and isolated ExperienceMemory."""
+    if not enabled or limit <= 0:
+        return []
+    q_tokens = _tokenize(query)
+    if not q_tokens:
+        q_tokens = {
+            t
+            for t in (_sanitize_fts_term(x) for x in re.findall(r"[a-zA-Z0-9_]+|[\u4e00-\u9fff]+", query.lower()))
+            if t
+        }
+    if not q_tokens:
+        return []
+    syn_tokens = _expand_query_synonyms(query, q_tokens)
+    fts_query = _build_safe_fts5_query(query, q_tokens, syn_tokens)
+    if not fts_query:
+        return []
+
+    root = (project_root or PROJECT_ROOT).resolve()
+    resolved_kb = Path(kb_dir).resolve() if kb_dir else (root / "tihu_agent" / "kb").resolve()
+
+    cand_prebuilt: Path | None = None
+    if prebuilt_db_path is not None and Path(prebuilt_db_path).is_file():
+        cand_prebuilt = Path(prebuilt_db_path).resolve()
+    else:
+        for fname in ("prebuilt_kb.sqlite", "tihu_kb.sqlite"):
+            p = resolved_kb / fname
+            if p.is_file():
+                cand_prebuilt = p
+                break
+
+    all_candidates: list[tuple[tuple[float, int, int, int], str, DocSearchHit]] = []
+    prebuilt_doc_ids: set[str] = set()
+
+    # 1. Read-only prebuilt SQLite FTS5 corpus (authoritative + distilled community packs)
+    if mode != "experience" and cand_prebuilt is not None:
+        conn_ro: sqlite3.Connection | None = None
+        try:
+            conn_ro = sqlite3.connect(f"file:{cand_prebuilt.as_posix()}?mode=ro", uri=True)
+            all_candidates.extend(
+                _query_fts5_table(
+                    conn_ro,
+                    "kb_fts",
+                    fts_query=fts_query,
+                    mode=mode,
+                    query=query,
+                    q_tokens=q_tokens,
+                    syn_tokens=syn_tokens,
+                )
+            )
+            try:
+                prebuilt_doc_ids = {
+                    str(r[0]) for r in conn_ro.execute("SELECT DISTINCT doc_id FROM kb_fts").fetchall()
+                }
+            except sqlite3.OperationalError:
+                prebuilt_doc_ids = set()
+        except sqlite3.Error:
+            prebuilt_doc_ids = set()
+        finally:
+            if conn_ro is not None:
+                conn_ro.close()
+
+    # 2. Local markdown FTS5 index (for unit-test dirs, edited KB docs, or uncompiled files)
+    if mode != "experience":
+        local_conn = sqlite3.connect(":memory:")
+        try:
+            _create_fts5_table(local_conn, "kb_fts")
+            _populate_local_markdown_fts(
+                local_conn,
+                root=root,
+                kb_dir=kb_dir,
+                corpus_version=corpus_version,
+                exclude_doc_ids=prebuilt_doc_ids,
+            )
+            all_candidates.extend(
+                _query_fts5_table(
+                    local_conn,
+                    "kb_fts",
+                    fts_query=fts_query,
+                    mode=mode,
+                    query=query,
+                    q_tokens=q_tokens,
+                    syn_tokens=syn_tokens,
+                )
+            )
+        finally:
+            local_conn.close()
+
+    # 3. Runtime isolated EvolutionMemory FTS5 index (zero contamination of read-only corpus)
+    if mode in ("all", "experience") and evolution_db_dir is not None:
+        exp_conn = sqlite3.connect(":memory:")
+        try:
+            if _populate_experience_fts(exp_conn, evolution_db_dir=Path(evolution_db_dir)):
+                all_candidates.extend(
+                    _query_fts5_table(
+                        exp_conn,
+                        "experiences_fts",
+                        fts_query=fts_query,
+                        mode="all" if mode == "all" else "experience",
+                        query=query,
+                        q_tokens=q_tokens,
+                        syn_tokens=syn_tokens,
+                    )
+                )
+        finally:
+            exp_conn.close()
+
+    all_candidates.sort(key=lambda item: item[0], reverse=True)
+    return [hit for _, _, hit in all_candidates[:limit]]
