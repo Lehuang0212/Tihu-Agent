@@ -108,34 +108,39 @@ jobs:
           SIZE_BYTES=$(docker image inspect "tihu-agent:${IMAGE_TAG}" --format='{{.Size}}')
           echo "Uncompressed image size: ${SIZE_BYTES} bytes"
           test "${SIZE_BYTES}" -lt 2684354560
-          docker run --rm --entrypoint bash "tihu-agent:${IMAGE_TAG}" -ec '
-            ffuf -V
-            sqlmap --version
-            tesseract --version
-            nmap --version
-            smbclient --version
-            ldapsearch -VV || true
-            chisel --version || true
-            python -c "import impacket, ldap3, r2pipe; print(\"tools_ok\")"
-            r2 -v
-            r2 -N -L | grep -qi "ghidra"
-            r2 -N -q -c "pdg?" /bin/ls | grep -qi "pdg"
-            python -c '
-            import contextlib, sqlite3
-            from tihu_agent.evaluation.docs_index import search_docs
-            import PIL, pytesseract
-            with contextlib.closing(sqlite3.connect("file:tihu_agent/kb/prebuilt_kb.sqlite?mode=ro", uri=True)) as conn:
-                meta = dict(conn.execute("SELECT key, value FROM kb_meta").fetchall())
-            print("kb_meta=", meta.get("total_entries"), meta.get("mode_counts"))
-            h1 = search_docs("suid find", mode="payload")
-            h2 = search_docs("cve", mode="advisory")
-            h3 = search_docs("impacket", mode="payload")
-            h4 = search_docs("r2ghidra")
-            print("kb_hits=", len(h1), len(h2), len(h3), len(h4))
-            assert int(meta.get("total_entries", 0)) > 0
-            assert len(h1) >= 1 and len(h2) >= 1 and len(h3) >= 1 and len(h4) >= 1
-            '
-          '
+          docker run -i --rm --entrypoint bash "tihu-agent:${IMAGE_TAG}" -s <<'EOF'
+          set -euo pipefail
+          ffuf -V
+          sqlmap --version
+          tesseract --version
+          nmap --version
+          smbclient --version
+          ldapsearch -VV || true
+          chisel --version || true
+          python -c "import impacket, ldap3, r2pipe; print('tools_ok')"
+          r2 -v
+          r2 -N -q -c "Lc" /bin/ls 2>&1 | grep -qi "ghidra"
+          r2 -N -q -c "pdg?" /bin/ls 2>&1 | grep -qi "pdg"
+          PDG_OUT="$(r2 -N -q -c "s entry0; af; pdg" /bin/ls 2>&1)"
+          test -n "${PDG_OUT}"
+          ! printf '%s\n' "${PDG_OUT}" | grep -qi "invalid command\|unknown command\|no languages available"
+          python - <<'PY'
+          import contextlib, sqlite3
+          from tihu_agent.evaluation.docs_index import search_docs
+          import PIL, pytesseract
+
+          with contextlib.closing(sqlite3.connect("file:tihu_agent/kb/prebuilt_kb.sqlite?mode=ro", uri=True)) as conn:
+              meta = dict(conn.execute("SELECT key, value FROM kb_meta").fetchall())
+          print("kb_meta=", meta.get("total_entries"), meta.get("mode_counts"))
+          h1 = search_docs("suid find", mode="payload")
+          h2 = search_docs("cve", mode="advisory")
+          h3 = search_docs("impacket", mode="payload")
+          h4 = search_docs("r2ghidra")
+          print("kb_hits=", len(h1), len(h2), len(h3), len(h4))
+          assert int(meta.get("total_entries", 0)) > 0
+          assert len(h1) >= 1 and len(h2) >= 1 and len(h3) >= 1 and len(h4) >= 1
+          PY
+          EOF
           docker run --rm "tihu-agent:${IMAGE_TAG}" --mode cli --platform mock --offline-mock --max-cycles 3
 
       - name: Export tar.gz & upload to GitHub Release

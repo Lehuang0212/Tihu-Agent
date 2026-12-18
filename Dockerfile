@@ -4,6 +4,7 @@
 FROM --platform=linux/amd64 python:3.12-slim AS r2_builder
 
 ARG USE_CN_MIRROR=1
+ARG R2_VERSION=6.0.8
 
 RUN bash -c ' \
     set -euo pipefail; \
@@ -58,67 +59,67 @@ RUN bash -c ' \
         done; \
         return 1; \
     }; \
-    clone_with_fallback "https://github.com/radareorg/radare2.git" /tmp/radare2 --depth 1; \
+    clone_with_fallback "https://github.com/radareorg/radare2.git" /tmp/radare2 --depth 1 --branch "${R2_VERSION}"; \
     cd /tmp/radare2 && ./configure --prefix=/usr/local && make -j"$(nproc)" && make install && ldconfig; \
     cd / && rm -rf /tmp/radare2; \
     r2 -v \
 '
 
-# Step B: Install r2ghidra globally via r2pm (with source fallback) & sync into system /usr/local
+# Step B: Build & install pinned r2ghidra matching R2_VERSION directly into system /usr/local
 RUN bash -c ' \
     set -euo pipefail; \
-    R2PM_OK=0; \
-    if r2pm init && r2pm -U && r2pm -g -ci r2ghidra; then \
-        R2PM_OK=1; \
-        echo "[ok] r2ghidra installed via r2pm -g -ci"; \
+    export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig:/usr/local/lib/x86_64-linux-gnu/pkgconfig:${PKG_CONFIG_PATH:-}"; \
+    urls=("https://github.com/radareorg/r2ghidra.git"); \
+    if [ "${USE_CN_MIRROR}" = "1" ]; then \
+        urls=("https://ghfast.top/https://github.com/radareorg/r2ghidra.git" "https://gh-proxy.org/https://github.com/radareorg/r2ghidra.git" "https://github.com/radareorg/r2ghidra.git"); \
+    fi; \
+    CLONE_OK=0; \
+    for u in "${urls[@]}"; do \
+        rm -rf /tmp/r2ghidra; \
+        echo "Cloning r2ghidra (${R2_VERSION}) from $u"; \
+        if git clone --depth 1 --branch "${R2_VERSION}" --recursive --shallow-submodules "$u" /tmp/r2ghidra; then \
+            CLONE_OK=1; break; \
+        fi; \
+    done; \
+    test "${CLONE_OK}" = "1"; \
+    cd /tmp/r2ghidra; \
+    [ ! -x ./preconfigure ] || ./preconfigure; \
+    if [ -f ./configure ]; then \
+        ./configure --prefix=/usr/local && make -j"$(nproc)" && make install; \
+    elif [ -f meson.build ]; then \
+        meson setup build --prefix=/usr/local && ninja -C build -j"$(nproc)" && ninja -C build install; \
     else \
-        echo "[warn] r2pm -g -ci r2ghidra failed; falling back to source build"; \
+        cmake -B build -DCMAKE_INSTALL_PREFIX=/usr/local -DBUILD_CUTTER_PLUGIN=OFF . && cmake --build build -j"$(nproc)" && cmake --install build; \
     fi; \
-    if [ "$R2PM_OK" != "1" ]; then \
-        urls=("https://github.com/radareorg/r2ghidra.git"); \
-        if [ "${USE_CN_MIRROR}" = "1" ]; then \
-            urls=("https://ghfast.top/https://github.com/radareorg/r2ghidra.git" "https://gh-proxy.org/https://github.com/radareorg/r2ghidra.git" "https://github.com/radareorg/r2ghidra.git"); \
-        fi; \
-        for u in "${urls[@]}"; do \
-            rm -rf /tmp/r2ghidra; \
-            if git clone --depth 1 --recursive --shallow-submodules "$u" /tmp/r2ghidra; then break; fi; \
-        done; \
-        cd /tmp/r2ghidra; \
-        [ ! -x ./preconfigure ] || ./preconfigure; \
-        if [ -f ./configure ]; then \
-            ./configure --prefix=/usr/local && make -j"$(nproc)" && make install; \
-        elif [ -f meson.build ]; then \
-            meson setup build --prefix=/usr/local && ninja -C build -j"$(nproc)" && ninja -C build install; \
-        else \
-            cmake -B build -DCMAKE_INSTALL_PREFIX=/usr/local -DBUILD_CUTTER_PLUGIN=OFF . && cmake --build build -j"$(nproc)" && cmake --install build; \
-        fi; \
-        cd / && rm -rf /tmp/r2ghidra; \
-    fi; \
+    cd / && rm -rf /tmp/r2ghidra; \
     ldconfig; \
-    SYS_PLUGDIR="$(r2 -H R2_LIBR_PLUGINS 2>/dev/null || echo /usr/local/lib/radare2/last)"; \
-    echo "R2_LIBR_PLUGINS=${SYS_PLUGDIR}"; \
-    mkdir -p "$SYS_PLUGDIR" /usr/local/share/radare2/plugins; \
-    if [ -d /root/.local/share/radare2 ]; then \
-        echo "Syncing /root/.local/share/radare2 -> system radare2 paths..."; \
-        find /root/.local/share/radare2 -maxdepth 3; \
-        if [ -d /root/.local/share/radare2/plugins ]; then \
-            cp -af /root/.local/share/radare2/plugins/. "$SYS_PLUGDIR"/; \
-            cp -af /root/.local/share/radare2/plugins/. /usr/local/share/radare2/plugins/; \
-        fi; \
-        if [ -d /root/.local/share/radare2/r2ghidra_sleigh ]; then \
-            mkdir -p /usr/local/share/radare2/r2ghidra_sleigh; \
-            cp -af /root/.local/share/radare2/r2ghidra_sleigh/. /usr/local/share/radare2/r2ghidra_sleigh/; \
-        fi; \
+    SYS_PLUGDIR="$(readlink -f "$(r2 -H R2_LIBR_PLUGINS 2>/dev/null || echo /usr/local/lib/radare2/last)")"; \
+    echo "Resolved R2_LIBR_PLUGINS=${SYS_PLUGDIR}"; \
+    mkdir -p "$SYS_PLUGDIR" /usr/local/share/radare2/r2ghidra_sleigh; \
+    while IFS= read -r so; do \
+        [ -n "$so" ] || continue; \
+        if [ "$(dirname "$so")" != "$SYS_PLUGDIR" ]; then cp -af "$so" "$SYS_PLUGDIR"/; fi; \
+    done < <(find /usr/local /root/.local -type f -name "*ghidra*.so" 2>/dev/null || true); \
+    SLEIGH_SRC="$(find /usr/local /root/.local -type d -name "r2ghidra_sleigh" 2>/dev/null | grep -v "^/usr/local/share/radare2/r2ghidra_sleigh$" | head -n 1 || true)"; \
+    if [ -n "$SLEIGH_SRC" ] && [ -d "$SLEIGH_SRC" ]; then \
+        cp -af "$SLEIGH_SRC"/. /usr/local/share/radare2/r2ghidra_sleigh/; \
+        if [ "$SLEIGH_SRC" != "/usr/local/share/radare2/r2ghidra_sleigh" ]; then rm -rf "$SLEIGH_SRC"; fi; \
     fi; \
+    test -n "$(find /usr/local/share/radare2/r2ghidra_sleigh -name "*.sla" -o -name "*.ldefs" 2>/dev/null | head -n 1)"; \
+    ln -sfn /usr/local/share/radare2/r2ghidra_sleigh "$SYS_PLUGDIR/r2ghidra_sleigh"; \
     chmod -R a+rX /usr/local/lib/radare2 /usr/local/share/radare2; \
     rm -rf /root/.local/share/radare2; \
-    find /usr/local -maxdepth 4 \( -name "*ghidra*" -o -name "*sleigh*" \) || true; \
-    r2 -N -L | tee /tmp/r2_plugins.txt | grep -i ghidra || true; \
-    r2 -N -q -c "pdg?" /bin/ls 2>&1 | tee /tmp/pdg_check.txt; \
-    grep -qi "ghidra" /tmp/r2_plugins.txt; \
-    grep -qi "pdg" /tmp/pdg_check.txt; \
-    ! grep -qi "invalid command\|unknown command" /tmp/pdg_check.txt; \
-    rm -f /tmp/r2_plugins.txt /tmp/pdg_check.txt \
+    ldd "$SYS_PLUGDIR"/core_ghidra.so | tee /tmp/ghidra_ldd.txt; \
+    ! grep -qi "not found" /tmp/ghidra_ldd.txt; \
+    export SLEIGHHOME=/usr/local/share/radare2/r2ghidra_sleigh; \
+    r2 -N -q -c "Lc" /bin/ls 2>&1 | tee /tmp/r2_core_plugins.txt | grep -qi "ghidra"; \
+    r2 -N -q -c "pdg?" /bin/ls 2>&1 | tee /tmp/pdg_help.txt; \
+    grep -qi "pdg" /tmp/pdg_help.txt; \
+    ! grep -qi "invalid command\|unknown command" /tmp/pdg_help.txt; \
+    r2 -N -q -c "s entry0; af; pdg" /bin/ls 2>&1 | tee /tmp/pdg_real.txt; \
+    test -s /tmp/pdg_real.txt; \
+    ! grep -qi "invalid command\|unknown command\|no languages available\|r2ghidra.sleighhome" /tmp/pdg_real.txt; \
+    rm -f /tmp/ghidra_ldd.txt /tmp/r2_core_plugins.txt /tmp/pdg_help.txt /tmp/pdg_real.txt \
 '
 
 # Step C: Strip debug symbols, remove static archives, and stage /opt/r2-stage cleanly
@@ -142,6 +143,7 @@ RUN bash -c ' \
 FROM --platform=linux/amd64 python:3.12-slim
 
 ARG USE_CN_MIRROR=1
+ARG R2_VERSION=6.0.8
 ARG GIT_COMMIT=unknown
 ARG APP_VERSION=0.7.2
 
@@ -152,6 +154,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PWNLIB_NOTERM=1 \
+    SLEIGHHOME=/usr/local/share/radare2/r2ghidra_sleigh \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     TIHU_WORKSPACE_DIR=/app/workspace_data \
     TIHU_GIT_COMMIT=${GIT_COMMIT} \
@@ -288,12 +291,15 @@ RUN if [ ! -s tihu_agent/kb/prebuilt_kb.sqlite ]; then \
 USER tihu
 
 RUN r2 -v \
-    && python -c "import r2pipe; print('r2pipe_ok')" \
-    && r2 -N -L | grep -qi "ghidra" \
-    && r2 -N -q -c "pdg?" /bin/ls 2>&1 | tee /tmp/pdg_tihu.txt \
-    && grep -qi "pdg" /tmp/pdg_tihu.txt \
-    && ! grep -qi "invalid command\|unknown command" /tmp/pdg_tihu.txt \
-    && rm -f /tmp/pdg_tihu.txt
+    && r2 -N -q -c "Lc" /bin/ls 2>&1 | grep -qi "ghidra" \
+    && r2 -N -q -c "pdg?" /bin/ls 2>&1 | tee /tmp/pdg_tihu_help.txt \
+    && grep -qi "pdg" /tmp/pdg_tihu_help.txt \
+    && ! grep -qi "invalid command\|unknown command" /tmp/pdg_tihu_help.txt \
+    && r2 -N -q -c "s entry0; af; pdg" /bin/ls 2>&1 | tee /tmp/pdg_tihu_real.txt \
+    && test -s /tmp/pdg_tihu_real.txt \
+    && ! grep -qi "invalid command\|unknown command\|no languages available\|r2ghidra.sleighhome" /tmp/pdg_tihu_real.txt \
+    && python -c "import r2pipe; r=r2pipe.open('/bin/ls', flags=['-N','-q']); r.cmd('s entry0; af'); out=r.cmd('pdg'); r.quit(); low=(out or '').lower(); assert out and 'invalid command' not in low and 'no languages' not in low; print('r2pipe_pdg_ok', len(out))" \
+    && rm -f /tmp/pdg_tihu_help.txt /tmp/pdg_tihu_real.txt
 
 VOLUME ["/app/workspace_data"]
 
