@@ -147,6 +147,18 @@ class TestV072CiRagAndPolish(unittest.IsolatedAsyncioTestCase):
             wad_imp.parent.mkdir(parents=True)
             wad_imp.write_text("---\ndescription: PsExec via impacket\ncommand: impacket-psexec DOMAIN/user:pass@IP\n---\n", encoding="utf-8")
 
+            # PayloadsAllTheThings root README.md skipped, nested category README.md kept with folder context
+            pat_root_readme = sources / "PayloadsAllTheThings" / "README.md"
+            pat_root_readme.parent.mkdir(parents=True, exist_ok=True)
+            pat_root_readme.write_text("## Root Index\nUniqueTopReadmeSkippedMarker_333\n", encoding="utf-8")
+
+            pat_sqli_readme = sources / "PayloadsAllTheThings" / "SQL Injection" / "README.md"
+            pat_sqli_readme.parent.mkdir(parents=True, exist_ok=True)
+            pat_sqli_readme.write_text(
+                "## Time Based Blind\nVerify blind SQL injection via `SLEEP(5)` or `WAITFOR DELAY`.\n",
+                encoding="utf-8",
+            )
+
             # Test symlink escape (or simulate non-relative resolved target on restricted Windows hosts)
             escape_candidate = sources / "Des-CTF-Knowledge" / "techniques" / "symlink_escape.md"
             symlink_created = False
@@ -191,6 +203,23 @@ class TestV072CiRagAndPolish(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(search_docs("UniqueNestedTechniquesWPMarker_111", project_root=root, kb_dir=kb, prebuilt_db_path=out_db), [])
             self.assertEqual(search_docs("UniqueNestedTechniquesWPsMarker_222", project_root=root, kb_dir=kb, prebuilt_db_path=out_db), [])
             self.assertEqual(search_docs("UniqueOutsideSymlinkMarker_777", project_root=root, kb_dir=kb, prebuilt_db_path=out_db), [])
+            self.assertEqual(search_docs("UniqueTopReadmeSkippedMarker_333", project_root=root, kb_dir=kb, prebuilt_db_path=out_db), [])
+
+            # Nested PayloadsAllTheThings/<Category>/README.md keeps category name in title
+            sqli_hits = search_docs("SQL Injection SLEEP", project_root=root, kb_dir=kb, mode="payload", prebuilt_db_path=out_db)
+            self.assertTrue(sqli_hits)
+            conn_chk = sqlite3.connect(str(out_db))
+            try:
+                titles = [
+                    r[0]
+                    for r in conn_chk.execute(
+                        "SELECT title FROM kb_fts WHERE doc_id = ?",
+                        ("community/PayloadsAllTheThings/SQL Injection/README.md",),
+                    ).fetchall()
+                ]
+            finally:
+                conn_chk.close()
+            self.assertTrue(any("SQL Injection" in t for t in titles))
 
             # Payload mode hits GTFOBins (`suid find`) & WADComs (`impacket`)
             self.assertTrue(search_docs("suid find", project_root=root, kb_dir=kb, mode="payload", prebuilt_db_path=out_db))

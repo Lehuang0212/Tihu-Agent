@@ -34,7 +34,7 @@ jobs:
 
       - name: Fetch & build purified offline RAG SQLite KB
         run: |
-          set -uo pipefail
+          set -euo pipefail
           KB_SRC="/tmp/kb_sources"
           rm -rf "${KB_SRC}"
           mkdir -p "${KB_SRC}"
@@ -119,7 +119,21 @@ jobs:
             python -c "import impacket, ldap3, r2pipe; print(\"tools_ok\")"
             r2 -v
             r2 -N -q -c "pdg?" /bin/ls | grep -qi "pdg"
-            python -c "from tihu_agent.evaluation.docs_index import search_docs; import PIL, pytesseract; h1 = search_docs(\"suid find\", mode=\"payload\"); h2 = search_docs(\"cve\", mode=\"advisory\"); h3 = search_docs(\"impacket\", mode=\"payload\"); h4 = search_docs(\"r2ghidra\"); print(\"kb_hits=\", len(h1), len(h2), len(h3), len(h4)); assert len(h1) >= 1 and len(h2) >= 1 and len(h3) >= 1 and len(h4) >= 1"
+            python -c '
+            import contextlib, sqlite3
+            from tihu_agent.evaluation.docs_index import search_docs
+            import PIL, pytesseract
+            with contextlib.closing(sqlite3.connect("file:tihu_agent/kb/prebuilt_kb.sqlite?mode=ro", uri=True)) as conn:
+                meta = dict(conn.execute("SELECT key, value FROM kb_meta").fetchall())
+            print("kb_meta=", meta.get("total_entries"), meta.get("mode_counts"))
+            h1 = search_docs("suid find", mode="payload")
+            h2 = search_docs("cve", mode="advisory")
+            h3 = search_docs("impacket", mode="payload")
+            h4 = search_docs("r2ghidra")
+            print("kb_hits=", len(h1), len(h2), len(h3), len(h4))
+            assert int(meta.get("total_entries", 0)) > 0
+            assert len(h1) >= 1 and len(h2) >= 1 and len(h3) >= 1 and len(h4) >= 1
+            '
           '
           docker run --rm "tihu-agent:${IMAGE_TAG}" --mode cli --platform mock --offline-mock --max-cycles 3
 

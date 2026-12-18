@@ -243,7 +243,18 @@ def _extract_markdown_sections(
         if span in seen_spans:
             continue
         seen_spans.add(span)
-        title = heading or path.stem
+        if path.stem.lower() == "readme":
+            parent_name = path.parent.name.strip()
+            if heading:
+                title = (
+                    heading
+                    if (not parent_name or parent_name.lower() in heading.lower())
+                    else f"{parent_name}: {heading}"
+                )
+            else:
+                title = parent_name or path.stem
+        else:
+            title = heading or path.stem
         results.append((rel_doc_id, category_mode, title, cleaned, span))
     return results
 
@@ -442,7 +453,12 @@ def build_offline_kb(
                 continue
 
             if any(k in top_repo for k in ("payloadsallthethings", "hacktricks", "ctf-wiki")):
-                if suffix != ".md" or fpath.name.lower() in ("readme.md", "summary.md", "contributing.md"):
+                if suffix != ".md":
+                    continue
+                fname_low = fpath.name.lower()
+                if fname_low in ("summary.md", "contributing.md") or (
+                    fname_low == "readme.md" and len(rel.parts) <= 2
+                ):
                     continue
                 if "ctf-wiki" in top_repo and not any(
                     sec in parts_low for sec in ("pwn", "reverse", "crypto", "web", "misc", "docs")
