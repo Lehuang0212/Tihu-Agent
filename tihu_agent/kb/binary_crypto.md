@@ -20,8 +20,11 @@
 ## 静态→动态切换阈值与止损（static dynamic threshold stop-loss）
 静态分析 3~5 步仍无符号/字符串线索 → 转 `strace`/`ltrace` 动态观察系统调用与库调用；同一校验函数逆向 2 步无进展 → `rule_out` 当前猜想换入口（如从 check 函数转向输入解析）。同一报错连续 2 次立即终止该 exploit 路线；单函数深析外包 `run_subagent`（含 binary_inspect/python_exec/code_inspect）。
 
-## 密码类题型速查（crypto quick reference）
+## 密码类题型速查（crypto quick reference rsa aes hash extension prng lcg）
 常见题型：对称加密已知明文推密钥（AES/XOR 复用）、RSA 小 e/共模/p 与 q 相邻（`pycryptodome` + `z3` 求解）、哈希长度扩展、PRNG 种子可预测（恢复种子重放）、编码嵌套（base64/hex/rot 多层解包）。一律 `python_exec` 脚本化并 `save_name` 复用；验证输出格式符合 Flag 规律后再 `submit_flag`。
 
 ## Tsecbench v1 高频 Crypto 算法快速识别与脚本模板索引（crypto identification RSA AES LCG z3）
 按「识别信号 → 最小脚本入口（`python_exec`，`save_name` 存模板）」索引；通用脚手架见「密码类题型速查」「算法逆向与 z3 约束求解」节，不重复展开。RSA：① e=3 且明文低熵 → 直接开立方（无填充时 `gmpy2.iroot(c,3)`，需模数修正枚举 k·N）；② 共模（同 N 不同 e、gcd(e1,e2)=1）→ 扩展欧几里得合并指数；③ d 过小（e 大、N 与 e 差悬殊）→ Wiener 连分数逼近；④ 分解：先试 yafu/factordb 本地缓存，p−1 光滑用 Pollard p−1（B1 从 1e4 起步翻倍）。**位数上限：N≤2048 bit 且结构特殊才本地分解；随机 2048+ bit 一律弃分解路线转参数缺陷**，超限即 `rule_out`。AES：ECB 且明文可控行首 → 字节逐位爆破（每轮补 15 字节对齐比较密文前缀）；CBC 可控 IV/前块 → Bit-Flipping 翻转目标位；有 Padding 报错区分（padding error vs MAC error）→ Padding Oracle（256 候选/字节，本地无延迟可直接全跑）。PRNG/LCG：输出截断低位、状态可线性反推 → 用连续 3+ 输出列方程组直接上 `z3-solver` 求 a/c/m/种子（未知模数时列模数方程一并求）；Python `random` 用 MT19937 状态还原（624 个 32 位输出后 `random.setstate` 重放）。判定条件：输出间存在线性关系选 LCG+z3，纯随机无关联 → 回退逆向二进制找种子来源。
+
+## 栈溢出与格式化字符串速查（ret2libc format string heap basics pwntools tcache）
+三件套检查顺序承接 checksec 选路，全部 `python_exec` + pwntools（`save_name` 复用）。**Ret2libc**：cyclic 定偏移后 ROP 泄 libc——`p64(pop_rdi)+p64(elf.got['puts'])+p64(elf.plt['puts'])+p64(main)` 收 puts 真实地址 → 按已知 libc 文件算 `base=leak-lib.symbols['puts']`，无 libc 文件先 `binary_inspect strings` 找 `GNU C Library` 版本字符串再匹配常见偏移；二次 payload `system("/bin/sh")`（`binsh=next(lib.search(b'/bin/sh'))`）。**格式化字符串**：先 `%n$p` 连环测（6 起逐个试）定位第几个格式化参数指向栈——泄漏 canary（偏移固定如 `%13$p`）、libc（`%15$p` 级别找 `libc_start_main+xx` 低字节）、PIE 基址；任意写用 `%hn`/`%n` 按 p32(addr)+padding 计数式写 GOT，pwntools `fmtstr_payload(off,{got_puts:plt_system})` 一次成型（32/64 位注意 `off` 参数）。**堆基础**：tcache poisoning——UAF/double free 后 `free` 两次同 chunk，改 tcache fd 指向 `__malloc_hook`/GOT/stack，连续两次 `malloc` 第二次拿任意写；先确认 tcache 后 2.26 版本走 fastbin/unsorted（leak unsorted main_arena 定 libc）。验证顺序：本地 `process()` 稳定复现 → 再换 `remote(host,port)`；同一路线连续 2 次崩栈即 `rule_out` 换选路。

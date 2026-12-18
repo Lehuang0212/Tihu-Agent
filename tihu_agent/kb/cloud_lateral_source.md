@@ -34,5 +34,8 @@ Pod 内部：`env | grep KUBERNETES`，读 `/var/run/secrets/kubernetes.io/servi
 ## 内网/AD 多 Flag 推进检查点（pivot checkpoint lsass ntds gpp delegation）
 拿下一台宿主机/首个服务 Flag 后，立即按固定顺序推进而非空转：① 凭据直取（`impacket-secretsdump` 拉 SAM/NTDS.dit，Windows 用 `procdump`/`comsvcs MiniDump` 抓 lsass，`grep -r -i "pass\|pwd\|secret"`）→ ② 配置与历史（`.bash_history`、`web.config`、`application.properties`、GPP `Groups.xml`、K8s sa token）→ ③ 本地数据库（`mysql -N -e "select user,authentication_string from mysql.user"`、postgres `\du`、sqlite `.dump`）→ ④ 域内委派/GPP 凭据 → 用新凭据对下一跳与 DC 复测（同密码跨主机是常态）。每步落 `fact`，每收一 Flag `query_ledger(section="flags")` 比对防重复提交；同机三步无新凭据即记 `rule_out` 本机打法，转向下一 TargetNode，严禁在单台已拿 Flag 机器上空转。
 
-## 防御规避与多 Flag 推进（evasion multi-flag）
+## 防御规避与多 Flag 推进（evasion multi flag payload encoding anti detection）
 规避：`python_exec` 循环加 `sleep` 降噪、小批量乱序；payload URL/base64/hex 编码、命令拆写（`l\s -la`）；只用现场工具（curl/python3/ssh）少上传；持久化仅限范围内（authorized_keys/cron）。多 Flag：每个已破主机/服务/云凭据立独立 `TargetNode`，拿旗标 `exploited` 后立即从新发现凭据推导下一跳；节点几轮攻不下 `rule_out` 当前打法换角度，先走别的回头再战。
+
+## 内网端口指纹与服务路由（port fingerprint winrm 5985 rdp 3389 mssql 1433 mysql 3306 redis 6379 8443 tomcat）
+内网扫到端口先按指纹定打法再动手，全部非交互短超时（curl/`python_exec` socket `--max-time 5`）。5985 WinRM：`python_exec` 验证头 `POST /wsman` SOAP 返回 `w:MustUnderstand` 或空 → impacket 无 winrm 时改用已有凭据试 `crackmapexec winrm` 不可用则记端口+凭据待 AD 节复测；3389 RDP：Banner `\x03\x00\x00\x0b\x06\xd0\x00\x00\x124\x00`（socket recv 首 9 字节）→ 只留待 xfreerdp 风险路线，凭证复用优先（`impacket` 系不覆盖 RDP）。1433 MSSQL：socket 发 `\x12\x01\x00\x34\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00` 探针收回应即 MSSQL → `impacket-mssqlclient sa:<pass>@<ip>`（凭据来自配置挖掘）；3306 MySQL：连接包第 5 字节起有 version 字符串 `5.7.x`/`8.0.x` → `mysql -h` 客户端直连弱口令。6379 Redis：`PING`→`+PONG` 未授权即打 Gopher 链（见嵌套 SSRF 节）；有 `NOAUTH` 则从配置挖 `requirepass`。8443 Tomcat/管理面：`curl -sk https://ip:8443` 看 `Apache Tomcat` 页面 → 按 cve_advisories Tomcat 节打 manager 弱口令或部署；8443 也常见 WAF/面板（`/api`）。445/88/389/135 走 AD 节流程；本节所有命中均登记 `TargetNode` 并记录指纹 byte/报错原文为 `fact`。

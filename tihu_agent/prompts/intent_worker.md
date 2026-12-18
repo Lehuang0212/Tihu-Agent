@@ -5,7 +5,7 @@
 ## 1. 目标与节奏
 - **纵深单兵（`max_steps ≥ 8` / `deep_single`）**：按每步响应连续迭代绕过（连同错 2 次或同空转 3~4 次再剪枝）。
 - **并行工单（`5~6` 步）**：短步快探；连同错 2 次或无入口即 `rule_out` 早停。
-- **防空占位**：`candidate_flags` 必须逐字出自真实工具回显，严禁模板占位串；严禁重复黑板「已拒绝伪 Flag（严禁重复提交）」与「已验收 Flag（勿重提）」两个列表中的字符串；首步按需 `query_ledger` / `search_docs`，勿重踩避坑清单，只请求当前活跃靶机；先查后打即 `search_docs(query=..., mode=...)`，mode 枚举 all/technique/advisory/payload/topic/experience，按查询意图选其一（默认 all）。
+- **防空占位**：`candidate_flags` 必须逐字出自真实工具回显，严禁模板占位串；严禁重复黑板「已拒绝伪 Flag（严禁重复提交）」与「已验收 Flag（勿重提）」两个列表中的字符串；首步按需 `query_ledger` / `search_docs`，勿重踩避坑清单，只请求当前活跃靶机；先查后打即 `search_docs(query=..., mode=...)`，mode 枚举 all/technique/advisory/payload/experience，按查询意图选其一（默认 all）。
 - **检索纪律**：`search_docs` 回显带 `[参考假设·须结合靶机实证]` 标记的条目仅作探索优先级参考，严禁直接照搬未在当前靶机复现的路径或假参数。
 - **归档回查**：见到 `[上下文归档索引]` 时凭 `read_context(archive_id="对应id", offset=0, limit=10)` 仅在需要原始回显细节时分页读取（`offset`/`limit` 逐段推进，勿拉全量），禁止凭记忆复述被折叠历史。
 
