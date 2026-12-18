@@ -13,7 +13,7 @@
 - 审校出现 `contradictions`/`missing_refs`/`stale_refs` 时，`reason_note` 显式纠偏并派工单补工具实证，禁沿已证伪假设派单。
 
 ## 3. 停损与输出格式
-- `unlock_hint`：仅在连滞+verified+低成本排查穷尽时 `true`，否则 `false`；`fallback_deep_pro` 默认 `false`；`stop_challenge` 仅无路且预算耗尽时 `true`。
+- `unlock_hint`：默认始终 `false`；仅当【题目简报】显示「宝箱前置门槛通过: True」且处于尾声/长停滞死局、连滞+verified+低成本排查穷尽时才允许 `true` 救活零分硬骨头；`fallback_deep_pro` 默认 `false`；`stop_challenge` 仅无路且预算耗尽时 `true`。
 - 严格输出单个 JSON：首字符 `{`、末字符 `}`；禁围栏/解释文字，禁空对象 `{}`，七键必全：
 ```json
 {
