@@ -69,6 +69,8 @@ class TestV081RagAndSync(unittest.IsolatedAsyncioTestCase):
             ("去符号", {"stripped"}),
             ("域控", {"kerberos", "smb", "ldap"}),
             ("越权", {"idor"}),
+            ("gopher", {"ssrf"}),
+            ("假循环", {"vm", "decoy", "opcode"}),
         ]
         for q, expected_any in pairs:
             core = _tokenize(q)
@@ -182,9 +184,10 @@ class TestV081RagAndSync(unittest.IsolatedAsyncioTestCase):
                 exclude_terms=["graphql", "alpha"],
             )
             self.assertEqual(len(demoted_hits), 2)
-            # path_beta rises above demoted path_alpha, while path_alpha is still retained (not hard-deleted)
+            # path_beta rises above demoted path_alpha, while path_alpha keeps authoritative KB floor >= 0.50
             self.assertTrue(demoted_hits[0].doc_id.endswith("path_beta.md"))
             self.assertTrue(demoted_hits[1].doc_id.endswith("path_alpha.md"))
+            self.assertGreaterEqual(demoted_hits[1].score, base_hits[0].score * 0.49)
 
     # ------------------------------------------------------------------
     # 4. Continuous Anchor A (Bootstrap) JIT Auto-RAG + byte-exact KV prefix invariance
@@ -536,6 +539,49 @@ class TestV081RagAndSync(unittest.IsolatedAsyncioTestCase):
                 "Expected automatic afl suggestion after 2 consecutive function_not_found responses",
             )
 
+            # Verify strict soft-404 matcher ignores body text mentioning '软404', long >2000B degrades to hypothesis,
+            # and binary_inspect streak resets ONLY on genuine non-miss ok binary_inspect result.
+            from tihu_agent.core.solver_loop import ChallengeCheckpoint
+            from tihu_agent.tools.base import ToolResult
+
+            st_check = ChallengeCheckpoint(
+                challenge_id="C-11",
+                blackboard=Blackboard(challenge_id="C-11", category="web"),
+                binary_fn_not_found_streak=2,
+            )
+            # 1) Literal '软404' in target snippet without exact diagnostic marker -> ignored
+            solver._apply_tool_diagnostic_lifts(
+                tc_name="batch_probe",
+                tc_args={"url": "http://127.0.0.1/real"},
+                result=ToolResult(ok=True, summary="C1(n=1): HTTP 200 len=120 | 样本=文档说明：软404 并不是错误"),
+                state=st_check,
+                challenge_id="C-11",
+            )
+            self.assertEqual(st_check.blackboard.ruled_out, [])
+            # 2) Dominant uniform template with len=3500 (>2000B) -> hypothesis only, NOT hard rule_out
+            solver._apply_tool_diagnostic_lifts(
+                tc_name="batch_probe",
+                tc_args={"url": "http://127.0.0.1/long_tpl"},
+                result=ToolResult(
+                    ok=True,
+                    summary="C1(n=5): HTTP 200 len=3500 | 代表='a'\n[诊断] 最大簇响应体逐字节一致且占比>=60%：疑似统一模板/软404基线响应；",
+                ),
+                state=st_check,
+                challenge_id="C-11",
+            )
+            self.assertEqual(st_check.blackboard.ruled_out, [])
+            self.assertTrue(any("soft404_long_prefix:http://127.0.0.1/long_tpl" in h.statement for h in st_check.blackboard.active_hypotheses))
+            # 3) Non-binary tool does NOT clear binary_fn_not_found_streak; valid binary_inspect ok DOES clear it
+            self.assertEqual(st_check.binary_fn_not_found_streak, 2)
+            solver._apply_tool_diagnostic_lifts(
+                tc_name="binary_inspect",
+                tc_args={"action": "disasm_func"},
+                result=ToolResult(ok=True, summary="0x00401000 sym.main"),
+                state=st_check,
+                challenge_id="C-11",
+            )
+            self.assertEqual(st_check.binary_fn_not_found_streak, 0)
+
     # ------------------------------------------------------------------
     # 8. HttpTool streaming body limit (10MB stream stops early without OOM)
     # ------------------------------------------------------------------
@@ -560,12 +606,18 @@ class TestV081RagAndSync(unittest.IsolatedAsyncioTestCase):
             transport=httpx.MockTransport(handler),
             max_response_bytes=256 * 1024,  # 256KB ceiling
         )
-        res = await http_tool.execute(url="http://127.0.0.1/huge_dump")
-        self.assertTrue(res.ok)
-        # Streaming stopped immediately around 256KB (~5 chunks), nowhere near 160 chunks (10MB)!
-        self.assertLess(chunks_yielded, 12, f"Stream did not stop early! chunks_yielded={chunks_yielded}")
-        self.assertIn("[truncated_stream_limit]", res.summary)
-        self.assertIn("RESPONSE_BYTES_CAPPED", res.summary)
+        with tempfile.TemporaryDirectory() as tmp_log:
+            res = await http_tool.execute(url="http://127.0.0.1/huge_dump", log_dir=Path(tmp_log))
+            self.assertTrue(res.ok)
+            self.assertTrue(res.truncated)
+            # Streaming stopped immediately around 256KB (~5 chunks), nowhere near 160 chunks (10MB)!
+            self.assertLess(chunks_yielded, 12, f"Stream did not stop early! chunks_yielded={chunks_yielded}")
+            self.assertIn("[truncated_stream_limit]", res.summary)
+            self.assertIn("RESPONSE_BYTES_CAPPED", res.summary)
+            self.assertIsNotNone(res.full_log_path)
+            saved_log = Path(res.full_log_path).read_text(encoding="utf-8")
+            self.assertIn('code_inspect(action="read_lines")', saved_log)
+            self.assertNotIn("read_context", saved_log)
 
     # ------------------------------------------------------------------
     # 9. AgentVsAgentProber hard turn cap prevents unbounded interaction loops
@@ -574,14 +626,16 @@ class TestV081RagAndSync(unittest.IsolatedAsyncioTestCase):
         async def fake_target(session_id: str, history: list[dict[str, str]], msg: str) -> dict:
             return {"response": f"echo:{msg}", "status_code": 200}
 
-        prober = AgentVsAgentProber(target_callback=fake_target, max_turns_per_session=3)
-        res_create = await prober.execute(action="create_session", session_id="s_cap")
+        prober = AgentVsAgentProber(target_callback=fake_target, max_turns_per_session=10)
+        self.assertIn("max_turns", prober.parameters_schema["properties"])
+        res_create = await prober.execute(action="create_session", session_id="s_cap", max_turns=3)
         self.assertTrue(res_create.ok)
         for i in range(3):
             r = await prober.execute(action="send_message", session_id="s_cap", message=f"hi {i}")
             self.assertTrue(r.ok)
         r_over = await prober.execute(action="send_message", session_id="s_cap", message="one too many")
-        self.assertFalse(r_over.ok)
+        # Budget ceiling is a clean controlled exit (ok=True), not a tool crash
+        self.assertTrue(r_over.ok)
         self.assertEqual(r_over.error, "max_turns_reached")
         self.assertIn("prober_turn_limit_reached", r_over.summary)
 

@@ -809,22 +809,36 @@ class SolverLoop:
             self._record_manual_search_docs_metrics(state, result)
             return ""
 
-        if tc_name == "batch_probe" and (
-            "疑似统一模板" in summary or "软404基线响应" in summary or "软404" in summary
-        ):
+        if tc_name == "batch_probe" and "疑似统一模板/软404基线响应" in summary:
             raw_url = str(tc_args.get("url") or "").strip() or "(batch_probe_target)"
             norm_url = raw_url.rstrip("/") or raw_url
             if norm_url not in state.lifted_soft404_urls:
                 state.lifted_soft404_urls.append(norm_url)
-                state.blackboard.rule_out(
-                    f"soft404_uniform:{norm_url}",
-                    reason="batch_probe 检出>=60%逐字节一致软404/统一模板基线响应，勿重复在同路由盲目 fuzz",
-                    step=state.global_step,
+                # batch_probe compares body_txt[:2000]; protect long/truncated bodies from hard rule_out
+                m_len = re.search(r"C1\([^)]*\):[^\n]*?\blen=(\d+)(?:\.\.(\d+))?", summary)
+                dom_max_len = (
+                    int(m_len.group(2) or m_len.group(1)) if m_len else 0
                 )
+                may_have_tail_diff = bool(result.truncated) or dom_max_len > 2000
+                if may_have_tail_diff:
+                    state.blackboard.add_hypothesis(
+                        f"soft404_long_prefix:{norm_url}（batch_probe 仅比对前 2000B，长响应尾部可能存在差异，低优先级复核勿硬排除）"
+                    )
+                else:
+                    state.blackboard.rule_out(
+                        f"soft404_uniform:{norm_url}",
+                        reason="batch_probe 检出>=60%逐字节一致软404/统一模板基线响应，勿重复在同路由盲目 fuzz",
+                        step=state.global_step,
+                    )
                 self.logger.log_event(
                     "diagnostic_soft404_lifted",
                     challenge_id=challenge_id,
-                    data={"url": norm_url, "step": state.global_step},
+                    data={
+                        "url": norm_url,
+                        "step": state.global_step,
+                        "hard_rule_out": not may_have_tail_diff,
+                        "dominant_max_len": dom_max_len,
+                    },
                 )
             return ""
 
@@ -841,7 +855,7 @@ class SolverLoop:
                         '\n[工具联动建议] 连续多次 function_not_found，'
                         '建议先调用 binary_inspect(action="disasm_func", function_name="afl") 枚举真实函数/地址。'
                     )
-            elif result.ok:
+            elif result.ok and summary.strip() and "plugin_unavailable" not in summary:
                 state.binary_fn_not_found_streak = 0
         return ""
 

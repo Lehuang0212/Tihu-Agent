@@ -218,6 +218,7 @@ class AgentVsAgentProber(BaseTool):
             "history_field": {"type": "string", "description": "History key ('' or null to omit)."},
             "follow_redirects": {"type": "boolean", "description": "Follow HTTP redirects (default false)."},
             "message": {"type": "string", "description": "Message text to send."},
+            "max_turns": {"type": "integer", "description": "Optional hard turn cap for create_session (default 40)."},
             "timeout_sec": {"type": "number", "description": "Timeout sec (0.1-120)."},
         },
         "required": ["action"],
@@ -680,7 +681,7 @@ class AgentVsAgentProber(BaseTool):
 
             if session.total_turns_sent >= session.max_turns:
                 return ToolResult(
-                    ok=False,
+                    ok=True,
                     summary=(
                         f"[prober_turn_limit_reached] Session '{session_id}' reached hard turn cap "
                         f"({session.total_turns_sent}/{session.max_turns}). "

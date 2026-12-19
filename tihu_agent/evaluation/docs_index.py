@@ -47,7 +47,7 @@ _SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
     ("race", "竞态", "并发竞争", "toctou"),
     ("prompt", "提示注入", "越狱"),
     ("injection", "注入"),
-    ("ssrf", "服务端请求伪造", "内网探测"),
+    ("ssrf", "服务端请求伪造", "内网探测", "gopher"),
     ("deserialization", "deserialize", "反序列化"),
     ("idor", "越权", "水平越权", "垂直越权", "bola", "权限绕过"),
     ("jwt", "令牌", "token", "jwks", "jku"),
@@ -64,7 +64,7 @@ _SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
     ("golang", "go语言", "gopclntab", "pclntab"),
     ("stripped", "去符号", "无符号"),
     ("decompile", "反编译", "r2ghidra", "pdg", "ghidra"),
-    ("vm", "虚拟机", "字节码", "opcode"),
+    ("vm", "虚拟机", "字节码", "opcode", "decoy", "fake loop", "假循环"),
     ("pwn", "栈溢出", "堆溢出", "rop", "buffer overflow"),
     # Lateral / Cloud / Multi-stage
     ("pivot", "跳板", "内网穿透", "横向", "横移"),
@@ -597,11 +597,14 @@ def _query_fts5_table(
             score *= 1.1
         if cat_mode == "experience":
             score *= 1.35 if mode == "experience" else 1.05
-        # Corrective RAG soft dead-end demotion (never hard-deletes sole clues)
+        # Corrective RAG soft dead-end demotion (never hard-deletes sole clues; authoritative KB floor >= 0.50)
         if excl_toks:
             excl_overlap = len(excl_toks & c_tokens)
             if excl_overlap > 0:
-                score *= max(0.20, 0.50 ** min(3, excl_overlap))
+                is_auth_kb = src_prio == 1 and not is_community
+                floor_mult = 0.50 if is_auth_kb else 0.20
+                step_mult = 0.72 if is_auth_kb else 0.50
+                score *= max(floor_mult, step_mult ** min(3, excl_overlap))
 
         cap = 1200 if (src_prio == 1 or is_community or cat_mode == "experience") else 800
         if is_community:

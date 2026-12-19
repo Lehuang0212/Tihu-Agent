@@ -396,7 +396,8 @@ class HttpTool(BaseTool):
             cap_header_tag = f", [truncated_stream_limit] [RESPONSE_BYTES_CAPPED >{self.max_response_bytes}]"
             body_text += (
                 f"\n... [truncated_stream_limit] [RESPONSE_BYTES_CAPPED >{self.max_response_bytes}]\n"
-                "[诊断] 大响应按字节上限截断，非工具崩溃；完整响应在 full_log_path（用 read_context 读取），"
+                "[诊断] 大响应已按字节上限流式截断，非工具崩溃；full_log_path 仅保存了已读入的 "
+                'max_response_bytes 截断前缀日志（用 code_inspect(action="read_lines") 读取），'
                 "或改用更精确路径/参数缩小响应后重试 http_client。"
             )
         session_tag = f"Session: {session_name}\n" if session_name else ""
@@ -419,5 +420,5 @@ class HttpTool(BaseTool):
             ok=True,
             summary=summary,
             full_log_path=full_log_path,
-            truncated=truncated,
+            truncated=bool(truncated or bytes_capped),
         )
