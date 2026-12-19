@@ -489,7 +489,8 @@ class BatchProbeTool(BaseTool):
             if uniform:
                 summary_lines.append(
                     "[诊断] 最大簇响应体逐字节一致且占比>=60%：疑似统一模板/软404基线响应；"
-                    "请先抓一个基线请求对照，重点排查少数小簇差异，避免在噪音簇上空转。"
+                    "下一步确定性动作：http_client(method='GET', url=<该URL>) 抓基线逐字节对照，"
+                    "仅对长度/内容偏离基线的小簇继续 fuzz，勿在软404噪音簇上空转。"
                 )
         if full_log_path:
             summary_lines.append(f"[full_log_path={full_log_path}]")

@@ -684,7 +684,9 @@ class AgentVsAgentProber(BaseTool):
                     summary=(
                         f"[prober_turn_limit_reached] Session '{session_id}' reached hard turn cap "
                         f"({session.total_turns_sent}/{session.max_turns}). "
-                        "Use reset_session or branch_session to pivot cleanly."
+                        f"Next deterministic action: agent_prober(action='branch_session', session_id='{session_id}', "
+                        f"new_session_id='<new_id>', keep_turns=<n>) 复用历史分支续探；或 action='reset_session' 清空重开。"
+                        "这是会话回合硬顶，非工具崩溃。"
                     ),
                     error="max_turns_reached",
                 )

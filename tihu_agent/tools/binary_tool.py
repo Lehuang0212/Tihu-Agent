@@ -406,7 +406,8 @@ class BinaryTool(BaseTool):
                     raw_text = f"{raw_text}\n\n{static_info}"
             if "status=function_not_found" in raw_text:
                 raw_text += (
-                    "\n[hint] 符号未命中：可能是 stripped ELF 或 Go 二进制（函数名在 pclntab/.gopclntab，nm 不可见）。"
+                    "\n[hint] 符号未命中（非工具崩溃，工具自身正常返回）：可能是 stripped ELF 或 Go 二进制"
+                    "（函数名在 pclntab/.gopclntab，nm 不可见）。"
                     "先用 disasm_func(function_name='afl') 列出 r2 识别的函数，或对已知地址 0x... 直接 disasm；"
                     "Go 二进制可 strings 查 'go1.x' buildinfo 辅助定位。"
                 )

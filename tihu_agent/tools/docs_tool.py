@@ -24,11 +24,11 @@ class DocsSearchTool(BaseTool):
         "type": "object",
         "properties": {
             "query": {"type": "string", "description": "Keywords (e.g. 'CVE-2024-38816', 'sqli blind', 'ffuf')."},
-            "limit": {"type": "integer", "description": "Max hits (1-8, default 4)."},
+            "limit": {"type": "integer", "description": "Max hits (1-8, default 4; values out of range are clamped)."},
             "mode": {
                 "type": "string",
                 "enum": ["all", "technique", "advisory", "payload", "experience"],
-                "description": "Category filter (default 'all').",
+                "description": "Category filter (default 'all'; invalid values fall back to 'all').",
             },
             "exclude_terms": {
                 "type": "array",

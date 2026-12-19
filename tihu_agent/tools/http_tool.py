@@ -394,7 +394,11 @@ class HttpTool(BaseTool):
         cap_header_tag = ""
         if bytes_capped:
             cap_header_tag = f", [truncated_stream_limit] [RESPONSE_BYTES_CAPPED >{self.max_response_bytes}]"
-            body_text += f"\n... [truncated_stream_limit] [RESPONSE_BYTES_CAPPED >{self.max_response_bytes}]"
+            body_text += (
+                f"\n... [truncated_stream_limit] [RESPONSE_BYTES_CAPPED >{self.max_response_bytes}]\n"
+                "[诊断] 大响应按字节上限截断，非工具崩溃；完整响应在 full_log_path（用 read_context 读取），"
+                "或改用更精确路径/参数缩小响应后重试 http_client。"
+            )
         session_tag = f"Session: {session_name}\n" if session_name else ""
         formatted = (
             f"HTTP {status_code} {reason_phrase}\n"
