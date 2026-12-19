@@ -1,4 +1,4 @@
-"""Read-only SQLite FTS5 + BM25 documentation, KB, and Experience search engine (v0.7.2)."""
+"""Read-only SQLite FTS5 + BM25 documentation, KB, and Experience search engine (v0.8.0)."""
 
 from __future__ import annotations
 
@@ -674,7 +674,7 @@ def _get_missing_local_rows_cached(
 def search_docs(
     query: str,
     *,
-    corpus_version: str = "v0.7.2",
+    corpus_version: str = "v0.8.0",
     limit: int = 5,
     project_root: Path | None = None,
     kb_dir: Path | None = None,

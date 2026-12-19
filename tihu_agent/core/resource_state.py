@@ -88,6 +88,12 @@ class RunManifest(BaseModel):
     record_complete: bool = False
     last_event_seq: int = 0
     config_summary: dict[str, Any] = Field(default_factory=dict)
+    solver_mode: str = ""
+    total_sessions: int = 0
+    total_llm_calls: int = 0
+    total_container_starts: int = 0
+    total_hints_unlocked: int = 0
+    per_challenge_summary: dict[str, dict[str, Any]] = Field(default_factory=dict)
     task_coverage: dict[str, TaskCoverage] = Field(default_factory=dict)
     pending_reconcile: list[ResourceRecord] = Field(default_factory=list)
 

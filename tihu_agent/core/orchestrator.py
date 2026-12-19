@@ -11,7 +11,7 @@ import time
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -41,6 +41,11 @@ class OrchestratorState(BaseModel):
     terminal_failed_ids: list[str] = Field(default_factory=list)
     transient_error_counts: dict[str, int] = Field(default_factory=dict)
     transient_cooldown_until_cycle: dict[str, int] = Field(default_factory=dict)
+    last_closed_cycle: dict[str, int] = Field(default_factory=dict)
+    revisit_cooldown_until_cycle: dict[str, int] = Field(default_factory=dict)
+    slice_count: dict[str, int] = Field(default_factory=dict)
+    last_progress_cycle: dict[str, int] = Field(default_factory=dict)
+    challenge_categories: dict[str, str] = Field(default_factory=dict)
     circuit_revive_counts: dict[str, int] = Field(default_factory=dict)
     slot_409_counts: dict[str, int] = Field(default_factory=dict)
     scouted_ids: list[str] = Field(default_factory=list)
@@ -170,6 +175,7 @@ class Orchestrator:
             sort_keys=True,
         )
         self.state.manifest.run_id = self.logger.run_id
+        self.state.manifest.solver_mode = settings.budget.solver_mode
         self.state.manifest.config_digest = hashlib.sha256(cfg_blob.encode("utf-8")).hexdigest()[:16]
         self.state.manifest.corpus_version = settings.corpus_version
         self.state.manifest.timezone = "UTC"
@@ -186,10 +192,16 @@ class Orchestrator:
             "coverage_round_sec": settings.budget.coverage_round_sec,
             "coverage_continue_on_signal": settings.budget.coverage_continue_on_signal,
             "coverage_max_rounds_if_promising": settings.budget.coverage_max_rounds_if_promising,
+            "revisit_yield_cooldown_cycles": settings.budget.revisit_yield_cooldown_cycles,
+            "container_ttl_guard_sec": settings.budget.container_ttl_guard_sec,
+            "stick_until_solved_in_coverage": settings.budget.stick_until_solved_in_coverage,
+            "stick_round_sec": settings.budget.stick_round_sec,
+            "continuous_max_steps_per_slice": settings.budget.continuous_max_steps_per_slice,
             "pro_takeover_max_steps": settings.budget.pro_takeover_max_steps,
             "pro_takeover_stagnant_trigger": settings.budget.pro_takeover_stagnant_trigger,
             "pro_takeover_min_points": settings.budget.pro_takeover_min_points,
             "pro_takeover_max_per_challenge": settings.budget.pro_takeover_max_per_challenge,
+            "pro_takeover_cooldown_steps": settings.budget.pro_takeover_cooldown_steps,
             "offpeak_mode": settings.offpeak_mode,
             "hint_mode": settings.hint_mode,
             "enable_docs_search": settings.enable_docs_search,
@@ -230,11 +242,62 @@ class Orchestrator:
             pass
         return os.environ.get("TIHU_GIT_COMMIT", "").strip()[:16]
 
+    def _refresh_manifest_observability(self) -> None:
+        """Aggregate v0.8.0 run-level and per-challenge observability metrics into RunManifest."""
+        manifest = self.state.manifest
+        manifest.solver_mode = self.settings.budget.solver_mode
+        manifest.total_llm_calls = len(self.state.budget.ledger.receipts)
+
+        total_sessions = 0
+        total_starts = 0
+        total_hints = 0
+        per_summary: dict[str, dict[str, Any]] = {}
+
+        all_cids = sorted(
+            set(manifest.task_coverage.keys()) | set(self.state.budget.challenges.keys())
+        )
+        for cid in all_cids:
+            cov = manifest.task_coverage.get(cid)
+            cstats = self.state.budget.challenges.get(cid)
+            cp = self.inspect_challenge_checkpoint(cid)
+            starts = self._effective_confirmed_starts(cov)
+            total_starts += starts
+            if cp is not None:
+                sessions = max(
+                    int(getattr(cp, "sessions_used", 0) or 0),
+                    int(cp.chap_epoch) if starts > 0 else 0,
+                )
+                flags_cnt = len(cp.blackboard.discovered_flags)
+                hints_cnt = len(cp.blackboard.unlocked_hints)
+            else:
+                sessions = 0
+                flags_cnt = 0
+                hints_cnt = 0
+            total_sessions += sessions
+            total_hints += hints_cnt
+            per_summary[cid] = {
+                "starts": starts,
+                "steps": int(cstats.steps_used) if cstats is not None else 0,
+                "sessions": sessions,
+                "flags": flags_cnt,
+                "cost_usd": round(float(cstats.cost_usd), 6) if cstats is not None else 0.0,
+                "category": self.state.challenge_categories.get(cid, "unknown"),
+                "stop_reason": (cov.absence_reason if cov is not None else None) or "",
+                "result_state": (cov.result_state if cov is not None else "not_started"),
+                "slice_count": int(self.state.slice_count.get(cid, 0)),
+            }
+
+        manifest.total_sessions = total_sessions
+        manifest.total_container_starts = total_starts
+        manifest.total_hints_unlocked = total_hints
+        manifest.per_challenge_summary = per_summary
+
     def save_global_state(self) -> None:
         self.state.budget.checkpoint_clock()
         reg = getattr(self.adapter, "resource_registry", None)
         if reg is not None:
             self.state.manifest.pending_reconcile = list(reg.pending_reconcile)
+        self._refresh_manifest_observability()
         self.state.manifest.observed_until = datetime.now(timezone.utc).isoformat()
         self.state.manifest.last_event_seq = max(self.state.manifest.last_event_seq, self.logger.last_seq)
         self.checkpoints.save_global_state(self.state)
@@ -345,13 +408,23 @@ class Orchestrator:
             )
             return runnable
         if macro_stage == "revisit":
-            runnable.sort(
-                key=lambda c: (
-                    0 if self.state.circuit_revive_counts.get(c.challenge_id, 0) > 0 else 1,
-                    *self._challenge_signal_score(c),
-                ),
-                reverse=True,
-            )
+            def _revisit_key(c: ChallengeSpec) -> tuple[int, int, int, int, int, int, int, int, int]:
+                cid = c.challenge_id
+                sig = self._challenge_signal_score(c)
+                discovered_cnt = sig[0]
+                is_partial_multi = 1 if (c.total_flags > 1 and 0 < discovered_cnt < c.total_flags) else 0
+                raw_slices = self.state.slice_count.get(cid, 0)
+                # Partial multi-flag tasks get a 1-slice priority bonus while still decaying fairly
+                effective_slices = max(0, raw_slices - is_partial_multi)
+                revive_priority = 0 if self.state.circuit_revive_counts.get(cid, 0) > 0 else 1
+                return (
+                    revive_priority,
+                    -effective_slices,
+                    is_partial_multi,
+                    *sig,
+                )
+
+            runnable.sort(key=_revisit_key, reverse=True)
             return runnable
         if macro_stage == "closing":
             # In closing phase, focus on targets showing partial progress / high verified density
@@ -360,13 +433,23 @@ class Orchestrator:
                 if self._challenge_signal_score(c)[:3] > (0, 0, 0)
             ]
             pool = promising or runnable
-            pool.sort(
-                key=lambda c: (
-                    0 if self.state.circuit_revive_counts.get(c.challenge_id, 0) > 0 else 1,
-                    *self._challenge_signal_score(c),
-                ),
-                reverse=True,
-            )
+
+            def _closing_key(c: ChallengeSpec) -> tuple[int, int, int, int, int, int, int, int, int]:
+                cid = c.challenge_id
+                sig = self._challenge_signal_score(c)
+                discovered_cnt = sig[0]
+                is_partial_multi = 1 if (c.total_flags > 1 and 0 < discovered_cnt < c.total_flags) else 0
+                raw_slices = self.state.slice_count.get(cid, 0)
+                effective_slices = max(0, raw_slices - is_partial_multi)
+                revive_priority = 0 if self.state.circuit_revive_counts.get(cid, 0) > 0 else 1
+                return (
+                    revive_priority,
+                    is_partial_multi,
+                    -effective_slices,
+                    *sig,
+                )
+
+            pool.sort(key=_closing_key, reverse=True)
             return pool
 
         if phase == "scouting":
@@ -416,12 +499,27 @@ class Orchestrator:
                 min(1800.0, wave_slice),
             )
         escalate = self.settings.budget.revisit_round_escalate_sec or [900.0, 1800.0]
+        ttl_guard = float(self.settings.budget.container_ttl_guard_sec or 0.0)
         if macro_stage == "coverage":
-            return max(5.0, float(self.settings.budget.coverage_round_sec))
+            if self.settings.budget.solver_mode == "continuous":
+                cov_base = max(
+                    float(self.settings.budget.coverage_round_sec),
+                    float(self.settings.budget.stick_round_sec),
+                )
+            else:
+                cov_base = float(self.settings.budget.coverage_round_sec)
+            if ttl_guard > 0:
+                cov_base = min(cov_base, ttl_guard)
+            return max(5.0, cov_base)
         if macro_stage == "closing":
-            return max(5.0, float(escalate[-1]))
+            closing_base = max(5.0, float(escalate[-1]))
+            if ttl_guard > 0:
+                closing_base = min(closing_base, ttl_guard)
+            return closing_base
         revisit_idx = max(0, self._effective_confirmed_starts(cov) - 1)
         base_dur = max(5.0, float(escalate[min(revisit_idx, len(escalate) - 1)]))
+        if ttl_guard > 0:
+            base_dur = min(base_dur, ttl_guard)
         if challenge is not None and self._is_zero_signal_challenge(challenge):
             return max(5.0, min(base_dur, float(self.settings.budget.zero_signal_revisit_sec)))
         return base_dur
@@ -528,6 +626,29 @@ class Orchestrator:
                 return True
             return False
 
+        def _has_uncovered_coverage_competitor(exclude_cid: str) -> bool:
+            if stream_mode:
+                return False
+            next_c = dispatch_seq + 1
+            for ch_item in challenges:
+                if ch_item.solved:
+                    continue
+                ch_id = ch_item.challenge_id
+                if ch_id == exclude_cid:
+                    continue
+                if (
+                    ch_id in self.state.solved_ids
+                    or ch_id in self.state.stalled_ids
+                    or ch_id in active_cids
+                ):
+                    continue
+                if next_c < self.state.transient_cooldown_until_cycle.get(ch_id, 0):
+                    continue
+                cov_other = self.state.manifest.task_coverage.get(ch_id)
+                if self._effective_confirmed_starts(cov_other) == 0:
+                    return True
+            return False
+
         async def _execute_target(
             target: ChallengeSpec,
             *,
@@ -597,6 +718,7 @@ class Orchestrator:
                     is_small_suite=is_small_suite,
                     remaining_unsolved_count=remaining_unsolved_count,
                     has_idle_competitor=(lambda _cid=cid: _has_idle_competitor(_cid)),
+                    has_uncovered_coverage=(lambda _cid=cid: _has_uncovered_coverage_competitor(_cid)),
                     schedule_mode=self.settings.budget.schedule_mode,
                     on_lifecycle_event=_lifecycle_cb,
                 )
@@ -834,6 +956,47 @@ class Orchestrator:
                         self.state.scouted_ids.append(cid)
                     cov.result_state = "paused"
                     cov.absence_reason = outcome.reason
+                    # v0.8.0: Revisit yield cooldown & fair slice rotation (eliminate close -> 1s self-restart)
+                    self.state.slice_count[cid] = self.state.slice_count.get(cid, 0) + 1
+                    self.state.last_closed_cycle[cid] = dispatch_seq
+                    if outcome.blackboard.discovered_flags or outcome.blackboard.verified_only():
+                        self.state.last_progress_cycle[cid] = dispatch_seq
+                    if (
+                        not stream_mode
+                        and self.settings.budget.solver_mode in ("cairn", "continuous")
+                        and slot_stage in ("revisit", "closing")
+                        and self.settings.budget.revisit_yield_cooldown_cycles > 0
+                    ):
+                        idle_comp_cnt = sum(
+                            1
+                            for ch_item in challenges
+                            if not ch_item.solved
+                            and ch_item.challenge_id != cid
+                            and ch_item.challenge_id not in self.state.solved_ids
+                            and ch_item.challenge_id not in self.state.stalled_ids
+                            and ch_item.challenge_id not in active_cids
+                            and (dispatch_seq + 1) >= self.state.transient_cooldown_until_cycle.get(ch_item.challenge_id, 0)
+                        )
+                        if idle_comp_cnt > 0:
+                            base_cd = max(
+                                int(self.settings.budget.revisit_yield_cooldown_cycles),
+                                effective_concurrency,
+                            )
+                            applied_cd = max(1, min(idle_comp_cnt, base_cd))
+                            until_revisit = dispatch_seq + applied_cd + 1
+                            self.state.revisit_cooldown_until_cycle[cid] = until_revisit
+                            self.logger.log_event(
+                                "revisit_yield_cooldown_set",
+                                challenge_id=cid,
+                                data={
+                                    "dispatch_seq": dispatch_seq,
+                                    "until_cycle": until_revisit,
+                                    "applied_cd": applied_cd,
+                                    "idle_competitors": idle_comp_cnt,
+                                    "slice_count": self.state.slice_count[cid],
+                                    "reason": outcome.reason[:120],
+                                },
+                            )
                 if self.state.current_challenge_id == cid:
                     self.state.current_challenge_id = None
 
@@ -875,6 +1038,7 @@ class Orchestrator:
                     async with state_lock:
                         self.state.manifest.assigned_count = len(challenges)
                         for chal in challenges:
+                            self.state.challenge_categories[chal.challenge_id] = chal.category
                             cov = self.state.manifest.task_coverage.get(chal.challenge_id)
                             if cov is None:
                                 cov = TaskCoverage(run_id=self.state.manifest.run_id, task_id=chal.challenge_id)
@@ -949,15 +1113,35 @@ class Orchestrator:
                             set(self.state.stalled_ids),
                             set(self.state.scouted_ids),
                             set(self.state.solved_ids),
-                            macro_stage=macro_stage if self.settings.budget.solver_mode == "cairn" else None,
+                            macro_stage=(
+                                macro_stage
+                                if self.settings.budget.solver_mode in ("cairn", "continuous")
+                                else None
+                            ),
                         )
                         idle_ranked = [c for c in ranked_all if c.challenge_id not in active_cids]
                         next_seq = dispatch_seq + 1
-                        ready = [
+                        transient_ready = [
                             c
                             for c in idle_ranked
                             if next_seq >= self.state.transient_cooldown_until_cycle.get(c.challenge_id, 0)
                         ]
+                        ready = [
+                            c
+                            for c in transient_ready
+                            if next_seq >= self.state.revisit_cooldown_until_cycle.get(c.challenge_id, 0)
+                        ]
+                        if not ready and transient_ready:
+                            # Early thaw when all remaining non-transient-blocked tasks are only in revisit yield cooldown
+                            # Pick oldest closed first so slots never starve or deadlock
+                            ready = sorted(
+                                transient_ready,
+                                key=lambda c: (
+                                    self.state.last_closed_cycle.get(c.challenge_id, -1),
+                                    self.state.slice_count.get(c.challenge_id, 0),
+                                ),
+                            )
+                            self.state.revisit_cooldown_until_cycle.pop(ready[0].challenge_id, None)
 
                         if not ready:
                             if idle_ranked and not active_tasks:

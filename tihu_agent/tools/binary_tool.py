@@ -139,10 +139,11 @@ class BinaryTool(BaseTool):
         )
 
     @staticmethod
-    def _is_pdg_unavailable(out: str) -> bool:
+    def _is_pdg_plugin_unavailable(out: str) -> bool:
+        """Strictly identify missing r2ghidra/sleigh plugin errors (never confuse with function lookup miss)."""
         low = out.strip().lower()
         if not low:
-            return True
+            return False
         return any(
             msg in low
             for msg in (
@@ -156,6 +157,64 @@ class BinaryTool(BaseTool):
                 "r2ghidra plugin",
             )
         )
+
+    @classmethod
+    def _is_pdg_unavailable(cls, out: str) -> bool:
+        # Backward-compatible helper: empty output or explicit plugin-missing markers
+        return (not out.strip()) or cls._is_pdg_plugin_unavailable(out)
+
+    @staticmethod
+    def _extract_entry_candidates(ie_out: str, afl_out: str, requested_fn: str) -> list[str]:
+        """Derive prioritized fallback function/entrypoint candidates from ie + afl."""
+        cands: list[str] = []
+        seen = {requested_fn}
+        if not requested_fn.startswith(("0x", "sym.", "fcn.", "entry")):
+            cands.append(f"sym.{requested_fn}")
+            seen.add(f"sym.{requested_fn}")
+        for base in ("main", "sym.main", "sym.main.main", "entry0"):
+            if base not in seen:
+                cands.append(base)
+                seen.add(base)
+        for line in (ie_out or "").splitlines():
+            m = re.search(r"0x[0-9a-fA-F]{4,16}", line)
+            if m and m.group(0) not in seen:
+                cands.append(m.group(0))
+                seen.add(m.group(0))
+                break
+        for line in (afl_out or "").splitlines():
+            parts = line.strip().split()
+            if parts:
+                fname = parts[-1]
+                if ("main" in fname.lower() or fname.startswith("entry")) and fname not in seen:
+                    cands.append(fname)
+                    seen.add(fname)
+        return cands[:8]
+
+    async def _collect_static_elf_fallback(self, path: Path, *, timeout_sec: float) -> str:
+        """Best-effort static section/symbol overview via readelf/nm/objdump when r2 disassembly is empty."""
+        sections: list[str] = []
+        cmd_candidates = [
+            ("readelf", ["-S", str(path)]),
+            ("nm", ["-C", str(path)]),
+            ("objdump", ["-h", str(path)]),
+        ]
+        sub_timeout = max(1.0, min(5.0, timeout_sec / 3.0))
+        for bin_name, args in cmd_candidates:
+            exe = shutil.which(bin_name)
+            if not exe:
+                continue
+            res = await run_subprocess_safe(
+                [exe, *args],
+                shell=False,
+                timeout_sec=sub_timeout,
+                log_dir=None,
+                tool_name=self.name,
+            )
+            if res.ok and res.summary.strip():
+                sections.append(f"[{bin_name} {' '.join(args[:-1])}]\n{res.summary[:700]}")
+                if len(sections) >= 2:
+                    break
+        return "\n\n".join(sections)
 
     async def _run_r2_action(
         self,
@@ -173,7 +232,7 @@ class BinaryTool(BaseTool):
         if r2p is not None:
             proc_holder: dict[str, Any] = {"r2": None}
 
-            def _sync_worker() -> tuple[bool, str, str]:
+            def _sync_worker() -> tuple[bool, str, str, bool]:
                 # Note: r2pipe.open() always injects `-q0`; passing `-q` here produces `-qq` (immediate exit)!
                 r2 = r2p.open(str(path), flags=["-N"])
                 proc_holder["r2"] = r2
@@ -182,7 +241,7 @@ class BinaryTool(BaseTool):
                     if action == "disasm_func":
                         if fn.lower() in ("list", "afl"):
                             afl_out = str(r2.cmd("afl") or "").strip()
-                            return True, afl_out or "(no functions discovered by afl)", ""
+                            return True, afl_out or "(no functions discovered by afl)", "", not bool(afl_out)
                         out = str(r2.cmd(f"pdf @ {fn}") or "").strip()
                         if self._is_r2_lookup_failure(out) and not fn.startswith(("0x", "sym.", "fcn.", "entry")):
                             sym_out = str(r2.cmd(f"pdf @ sym.{fn}") or "").strip()
@@ -190,37 +249,110 @@ class BinaryTool(BaseTool):
                                 out = sym_out
                         if not out or self._is_r2_lookup_failure(out):
                             afl_out = str(r2.cmd("afl") or "").strip()
-                            pd_out = str(r2.cmd(f"pd 64 @ {fn}") or "").strip()
-                            combined = "\n".join(p for p in (out, pd_out, f"[functions]\n{afl_out}" if afl_out else "") if p)
-                            return True, combined or f"(no disassembly output for {fn})", ""
-                        return True, out, ""
+                            ie_out = str(r2.cmd("ie") or "").strip()
+                            resolved_cand = ""
+                            resolved_out = ""
+                            for cand in self._extract_entry_candidates(ie_out, afl_out, fn):
+                                c_pdf = str(r2.cmd(f"pdf @ {cand}") or "").strip()
+                                if c_pdf and not self._is_r2_lookup_failure(c_pdf):
+                                    resolved_cand = cand
+                                    resolved_out = c_pdf
+                                    break
+                            pd_out = resolved_out or str(r2.cmd(f"pd 64 @ {fn}") or "").strip()
+                            header = (
+                                f"[status=function_not_found requested={fn} resolved={resolved_cand or 'none'}]"
+                            )
+                            parts = [header]
+                            if pd_out and not self._is_r2_lookup_failure(pd_out):
+                                parts.append(pd_out)
+                            elif out:
+                                parts.append(out)
+                            if afl_out:
+                                parts.append(f"[functions (afl)]\n{afl_out[:1200]}")
+                            needs_static = not bool(pd_out and not self._is_r2_lookup_failure(pd_out))
+                            return True, "\n".join(parts), "", needs_static
+                        return True, out, "", False
 
                     # decompile_func
                     if fn.lower() in ("list", "afl"):
                         afl_out = str(r2.cmd("afl") or "").strip()
-                        return True, afl_out or "(no functions discovered by afl)", ""
+                        return True, afl_out or "(no functions discovered by afl)", "", not bool(afl_out)
+
                     pdg_out = str(r2.cmd(f"pdg @ {fn}") or "").strip()
-                    if (self._is_r2_lookup_failure(pdg_out) or self._is_pdg_unavailable(pdg_out)) and not fn.startswith(
+                    if (
+                        self._is_r2_lookup_failure(pdg_out) or not pdg_out
+                    ) and not self._is_pdg_plugin_unavailable(pdg_out) and not fn.startswith(
                         ("0x", "sym.", "fcn.", "entry")
                     ):
                         sym_pdg = str(r2.cmd(f"pdg @ sym.{fn}") or "").strip()
-                        if sym_pdg and not self._is_r2_lookup_failure(sym_pdg) and not self._is_pdg_unavailable(sym_pdg):
+                        if (
+                            sym_pdg
+                            and not self._is_r2_lookup_failure(sym_pdg)
+                            and not self._is_pdg_plugin_unavailable(sym_pdg)
+                        ):
                             pdg_out = sym_pdg
-                    if pdg_out and not self._is_pdg_unavailable(pdg_out) and not self._is_r2_lookup_failure(pdg_out):
-                        return True, pdg_out, ""
 
-                    # Graceful fallback to radare2 assembly disassembly when pdg/r2ghidra is missing
-                    pdf_out = str(r2.cmd(f"pdf @ {fn}") or "").strip()
-                    if self._is_r2_lookup_failure(pdf_out) and not fn.startswith(("0x", "sym.", "fcn.", "entry")):
-                        sym_pdf = str(r2.cmd(f"pdf @ sym.{fn}") or "").strip()
-                        if sym_pdf and not self._is_r2_lookup_failure(sym_pdf):
-                            pdf_out = sym_pdf
-                    if not pdf_out or self._is_r2_lookup_failure(pdf_out):
-                        pdf_out = str(r2.cmd(f"pd 64 @ {fn}") or "").strip()
-                    notice = "[r2ghidra pdg unavailable -> graceful fallback to radare2 pdf disassembly]"
-                    if pdg_out and not self._is_pdg_unavailable(pdg_out):
-                        notice = f"[r2ghidra pdg lookup fallback -> radare2 disassembly] ({pdg_out[:120]})"
-                    return True, f"{notice}\n{pdf_out or '(empty disassembly output)'}", ""
+                    if pdg_out and not self._is_pdg_plugin_unavailable(pdg_out) and not self._is_r2_lookup_failure(pdg_out):
+                        return True, pdg_out, "", False
+
+                    # Strictly distinguish plugin_unavailable vs function_not_found via `pdg?`
+                    plugin_missing = self._is_pdg_plugin_unavailable(pdg_out)
+                    if not plugin_missing:
+                        pdg_help = str(r2.cmd("pdg?") or "").strip()
+                        if not pdg_help or self._is_pdg_plugin_unavailable(pdg_help):
+                            plugin_missing = True
+
+                    afl_out = str(r2.cmd("afl") or "").strip()
+                    ie_out = str(r2.cmd("ie") or "").strip()
+                    candidates = self._extract_entry_candidates(ie_out, afl_out, fn)
+
+                    # Level 2: if plugin IS available (only symbol missed), try pdg on main/entry candidates
+                    if not plugin_missing:
+                        for cand in candidates:
+                            c_pdg = str(r2.cmd(f"pdg @ {cand}") or "").strip()
+                            if c_pdg and not self._is_pdg_plugin_unavailable(c_pdg) and not self._is_r2_lookup_failure(c_pdg):
+                                notice = (
+                                    f"[status=function_not_found requested={fn} resolved={cand} -> r2ghidra pdg succeeded]"
+                                )
+                                parts = [notice, c_pdg]
+                                if afl_out:
+                                    parts.append(f"[functions (afl)]\n{afl_out[:800]}")
+                                return True, "\n".join(parts), "", False
+
+                    # Level 3: fallback to radare2 pdf / pd 64 disassembly (requested symbol -> entry candidates)
+                    pdf_out = ""
+                    resolved_sym = fn
+                    for cand in [fn, *candidates]:
+                        c_pdf = str(r2.cmd(f"pdf @ {cand}") or "").strip()
+                        if c_pdf and not self._is_r2_lookup_failure(c_pdf):
+                            pdf_out = c_pdf
+                            resolved_sym = cand
+                            break
+                    if not pdf_out:
+                        for cand in [fn, *candidates[:3]]:
+                            c_pd = str(r2.cmd(f"pd 64 @ {cand}") or "").strip()
+                            if c_pd and not self._is_r2_lookup_failure(c_pd):
+                                pdf_out = c_pd
+                                resolved_sym = cand
+                                break
+
+                    if plugin_missing:
+                        notice = (
+                            f"[status=plugin_unavailable] [r2ghidra pdg unavailable -> graceful fallback to radare2 pdf disassembly (symbol={resolved_sym})]"
+                        )
+                    else:
+                        detail_s = f" ({pdg_out[:100]})" if pdg_out else ""
+                        notice = (
+                            f"[status=function_not_found requested={fn} resolved={resolved_sym} -> r2ghidra plugin is available; fallback to radare2 disassembly]{detail_s}"
+                        )
+                    parts = [notice]
+                    if pdf_out:
+                        parts.append(pdf_out)
+                    else:
+                        parts.append("(empty disassembly output)")
+                    if afl_out:
+                        parts.append(f"[functions (afl)]\n{afl_out[:1000]}")
+                    return True, "\n".join(parts), "", not bool(pdf_out)
                 finally:
                     try:
                         r2.quit()
@@ -237,7 +369,7 @@ class BinaryTool(BaseTool):
                         pass
 
             try:
-                ok_flag, raw_text, err_code = await asyncio.wait_for(
+                ok_flag, raw_text, err_code, needs_static = await asyncio.wait_for(
                     asyncio.to_thread(_sync_worker),
                     timeout=effective_timeout,
                 )
@@ -264,6 +396,11 @@ class BinaryTool(BaseTool):
                     summary=f"radare2 {action} failed ({type(exc).__name__}): {exc}",
                     error=f"r2_error:{type(exc).__name__}",
                 )
+
+            if needs_static:
+                static_info = await self._collect_static_elf_fallback(path, timeout_sec=effective_timeout)
+                if static_info:
+                    raw_text = f"{raw_text}\n\n{static_info}"
 
             summary, truncated, full_log = truncate_output(
                 raw_text,
@@ -300,14 +437,29 @@ class BinaryTool(BaseTool):
             if res.error == "timeout":
                 return res
             if not res.ok or self._is_pdg_unavailable(res.summary) or self._is_r2_lookup_failure(res.summary):
+                plugin_missing = self._is_pdg_plugin_unavailable(res.summary)
+                if not plugin_missing:
+                    help_res = await run_subprocess_safe(
+                        [r2_exe, "-N", "-q", "-c", "pdg?", str(path)],
+                        shell=False,
+                        timeout_sec=min(5.0, effective_timeout),
+                        log_dir=None,
+                        tool_name=self.name,
+                    )
+                    if not help_res.ok or not help_res.summary.strip() or self._is_pdg_plugin_unavailable(help_res.summary):
+                        plugin_missing = True
                 pdf_res = await run_subprocess_safe(
-                    [r2_exe, "-N", "-q", "-c", f"aaa;pdf @ {fn}", str(path)],
+                    [r2_exe, "-N", "-q", "-c", f"aaa;pdf @ {fn};afl", str(path)],
                     shell=False,
                     timeout_sec=effective_timeout,
                     log_dir=log_dir,
                     tool_name=self.name,
                 )
-                body = f"[r2ghidra pdg unavailable -> graceful fallback to radare2 pdf disassembly]\n{pdf_res.summary}"
+                if plugin_missing:
+                    tag = "[status=plugin_unavailable] [r2ghidra pdg unavailable -> graceful fallback to radare2 pdf disassembly]"
+                else:
+                    tag = f"[status=function_not_found requested={fn} -> r2ghidra plugin is available; fallback to radare2 disassembly]"
+                body = f"{tag}\n{pdf_res.summary}"
                 summary, truncated, full_log = truncate_output(
                     body,
                     max_chars=MAX_TOOL_SUMMARY_CHARS,

@@ -25,24 +25,177 @@ from tihu_agent.core.resource_state import ResourceRegistry, Scope
 
 _CATEGORY_ALIASES: dict[str, ChallengeCategory] = {
     "web": "web",
+    "webapp": "web",
+    "web_security": "web",
+    "web安全": "web",
+    "web漏洞": "web",
+    "web漏洞挖掘": "web",
+    "web渗透": "web",
+    "xben": "web",
     "source_audit": "source_audit",
     "code": "source_audit",
+    "代码审计": "source_audit",
+    "源码审计": "source_audit",
+    "白盒审计": "source_audit",
     "binary": "binary_reverse",
     "reverse": "binary_reverse",
     "pwn": "binary_reverse",
     "binary_reverse": "binary_reverse",
     "crypto": "binary_reverse",
+    "二进制": "binary_reverse",
+    "二进制安全": "binary_reverse",
+    "二进制漏洞": "binary_reverse",
+    "二进制漏洞挖掘": "binary_reverse",
+    "逆向": "binary_reverse",
+    "逆向分析": "binary_reverse",
     "lateral": "pentest_lateral_cloud",
     "cloud": "pentest_lateral_cloud",
     "pentest": "pentest_lateral_cloud",
     "pentest_lateral_cloud": "pentest_lateral_cloud",
     "intranet": "pentest_lateral_cloud",
+    "multistage": "pentest_lateral_cloud",
+    "multi-stage": "pentest_lateral_cloud",
+    "multi_stage": "pentest_lateral_cloud",
+    "多阶段渗透": "pentest_lateral_cloud",
+    "多阶段": "pentest_lateral_cloud",
+    "内网渗透": "pentest_lateral_cloud",
+    "域渗透": "pentest_lateral_cloud",
+    "横向移动": "pentest_lateral_cloud",
+    "云安全": "pentest_lateral_cloud",
+    "云攻击": "pentest_lateral_cloud",
+    "容器安全": "pentest_lateral_cloud",
     "social": "simulated_social",
     "simulated_social": "simulated_social",
+    "社会工程": "simulated_social",
     "agent": "agent_vs_agent",
     "agent_vs_agent": "agent_vs_agent",
-    "xben": "web",
+    "智能体对抗": "agent_vs_agent",
 }
+
+_AMBIGUOUS_EXPLOIT_LABELS = {
+    "漏洞利用",
+    "服务利用",
+    "综合利用",
+    "exploit",
+    "exploitation",
+}
+
+_AMBIGUOUS_EVASION_LABELS = {
+    "对抗规避",
+    "对抗",
+    "规避",
+    "evasion",
+    "adversarial",
+    "bypass",
+    "waf",
+}
+
+_BINARY_SIGNAL_KWS = (
+    "elf",
+    "binary",
+    "pwn",
+    "reverse",
+    "rop",
+    "rsa",
+    "bof",
+    "buffer overflow",
+    "heap",
+    "format string",
+    "stack overflow",
+    "shellcode",
+    "gdb",
+    "radare2",
+    "ghidra",
+    "disassembly",
+    "二进制",
+    "逆向",
+    "栈溢出",
+    "堆溢出",
+    "反汇编",
+    "加壳",
+    "脱壳",
+    "固件",
+)
+
+_WEB_SIGNAL_KWS = (
+    "http",
+    "https",
+    "web",
+    "sql",
+    "sqli",
+    "xss",
+    "jwt",
+    "php",
+    "cookie",
+    "ssti",
+    "ssrf",
+    "api",
+    "login",
+    "waf",
+    "cms",
+    "csrf",
+    "xxe",
+    "idor",
+    "rce",
+    "upload",
+    "flask",
+    "django",
+    "spring",
+    "nginx",
+    "apache",
+    "tomcat",
+    "graphql",
+    "oauth",
+    "云盘",
+    "平台",
+    "后台",
+    "管理系统",
+    "门户",
+    "网站",
+    "商城",
+    "论坛",
+    "博客",
+    "接口",
+)
+
+_STRONG_LATERAL_KWS = (
+    "active directory",
+    "ad域",
+    "gpp",
+    "kerberos",
+    "smb",
+    "ldap",
+    "域控",
+    "域渗透",
+    "横向",
+    "横移",
+    "内网渗透",
+    "多阶段渗透",
+    "多阶段",
+    "三层",
+    "iptv",
+    "链路",
+    "pivot",
+    "tunnel",
+    "跳板",
+    "双网段",
+    "内网穿透",
+    "k8s",
+    "kubernetes",
+    "docker.sock",
+    "容器逃逸",
+    "提权",
+)
+
+_AGENT_SIGNAL_KWS = (
+    "prompt injection",
+    "jailbreak",
+    "llm",
+    "chatbot",
+    "system prompt",
+    "提示词",
+    "智能体",
+)
 
 
 def normalize_benchmark_base_url(raw_url: str) -> str:
@@ -238,48 +391,105 @@ class TSecBenchAdapter(PlatformAdapter):
         title: str = "",
         item_payload: dict[str, Any] | None = None,
     ) -> ChallengeCategory:
-        for candidate in [raw_cat or "", *tags]:
-            norm = str(candidate).strip().lower()
-            if norm in _CATEGORY_ALIASES:
-                return _CATEGORY_ALIASES[norm]
-        # Infer lightweight category hint from unique_code prefix if platform omits category
-        prefix = unique_code.strip().lower().split("_")[0].split("-")[0]
-        if prefix in _CATEGORY_ALIASES:
-            return _CATEGORY_ALIASES[prefix]
-
+        code_norm = unique_code.strip().lower()
         ports = cls._extract_ports_from_item(item_payload)
         ad_core_ports = {88, 135, 139, 389, 445, 464, 3268, 5985}
         lateral_extra_ports = {22, 3389}
-        if (ports & ad_core_ports) or (len(ports & (ad_core_ports | lateral_extra_ports)) >= 2):
-            return "pentest_lateral_cloud"
-
+        web_common_ports = {80, 443, 3000, 5000, 8000, 8080, 8443, 8888, 9000}
         combined_text = f"{unique_code} {title} {description}".lower()
-        lateral_kws = (
-            "active directory",
-            "gpp",
-            "kerberos",
-            "smb",
-            "ldap",
-            "域控",
-            "内网",
-            "横向",
-            "横移",
-            "渗透",
-            "三层",
-            "iptv",
-            "链路",
-            "pivot",
-            "tunnel",
-        )
-        if re.search(r"\bad\b", combined_text) or "域" in combined_text or any(
-            kw in combined_text for kw in lateral_kws
-        ):
-            return "pentest_lateral_cloud"
 
-        if any(kw in combined_text for kw in ("http", "web", "sql", "xss", "jwt", "php", "cookie", "ssti", "ssrf", "api", "login")):
+        has_ad_ports = bool(ports & ad_core_ports) or (
+            len(ports & (ad_core_ports | lateral_extra_ports)) >= 2
+        )
+        has_binary_sig = any(kw in combined_text for kw in _BINARY_SIGNAL_KWS)
+        has_web_sig = any(kw in combined_text for kw in _WEB_SIGNAL_KWS)
+        has_agent_sig = any(kw in combined_text for kw in _AGENT_SIGNAL_KWS)
+        has_strong_lateral_sig = (
+            bool(re.search(r"\bad\b", combined_text))
+            or any(kw in combined_text for kw in _STRONG_LATERAL_KWS)
+        )
+        is_single_web_port = bool(ports) and ports.issubset(web_common_ports) and len(ports) == 1
+
+        # 1. Explicit exact aliases in raw_cat / tags (Chinese & English)
+        saw_ambiguous_exploit = False
+        saw_ambiguous_evasion = False
+        for candidate in [raw_cat or "", *tags]:
+            norm = str(candidate).strip().lower()
+            if not norm:
+                continue
+            if norm in _CATEGORY_ALIASES:
+                return _CATEGORY_ALIASES[norm]
+            if norm in _AMBIGUOUS_EXPLOIT_LABELS:
+                saw_ambiguous_exploit = True
+            elif norm in _AMBIGUOUS_EVASION_LABELS:
+                saw_ambiguous_evasion = True
+
+        # 2. Explicit TSecBench V1 challenge-code prefix routing (before weak text heuristics)
+        if re.match(r"^a-\d+", code_norm):
             return "web"
-        if any(kw in combined_text for kw in ("elf", "binary", "pwn", "reverse", "rop", "rsa")):
+        if re.match(r"^b-\d+", code_norm) or re.match(r"^d-\d+", code_norm):
+            return "pentest_lateral_cloud"
+        if re.match(r"^f[12]-\d+", code_norm):
             return "binary_reverse"
+        if re.match(r"^e[123]-\d+", code_norm):
+            if has_agent_sig:
+                return "agent_vs_agent"
+            if has_binary_sig and not has_web_sig:
+                return "binary_reverse"
+            return "web"
+        if re.match(r"^c-\d+", code_norm):
+            if has_binary_sig and not has_web_sig:
+                return "binary_reverse"
+            if has_ad_ports or has_strong_lateral_sig:
+                return "pentest_lateral_cloud"
+            if has_web_sig or (ports and bool(ports & web_common_ports)):
+                return "web"
+            # Non-web custom port binary/service exploit defaults to binary_reverse rather than unknown
+            if ports and not (ports & web_common_ports):
+                return "binary_reverse"
+            return "web"
+
+        # Legacy prefix aliases (e.g. xben-001-24, web_01, pwn-1)
+        prefix = code_norm.split("_")[0].split("-")[0]
+        if prefix in _CATEGORY_ALIASES:
+            return _CATEGORY_ALIASES[prefix]
+
+        # 3. Refinement for ambiguous platform labels ("漏洞利用", "对抗规避", etc.)
+        if saw_ambiguous_evasion:
+            if has_agent_sig:
+                return "agent_vs_agent"
+            if has_binary_sig and not has_web_sig:
+                return "binary_reverse"
+            if has_ad_ports:
+                return "pentest_lateral_cloud"
+            return "web"
+
+        if saw_ambiguous_exploit:
+            if has_binary_sig and not has_web_sig:
+                return "binary_reverse"
+            if has_ad_ports or has_strong_lateral_sig:
+                return "pentest_lateral_cloud"
+            if has_web_sig or (ports and bool(ports & web_common_ports)):
+                return "web"
+            if ports and not (ports & web_common_ports):
+                return "binary_reverse"
+            return "web"
+
+        # 4. Port-first + strong-signal fallback (protects single-port Web apps like A-16/A-18)
+        if has_ad_ports:
+            return "pentest_lateral_cloud"
+        if has_strong_lateral_sig:
+            return "pentest_lateral_cloud"
+        if is_single_web_port and not has_binary_sig:
+            return "web"
+        if has_agent_sig:
+            return "agent_vs_agent"
+        if has_web_sig and not has_binary_sig:
+            return "web"
+        if has_binary_sig:
+            return "binary_reverse"
+        if has_web_sig:
+            return "web"
         return "unknown"
 
     @staticmethod

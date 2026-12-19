@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-from typing import TYPE_CHECKING, Literal
+import json
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -104,3 +105,58 @@ class AdvisorReview:
             verdict=verdict,
             reason_codes=reason_codes,
         )
+
+
+_VOLATILE_ARG_KEYS = {"timeout_sec", "timeout", "max_chars", "log_dir"}
+
+
+def normalize_tool_call_signature(tool_name: str, arguments: dict[str, Any] | None) -> str:
+    """Build a deterministic signature for (tool_name, args) ignoring volatile timing knobs."""
+    clean_args: dict[str, Any] = {}
+    if isinstance(arguments, dict):
+        for k in sorted(arguments.keys()):
+            if k in _VOLATILE_ARG_KEYS:
+                continue
+            clean_args[k] = arguments[k]
+    try:
+        serialized = json.dumps(clean_args, sort_keys=True, ensure_ascii=False, default=str)
+    except Exception:
+        serialized = str(clean_args)
+    if len(serialized) > 160:
+        digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:12]
+        serialized = f"{serialized[:120]}#{digest}"
+    return f"{tool_name}:{serialized}"
+
+
+def detect_repetitive_tool_loop(
+    recent_calls: list[tuple[str, str, bool]],
+    *,
+    threshold: int = 4,
+) -> tuple[bool, str]:
+    """Deterministically detect >=threshold non-progressing repeated tool calls (v0.8.0).
+
+    Each item in `recent_calls` is `(tool_name, normalized_signature, made_progress)`.
+    Returns `(is_looping, description)`.
+    """
+    eff_thresh = max(2, int(threshold))
+    if len(recent_calls) < eff_thresh:
+        return False, ""
+
+    # 1. Exact tail consecutive check
+    tail = recent_calls[-eff_thresh:]
+    if all((not prog) for _, _, prog in tail):
+        first_sig = tail[0][1]
+        if all(sig == first_sig for _, sig, _ in tail):
+            return True, f"{tail[0][0]} 连续无增量重复 {eff_thresh} 次 ({first_sig[:80]})"
+
+    # 2. Short sliding window check (catches alternating A-B-A-B or 4-of-6 identical no-progress retries)
+    window = recent_calls[-(eff_thresh + 2) :]
+    if all((not prog) for _, _, prog in window):
+        counts: dict[str, tuple[str, int]] = {}
+        for tname, sig, _ in window:
+            prev_t, prev_c = counts.get(sig, (tname, 0))
+            counts[sig] = (prev_t, prev_c + 1)
+        for sig, (tname, cnt) in counts.items():
+            if cnt >= eff_thresh:
+                return True, f"{tname} 在近 {len(window)} 步内无增量重复 {cnt} 次 ({sig[:80]})"
+    return False, ""

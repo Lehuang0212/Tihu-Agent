@@ -145,7 +145,7 @@ FROM --platform=linux/amd64 python:3.12-slim
 ARG USE_CN_MIRROR=1
 ARG R2_VERSION=6.0.8
 ARG GIT_COMMIT=unknown
-ARG APP_VERSION=0.7.2
+ARG APP_VERSION=0.8.0
 
 LABEL org.opencontainers.image.revision="${GIT_COMMIT}" \
       org.opencontainers.image.version="${APP_VERSION}"

@@ -266,7 +266,7 @@ def build_offline_kb(
     project_root: Path | None = None,
     prompts_dir: Path | None = None,
     sources_dir: Path | None = None,
-    corpus_version: str = "v0.7.2",
+    corpus_version: str = "v0.8.0",
     max_size_mb: float = 120.0,
 ) -> dict[str, Any]:
     """Compile local KB + optional external authoritative repos into `prebuilt_kb.sqlite`."""
@@ -528,7 +528,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--project-root", default=str(REPO_ROOT))
     parser.add_argument("--sources-dir", default=None)
     parser.add_argument("--output", default=str(REPO_ROOT / "tihu_agent" / "kb" / "prebuilt_kb.sqlite"))
-    parser.add_argument("--corpus-version", default="v0.7.2")
+    parser.add_argument("--corpus-version", default="v0.8.0")
     parser.add_argument("--max-db-mb", "--max-size-mb", dest="max_db_mb", type=float, default=120.0)
     args = parser.parse_args(argv)
 

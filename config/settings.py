@@ -96,8 +96,8 @@ class BudgetConfig(BaseModel):
     pro_escalate_cooldown_steps: int = 4
     max_transient_retries: int = 3
 
-    # v0.4 / v0.5 Cairn DAG + controlled multi-slot + 3-stage wall-clock settings
-    solver_mode: Literal["cairn", "react"] = "cairn"
+    # v0.4 / v0.5 / v0.8 Cairn DAG + continuous mode + controlled multi-slot + 3-stage wall-clock settings
+    solver_mode: Literal["cairn", "react", "continuous"] = "cairn"
     max_concurrent_challenges: int = 1
     max_intent_workers: int = 3
     bootstrap_max_steps: int = 6
@@ -111,11 +111,23 @@ class BudgetConfig(BaseModel):
     zero_signal_stagnant_rounds: int = 3
     closing_phase_ratio: float = 0.20
 
-    # v0.5 Three-tier escalation (Flash -> Pro Takeover)
+    # v0.8 Revisit fair-rotation cooldown, TTL guard, stick-until-solved & continuous mode
+    revisit_yield_cooldown_cycles: int = 3
+    container_ttl_guard_sec: float = 1560.0
+    stick_until_solved_in_coverage: bool = True
+    stick_round_sec: float = 900.0
+    continuous_max_steps_per_slice: int = 45
+    continuous_stagnant_supervisor_steps: int = 10
+    continuous_max_supervisor_reviews: int = 2
+    continuous_min_steps_before_stop: int = 20
+    continuous_enable_on_demand_subagent: bool = True
+
+    # v0.5 / v0.8 Three-tier escalation (Flash -> Pro Takeover with cooldown)
     pro_takeover_max_steps: int = 9
     pro_takeover_stagnant_trigger: int = 2
     pro_takeover_min_points: int = 200
-    pro_takeover_max_per_challenge: int = 1
+    pro_takeover_max_per_challenge: int = 2
+    pro_takeover_cooldown_steps: int = 20
 
     # v0.6 Adaptive small-suite, multi-flag scaling, pro_takeover gate & configurable reasoner tier
     small_suite_threshold: int = 16
@@ -192,7 +204,7 @@ class Settings(BaseSettings):
     offpeak_mode: bool = False
     enable_docs_search: bool = True
     enable_advisor_review: bool = True
-    corpus_version: str = "v0.7.2"
+    corpus_version: str = "v0.8.0"
     max_concurrent_challenges: int | None = Field(
         default=None,
         validation_alias=AliasChoices("TIHU_MAX_CONCURRENT_CHALLENGES", "MAX_CONCURRENT_CHALLENGES"),
@@ -236,6 +248,21 @@ class Settings(BaseSettings):
             self.logs_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True)
+
+    def ensure_challenge_workspace(self, challenge_id: str) -> Path:
+        """Create and return the per-challenge persistent solve_scripts directory."""
+        import hashlib
+        import re as _re
+
+        raw = str(challenge_id or "default").strip()
+        safe = _re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("._-")
+        if not safe or safe in (".", ".."):
+            safe = f"challenge_{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:8]}"
+        elif safe != raw and len(safe) > 64:
+            safe = f"{safe[:48]}_{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:8]}"
+        scripts_dir = self.workspace_dir / "challenges" / safe / "solve_scripts"
+        scripts_dir.mkdir(parents=True, exist_ok=True)
+        return scripts_dir
 
     def load_models_yaml(self) -> None:
         """Load model pricing and tier metadata from config/models.yaml."""
