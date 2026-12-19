@@ -391,8 +391,10 @@ class HttpTool(BaseTool):
         cookie_summary = "; ".join(cookie_entries) if cookie_entries else "(none)"
         raw_bytes = b"".join(raw_chunks)
         body_text = raw_bytes.decode(resp_encoding, errors="replace")
+        cap_header_tag = ""
         if bytes_capped:
-            body_text += f"\n... [RESPONSE_BYTES_CAPPED >{self.max_response_bytes}]"
+            cap_header_tag = f", [truncated_stream_limit] [RESPONSE_BYTES_CAPPED >{self.max_response_bytes}]"
+            body_text += f"\n... [truncated_stream_limit] [RESPONSE_BYTES_CAPPED >{self.max_response_bytes}]"
         session_tag = f"Session: {session_name}\n" if session_name else ""
         formatted = (
             f"HTTP {status_code} {reason_phrase}\n"
@@ -401,7 +403,7 @@ class HttpTool(BaseTool):
             f"{session_tag}"
             f"Headers:\n{header_lines}\n"
             f"Cookies: {cookie_summary}\n"
-            f"Body ({len(body_text)} chars):\n{body_text}"
+            f"Body ({len(body_text)} chars{cap_header_tag}):\n{body_text}"
         )
         summary, truncated, full_log_path = truncate_output(
             formatted,

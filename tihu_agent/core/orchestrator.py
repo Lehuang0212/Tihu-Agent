@@ -243,7 +243,7 @@ class Orchestrator:
         return os.environ.get("TIHU_GIT_COMMIT", "").strip()[:16]
 
     def _refresh_manifest_observability(self) -> None:
-        """Aggregate v0.8.0 run-level and per-challenge observability metrics into RunManifest."""
+        """Aggregate v0.8.1 run-level, RAG, and per-challenge observability metrics into RunManifest."""
         manifest = self.state.manifest
         manifest.solver_mode = self.settings.budget.solver_mode
         manifest.total_llm_calls = len(self.state.budget.ledger.receipts)
@@ -251,6 +251,11 @@ class Orchestrator:
         total_sessions = 0
         total_starts = 0
         total_hints = 0
+        auto_rag_triggers = 0
+        auto_rag_total_hits = 0
+        tool_search_docs_calls = 0
+        tool_search_docs_zero_hits = 0
+        unique_docs: set[str] = set()
         per_summary: dict[str, dict[str, Any]] = {}
 
         all_cids = sorted(
@@ -269,6 +274,16 @@ class Orchestrator:
                 )
                 flags_cnt = len(cp.blackboard.discovered_flags)
                 hints_cnt = len(cp.blackboard.unlocked_hints)
+                auto_rag_triggers += int(getattr(cp, "auto_rag_triggers", 0) or 0)
+                auto_rag_total_hits += int(getattr(cp, "auto_rag_total_hits", 0) or 0)
+                tool_search_docs_calls += int(getattr(cp, "tool_search_docs_calls", 0) or 0)
+                tool_search_docs_zero_hits += int(getattr(cp, "tool_search_docs_zero_hits", 0) or 0)
+                for did in getattr(cp, "served_rag_doc_ids", []) or []:
+                    if did:
+                        unique_docs.add(str(did))
+                for did in getattr(cp, "injected_rag_doc_ids", []) or []:
+                    if did:
+                        unique_docs.add(str(did))
             else:
                 sessions = 0
                 flags_cnt = 0
@@ -290,6 +305,13 @@ class Orchestrator:
         manifest.total_sessions = total_sessions
         manifest.total_container_starts = total_starts
         manifest.total_hints_unlocked = total_hints
+        manifest.rag_metrics = {
+            "auto_rag_triggers": auto_rag_triggers,
+            "auto_rag_total_hits": auto_rag_total_hits,
+            "tool_search_docs_calls": tool_search_docs_calls,
+            "tool_search_docs_zero_hits": tool_search_docs_zero_hits,
+            "unique_doc_ids_served": len(unique_docs),
+        }
         manifest.per_challenge_summary = per_summary
 
     def save_global_state(self) -> None:
@@ -1201,7 +1223,7 @@ class Orchestrator:
                     break
 
                 if need_cooldown_backoff and not active_tasks:
-                    delay_sec = min(4.0, 0.05 * (2 ** min(backoff_streak, 6)))
+                    delay_sec = min(4.0, 0.05 * (2 ** min(backoff_streak, 7)))
                     backoff_streak += 1
                     self.logger.log_event(
                         "scheduler_cooldown_backoff",

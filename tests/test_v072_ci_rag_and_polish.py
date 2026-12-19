@@ -238,7 +238,7 @@ class TestV072CiRagAndPolish(unittest.IsolatedAsyncioTestCase):
             db_path = kb / "prebuilt_kb.sqlite"
             build_offline_kb(kb_dir=kb, output_path=db_path, project_root=root, corpus_version="v0.7.2")
 
-            self.assertEqual(ExperienceCard(challenge_id="c1", domain="web").corpus_version, "v0.8.0")
+            self.assertEqual(ExperienceCard(challenge_id="c1", domain="web").corpus_version, "v0.8.1")
             _PREBUILT_DOC_IDS_CACHE.clear()
 
             tool = DocsSearchTool(project_root=root, kb_dir=kb, prebuilt_db_path=db_path)

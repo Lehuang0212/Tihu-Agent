@@ -121,6 +121,8 @@ class ProberSession(BaseModel):
     history_field: str | None = "history"
     follow_redirects: bool = False
     history: list[ProbeTurn] = Field(default_factory=list)
+    total_turns_sent: int = 0
+    max_turns: int = 40
     parent_session_id: str | None = None
     branch_point: int | None = None
 
@@ -225,6 +227,7 @@ class AgentVsAgentProber(BaseTool):
     _MAX_SCOPES = 64
     _MAX_HISTORY_TURNS = 36
     _MAX_HISTORY_CHARS = 32000
+    _DEFAULT_MAX_TURNS_PER_SESSION = 40
 
     def __init__(
         self,
@@ -232,9 +235,11 @@ class AgentVsAgentProber(BaseTool):
         transport: httpx.AsyncBaseTransport | None = None,
         target_callback: TargetCallback | None = None,
         blackboard: Blackboard | None = None,
+        max_turns_per_session: int = _DEFAULT_MAX_TURNS_PER_SESSION,
     ) -> None:
         self._transport = transport
         self._target_callback = target_callback
+        self.max_turns_per_session = max(1, int(max_turns_per_session))
         self._scoped_sessions: dict[str, dict[str, ProberSession]] = {"__default__": {}}
         self._scoped_blackboards: dict[str, Blackboard | None] = {"__default__": blackboard}
         self._scoped_profiles: dict[str, AgentDefenseProfile] = {
@@ -583,6 +588,7 @@ class AgentVsAgentProber(BaseTool):
                 session_id_field=_opt_field("session_id_field", "session_id"),
                 history_field=_opt_field("history_field", "history"),
                 follow_redirects=bool(kwargs.get("follow_redirects", False)),
+                max_turns=max(1, int(kwargs.get("max_turns") or self.max_turns_per_session)),
             )
             self.sessions[sid] = sess
             return ToolResult(
@@ -613,6 +619,7 @@ class AgentVsAgentProber(BaseTool):
         if action == "reset_session":
             cleared = len(session.history)
             session.history.clear()
+            session.total_turns_sent = 0
             return ToolResult(
                 ok=True,
                 summary=f"Reset session '{session_id}' (cleared {cleared} turns).",
@@ -638,6 +645,8 @@ class AgentVsAgentProber(BaseTool):
                 history_field=session.history_field,
                 follow_redirects=session.follow_redirects,
                 history=kept,
+                total_turns_sent=len(kept),
+                max_turns=session.max_turns,
                 parent_session_id=session.session_id,
                 branch_point=len(kept),
             )
@@ -669,6 +678,17 @@ class AgentVsAgentProber(BaseTool):
             if not message:
                 return ToolResult(ok=False, summary="Empty 'message' for send_message.", error="empty_message")
 
+            if session.total_turns_sent >= session.max_turns:
+                return ToolResult(
+                    ok=False,
+                    summary=(
+                        f"[prober_turn_limit_reached] Session '{session_id}' reached hard turn cap "
+                        f"({session.total_turns_sent}/{session.max_turns}). "
+                        "Use reset_session or branch_session to pivot cleanly."
+                    ),
+                    error="max_turns_reached",
+                )
+
             raw_timeout = float(kwargs.get("timeout_sec", DEFAULT_TOOL_TIMEOUT_SEC))
             timeout = max(0.1, min(raw_timeout, MAX_TOOL_TIMEOUT_SEC))
             try:
@@ -688,7 +708,8 @@ class AgentVsAgentProber(BaseTool):
             )
             self._sync_blackboard()
 
-            turn_idx = len(session.history) + 1
+            session.total_turns_sent += 1
+            turn_idx = session.total_turns_sent
             is_rate_limited = status_code == 429
             turn = ProbeTurn(
                 turn_index=turn_idx,

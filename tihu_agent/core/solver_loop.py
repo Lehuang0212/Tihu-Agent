@@ -38,6 +38,7 @@ from tihu_agent.core.pre_recon import (
     persist_pre_recon_log,
     run_http_pre_recon,
 )
+from tihu_agent.evaluation.docs_index import search_docs
 from tihu_agent.evaluation.review import (
     AdvisorReview,
     detect_repetitive_tool_loop,
@@ -99,6 +100,15 @@ class ChallengeCheckpoint(BaseModel):
     multi_flag_detected: bool = False
     promising_bonus_granted: bool = False
     revive_pending: bool = False
+    # v0.8.1 Dual-anchor auto-RAG & tool diagnostic state
+    injected_rag_doc_ids: list[str] = Field(default_factory=list)
+    auto_rag_triggers: int = 0
+    auto_rag_total_hits: int = 0
+    tool_search_docs_calls: int = 0
+    tool_search_docs_zero_hits: int = 0
+    served_rag_doc_ids: list[str] = Field(default_factory=list)
+    binary_fn_not_found_streak: int = 0
+    lifted_soft404_urls: list[str] = Field(default_factory=list)
     container_started_mono: float | None = Field(default=None, exclude=True)
 
 
@@ -500,6 +510,340 @@ class SolverLoop:
             runtime_signals=signals or None,
         )
         return self.evolution.format_experiences_markdown(experiences)
+
+    _RAG_STOPWORDS: frozenset[str] = frozenset(
+        {
+            "http",
+            "https",
+            "html",
+            "body",
+            "text",
+            "plain",
+            "charset",
+            "utf",
+            "content",
+            "type",
+            "length",
+            "server",
+            "date",
+            "connection",
+            "alive",
+            "keep",
+            "close",
+            "status",
+            "code",
+            "true",
+            "false",
+            "none",
+            "null",
+            "default",
+            "target",
+            "challenge",
+            "unknown",
+            "endpoint",
+            "route",
+            "probing",
+            "untested",
+            "verified",
+            "candidate",
+            "fact",
+            "notes",
+            "flag",
+            "test",
+            "example",
+            "dummy",
+            "placeholder",
+            "mock",
+            "ok",
+            "get",
+            "post",
+            "put",
+            "head",
+            "localhost",
+            "index",
+            "home",
+            "page",
+            "title",
+            "form",
+            "fields",
+        }
+    )
+    _RAG_IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b")
+    _RAG_HEX_RE = re.compile(r"\b[0-9a-fA-F]{12,}\b")
+    _RAG_TOKEN_RE = re.compile(
+        r"cve-\d{4}-\d{4,7}|[a-zA-Z][a-zA-Z0-9_.-]{1,28}|[\u4e00-\u9fff]{2,8}|\b(?:403|406|500|5005|8080|3306|6379|27017|445|389|88|22|23)\b",
+        re.IGNORECASE,
+    )
+    _SEARCH_DOCS_HIT_LINE_RE = re.compile(r"^\[\d+\]\s+(\S+)\s+\(", re.MULTILINE)
+
+    @classmethod
+    def _extract_rag_query_from_state(
+        cls,
+        challenge: ChallengeSpec,
+        state: ChallengeCheckpoint,
+        recent_outputs: list[str] | None = None,
+    ) -> tuple[str, list[str]]:
+        """Deterministically extract a concise (<=256 char) fingerprint query & dead-end exclude_terms."""
+        raw_blobs: list[str] = []
+        if challenge.title:
+            raw_blobs.append(challenge.title)
+        if challenge.category and challenge.category != "unknown":
+            raw_blobs.append(challenge.category.replace("_", " "))
+        for tag in challenge.tags[:4]:
+            if tag and tag != "unknown":
+                raw_blobs.append(str(tag))
+        for f in state.blackboard.verified_only()[-6:]:
+            raw_blobs.append(f.statement[:160])
+            if f.evidence:
+                raw_blobs.append(f.evidence[:120])
+        for c in state.blackboard.candidate_only()[-4:]:
+            if not c.statement.startswith("验证门拦截"):
+                raw_blobs.append(c.statement[:120])
+        for node in list(state.blackboard.attack_surface.values())[:10]:
+            if node.status != "dead":
+                raw_blobs.append(f"{node.surface_type} {node.notes[:100]}")
+        for snippet in (recent_outputs or [])[-6:]:
+            if snippet:
+                raw_blobs.append(snippet[:220])
+
+        cleaned_tokens: list[str] = []
+        seen: set[str] = set()
+        for blob in raw_blobs:
+            sanitized = cls._RAG_IP_RE.sub(" ", blob)
+            sanitized = cls._RAG_HEX_RE.sub(" ", sanitized)
+            sanitized = re.sub(r"https?://\S+", " ", sanitized)
+            sanitized = re.sub(r"/(?:app|tmp|var|usr|etc|home)/\S+", " ", sanitized)
+            for m in cls._RAG_TOKEN_RE.findall(sanitized):
+                tok = m.strip("._-").lower()
+                if not tok or len(tok) < 2:
+                    continue
+                if tok in cls._RAG_STOPWORDS or tok in seen:
+                    continue
+                seen.add(tok)
+                cleaned_tokens.append(tok)
+                if len(cleaned_tokens) >= 24:
+                    break
+            if len(cleaned_tokens) >= 24:
+                break
+
+        query_parts: list[str] = []
+        total_len = 0
+        for tok in cleaned_tokens:
+            add_len = len(tok) + (1 if query_parts else 0)
+            if total_len + add_len > 256:
+                break
+            query_parts.append(tok)
+            total_len += add_len
+        query = " ".join(query_parts).strip()
+
+        exclude_terms: list[str] = []
+        excl_seen: set[str] = set()
+        for dead in state.blackboard.ruled_out[-8:]:
+            item_clean = cls._RAG_IP_RE.sub(" ", f"{dead.item} {dead.reason[:80]}")
+            for m in cls._RAG_TOKEN_RE.findall(item_clean):
+                etok = m.strip("._-").lower()
+                if len(etok) < 2 or etok in cls._RAG_STOPWORDS or etok in excl_seen:
+                    continue
+                if etok in seen and len(cleaned_tokens) <= 3:
+                    continue
+                excl_seen.add(etok)
+                exclude_terms.append(etok)
+                if len(exclude_terms) >= 8:
+                    break
+            if len(exclude_terms) >= 8:
+                break
+        return query, exclude_terms
+
+    async def _run_auto_rag(
+        self,
+        *,
+        challenge: ChallengeSpec,
+        state: ChallengeCheckpoint,
+        anchor: Literal["bootstrap", "supervisor", "reasoner"],
+        recent_outputs: list[str] | None = None,
+    ) -> str:
+        """Just-in-Time dual-anchor offline RAG returning compact <=950 char Markdown (or '' when low signal)."""
+        if not self.settings.enable_docs_search:
+            return ""
+        if anchor == "bootstrap" and not self.settings.budget.enable_auto_rag_on_bootstrap:
+            return ""
+        if anchor in ("supervisor", "reasoner") and not self.settings.budget.enable_auto_rag_on_stagnation:
+            return ""
+
+        query, exclude_terms = self._extract_rag_query_from_state(
+            challenge, state, recent_outputs=recent_outputs
+        )
+        if not query:
+            self.logger.log_event(
+                "auto_rag_skipped_or_empty",
+                challenge_id=challenge.challenge_id,
+                data={"anchor": anchor, "query": "", "reason": "no_signal_tokens"},
+            )
+            return ""
+
+        max_hits = max(1, min(int(self.settings.budget.auto_rag_max_hits or 3), 5))
+        min_score = float(self.settings.budget.auto_rag_min_score_threshold or 0.0)
+        already = set(state.injected_rag_doc_ids)
+        fetch_limit = min(12, max_hits + len(already) + 2)
+
+        t0 = time.monotonic()
+        try:
+            hits = await asyncio.to_thread(
+                search_docs,
+                query,
+                corpus_version=self.settings.corpus_version,
+                limit=fetch_limit,
+                kb_dir=self.settings.kb_dir,
+                enabled=self.settings.enable_docs_search,
+                mode="all",
+                evolution_db_dir=self.settings.evolution_db_dir,
+                diversify_modes=True,
+                exclude_terms=exclude_terms or None,
+            )
+        except Exception as exc:
+            self.logger.log_event(
+                "auto_rag_skipped_or_empty",
+                challenge_id=challenge.challenge_id,
+                data={"anchor": anchor, "query": query[:120], "reason": f"error:{type(exc).__name__}"},
+            )
+            return ""
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+
+        loaded_skill_files = {
+            SKILL_FILE_MAPPING[lbl]
+            for lbl in [challenge.category, *challenge.tags]
+            if lbl in SKILL_FILE_MAPPING
+        }
+        picked = []
+        for h in hits:
+            if h.doc_id in already:
+                continue
+            # Never waste an auto-RAG slot re-injecting system_core.md or the active domain skill already in messages[:2]
+            doc_low = h.doc_id.lower()
+            if doc_low.endswith("prompts/system_core.md"):
+                continue
+            if any(doc_low.endswith(f"prompts/skills/{sf}") for sf in loaded_skill_files):
+                continue
+            if min_score > 0.0 and float(h.score) < min_score:
+                continue
+            picked.append(h)
+            already.add(h.doc_id)
+            if len(picked) >= max_hits:
+                break
+
+        if not picked:
+            self.logger.log_event(
+                "auto_rag_skipped_or_empty",
+                challenge_id=challenge.challenge_id,
+                data={
+                    "anchor": anchor,
+                    "query": query[:120],
+                    "reason": "no_new_high_confidence_hits",
+                    "raw_hits": len(hits),
+                    "elapsed_ms": elapsed_ms,
+                },
+            )
+            return ""
+
+        header = "[离线参考线索·须结合当前靶机实证]"
+        lines: list[str] = [header]
+        served_ids: list[str] = []
+        for idx, hit in enumerate(picked, 1):
+            compact_snip = re.sub(r"\s+", " ", (hit.snippet or "").strip())[:280]
+            entry = f"{idx}. `{hit.doc_id}` ({hit.span}): {compact_snip}"
+            candidate_text = "\n".join([*lines, entry])
+            if len(candidate_text) > 950:
+                rem = 950 - len("\n".join(lines)) - 1
+                if rem >= 60:
+                    lines.append(entry[:rem])
+                    served_ids.append(hit.doc_id)
+                break
+            lines.append(entry)
+            served_ids.append(hit.doc_id)
+
+        if not served_ids:
+            return ""
+
+        for did in served_ids:
+            if did not in state.injected_rag_doc_ids:
+                state.injected_rag_doc_ids.append(did)
+            if did not in state.served_rag_doc_ids:
+                state.served_rag_doc_ids.append(did)
+        state.auto_rag_triggers += 1
+        state.auto_rag_total_hits += len(served_ids)
+        self.logger.log_event(
+            "auto_rag_injected",
+            challenge_id=challenge.challenge_id,
+            data={
+                "anchor": anchor,
+                "query": query[:160],
+                "hits": len(served_ids),
+                "doc_ids": served_ids,
+                "elapsed_ms": elapsed_ms,
+            },
+        )
+        return "\n".join(lines)[:950]
+
+    def _record_manual_search_docs_metrics(self, state: ChallengeCheckpoint, result: ToolResult) -> None:
+        state.tool_search_docs_calls += 1
+        summary = result.summary or ""
+        if (not result.ok) or ("No KB/doc matches" in summary):
+            state.tool_search_docs_zero_hits += 1
+            return
+        for did in self._SEARCH_DOCS_HIT_LINE_RE.findall(summary):
+            if did and did not in state.served_rag_doc_ids:
+                state.served_rag_doc_ids.append(did)
+
+    def _apply_tool_diagnostic_lifts(
+        self,
+        *,
+        tc_name: str,
+        tc_args: dict[str, Any],
+        result: ToolResult,
+        state: ChallengeCheckpoint,
+        challenge_id: str,
+    ) -> str:
+        """Lift high-signal tool diagnostics into Blackboard / next-turn hint (v0.8.1)."""
+        summary = result.summary or ""
+        if tc_name == "search_docs":
+            self._record_manual_search_docs_metrics(state, result)
+            return ""
+
+        if tc_name == "batch_probe" and (
+            "疑似统一模板" in summary or "软404基线响应" in summary or "软404" in summary
+        ):
+            raw_url = str(tc_args.get("url") or "").strip() or "(batch_probe_target)"
+            norm_url = raw_url.rstrip("/") or raw_url
+            if norm_url not in state.lifted_soft404_urls:
+                state.lifted_soft404_urls.append(norm_url)
+                state.blackboard.rule_out(
+                    f"soft404_uniform:{norm_url}",
+                    reason="batch_probe 检出>=60%逐字节一致软404/统一模板基线响应，勿重复在同路由盲目 fuzz",
+                    step=state.global_step,
+                )
+                self.logger.log_event(
+                    "diagnostic_soft404_lifted",
+                    challenge_id=challenge_id,
+                    data={"url": norm_url, "step": state.global_step},
+                )
+            return ""
+
+        if tc_name == "binary_inspect":
+            if "function_not_found" in summary:
+                state.binary_fn_not_found_streak += 1
+                if state.binary_fn_not_found_streak >= 2:
+                    self.logger.log_event(
+                        "diagnostic_binary_afl_hint",
+                        challenge_id=challenge_id,
+                        data={"streak": state.binary_fn_not_found_streak, "step": state.global_step},
+                    )
+                    return (
+                        '\n[工具联动建议] 连续多次 function_not_found，'
+                        '建议先调用 binary_inspect(action="disasm_func", function_name="afl") 枚举真实函数/地址。'
+                    )
+            elif result.ok:
+                state.binary_fn_not_found_streak = 0
+        return ""
 
     def _build_fresh_epoch_messages(
         self,
@@ -1302,6 +1646,15 @@ class SolverLoop:
                 content = result.summary
                 if result.full_log_path and result.full_log_path not in content:
                     content += f"\n[full_log_path={result.full_log_path}]"
+                diag_hint = self._apply_tool_diagnostic_lifts(
+                    tc_name=tc.name,
+                    tc_args=tc.arguments,
+                    result=result,
+                    state=state,
+                    challenge_id=challenge.challenge_id,
+                )
+                if diag_hint:
+                    content += diag_hint
                 if idx == len(resp.tool_calls) - 1:
                     rem_steps_w = max(0, max_steps - local_steps)
                     rem_sec_w = (
@@ -2017,12 +2370,24 @@ class SolverLoop:
 
         # Build ONE continuous long-context conversation preserving messages[:2] byte-for-byte
         if len(state.messages) < 2 or state.messages[0].get("content") != self.system_prompt:
+            # Anchor A (Bootstrap Just-in-Time Auto-RAG): injected ONCE into initial context, never mutating messages[:2] later
+            init_experiences_md = experiences_md
+            auto_rag_md = await self._run_auto_rag(
+                challenge=challenge,
+                state=state,
+                anchor="bootstrap",
+                recent_outputs=recent_tool_outputs,
+            )
+            if auto_rag_md:
+                init_experiences_md = (
+                    f"{init_experiences_md}\n\n{auto_rag_md}" if init_experiences_md.strip() else auto_rag_md
+                )
             state.messages = build_epoch_initial_messages(
                 system_prompt=self.system_prompt,
                 challenge=challenge,
                 skill_content=skill_content,
                 blackboard_snapshot=self._ensure_clean_blackboard_snapshot(challenge, state),
-                experiences_md=experiences_md,
+                experiences_md=init_experiences_md,
                 handoff_summary=state.current_handoff_summary,
             )
             state.sessions_used += 1
@@ -2274,6 +2639,15 @@ class SolverLoop:
                 content = result.summary
                 if result.full_log_path and result.full_log_path not in content:
                     content += f"\n[full_log_path={result.full_log_path}]"
+                diag_hint = self._apply_tool_diagnostic_lifts(
+                    tc_name=tc.name,
+                    tc_args=tc.arguments,
+                    result=result,
+                    state=state,
+                    challenge_id=challenge.challenge_id,
+                )
+                if diag_hint:
+                    content += diag_hint
                 if idx == len(resp.tool_calls) - 1:
                     rem_sec_c = (
                         int(max(0.0, round_deadline - time.monotonic()))
@@ -2328,19 +2702,23 @@ class SolverLoop:
                     challenge_id=challenge.challenge_id,
                     data={"solver_mode": "continuous", "detail": loop_desc, "step": state.global_step},
                 )
-                state.messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            f"[防死循环护栏] 检测到重复无增量循环（{loop_desc}），"
-                            "禁止继续同路径穷举，请立即切换假设或标记死路让槽。"
-                        ),
-                    }
+                loop_rag_md = await self._run_auto_rag(
+                    challenge=challenge,
+                    state=state,
+                    anchor="supervisor",
+                    recent_outputs=recent_tool_outputs,
                 )
+                loop_msg = (
+                    f"[防死循环护栏] 检测到重复无增量循环（{loop_desc}），"
+                    "禁止继续同路径穷举，请立即切换假设或标记死路让槽。"
+                )
+                if loop_rag_md:
+                    loop_msg += f"\n\n{loop_rag_md}"
+                state.messages.append({"role": "user", "content": loop_msg})
                 consecutive_zero_progress_reviews += 1
                 recent_tool_calls.clear()
 
-            # Module 2.3: On-demand pure-Blackboard state Supervisor escalation when stagnant
+            # Module 2.3 + v0.8.1 Anchor B: On-demand pure-Blackboard state Supervisor escalation with fresh RAG cards
             sup_thresh = max(3, int(self.settings.budget.continuous_stagnant_supervisor_steps))
             sup_max = max(0, int(self.settings.budget.continuous_max_supervisor_reviews))
             if (
@@ -2355,22 +2733,31 @@ class SolverLoop:
                     current_step=state.global_step,
                     enabled=self.settings.enable_advisor_review,
                 )
+                sup_rag_md = await self._run_auto_rag(
+                    challenge=challenge,
+                    state=state,
+                    anchor="supervisor",
+                    recent_outputs=recent_tool_outputs,
+                )
+                sup_user_content = (
+                    f"## 题目: {challenge.challenge_id} ({challenge.category})\n"
+                    f"## 审校裁决: {verdict.verdict} | 矛盾={verdict.contradictions}\n\n"
+                    f"{self._ensure_clean_blackboard_snapshot(challenge, state)}"
+                )
+                if sup_rag_md:
+                    sup_user_content += f"\n\n{sup_rag_md}"
                 sup_msgs = [
                     {
                         "role": "system",
                         "content": (
-                            "你是 Tihu-Agent 的只读状态督导（Supervisor）。仅根据黑板摘要与审校状态，"
+                            "你是 Tihu-Agent 的只读状态督导（Supervisor）。仅根据黑板摘要、审校状态与离线参考线索，"
                             "用不超过 6 行精炼中文指出：1) 应立即剪枝的死路；2) 2 个最高价值的全新切入假设与工具动作。"
                             "不要输出冗长铺垫。"
                         ),
                     },
                     {
                         "role": "user",
-                        "content": (
-                            f"## 题目: {challenge.challenge_id} ({challenge.category})\n"
-                            f"## 审校裁决: {verdict.verdict} | 矛盾={verdict.contradictions}\n\n"
-                            f"{self._ensure_clean_blackboard_snapshot(challenge, state)}"
-                        ),
+                        "content": sup_user_content,
                     },
                 ]
                 sup_tier: ModelTier = self.settings.budget.reasoner_tier
@@ -2752,6 +3139,15 @@ class SolverLoop:
                     )
 
         # Macro Cairn Cycle: Phase 2 Reason -> Phase 3 Concurrent/Deep Explore -> Phase 4 Conclude & Gate
+        # Anchor A (Cairn Bootstrap -> Reasoner transition): fetch once if not yet injected
+        cairn_bootstrap_rag_md = ""
+        if not state.injected_rag_doc_ids:
+            cairn_bootstrap_rag_md = await self._run_auto_rag(
+                challenge=challenge,
+                state=state,
+                anchor="bootstrap",
+                recent_outputs=cairn_recent_outputs,
+            )
         rounds_this_slice = 0
         last_round_promising = False
         strong_signal_in_slice = state.multi_flag_detected
@@ -2879,6 +3275,22 @@ class SolverLoop:
             step_cap = eff_step_cap
             remaining_steps = max(1, step_cap - cstats.steps_used)
             experiences_md = self._retrieve_experiences_md(challenge, state.blackboard)
+            # Anchor A (first round after bootstrap) & Anchor B (stagnant_rounds >= 1) Just-in-Time RAG for Reasoner
+            round_rag_md = cairn_bootstrap_rag_md
+            cairn_bootstrap_rag_md = ""
+            if state.stagnant_rounds >= 1:
+                stag_rag_md = await self._run_auto_rag(
+                    challenge=challenge,
+                    state=state,
+                    anchor="reasoner",
+                    recent_outputs=cairn_recent_outputs,
+                )
+                if stag_rag_md:
+                    round_rag_md = f"{round_rag_md}\n\n{stag_rag_md}" if round_rag_md else stag_rag_md
+            if round_rag_md:
+                experiences_md = (
+                    f"{experiences_md}\n\n{round_rag_md}" if experiences_md.strip() else round_rag_md
+                )
             reasoner_msgs = self._build_reasoner_messages(
                 challenge=challenge,
                 state=state,

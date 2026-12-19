@@ -398,7 +398,7 @@ class TestV054FastTrackAndZeroSignal(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(BudgetConfig().enable_fast_track_single_entry)
         self.assertEqual(BudgetConfig().zero_signal_revisit_sec, 360.0)
         self.assertEqual(BudgetConfig().zero_signal_stagnant_rounds, 3)
-        self.assertEqual(Settings(_env_file=None).corpus_version, "v0.8.0")
+        self.assertEqual(Settings(_env_file=None).corpus_version, "v0.8.1")
 
     async def test_fast_track_single_entry_skips_pro_round1_and_restores_round2(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

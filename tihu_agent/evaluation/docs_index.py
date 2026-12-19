@@ -1,4 +1,4 @@
-"""Read-only SQLite FTS5 + BM25 documentation, KB, and Experience search engine (v0.8.0)."""
+"""Read-only SQLite FTS5 + BM25 documentation, KB, and Experience search engine (v0.8.1)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import re
 import sqlite3
 import threading
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Sequence
 
 from pydantic import BaseModel
 
@@ -23,7 +23,7 @@ _CACHE_LOCK = threading.RLock()
 _PREBUILT_DOC_IDS_CACHE: dict[tuple[str, int, int], frozenset[str]] = {}
 _LOCAL_ROWS_CACHE: dict[
     tuple[str, str, str, tuple[tuple[str, int, int], ...]],
-    list[tuple[str, str, str, str, str, str, int, int, str, int]],
+    tuple[tuple[str, str, str, str, str, str, int, int, str, int], ...],
 ] = {}
 CategoryMode = Literal["all", "technique", "advisory", "payload", "topic", "experience"]
 
@@ -39,13 +39,43 @@ class DocSearchHit(BaseModel):
 
 
 _SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
+    # Core Web / Injection
     ("xss", "跨站脚本", "跨站"),
-    ("ssti", "模板注入"),
-    ("lfi", "文件包含"),
+    ("ssti", "模板注入", "jinja2", "twig"),
+    ("lfi", "文件包含", "目录遍历", "path traversal"),
     ("sqli", "sql注入", "sql"),
-    ("race", "竞态", "并发竞争"),
-    ("prompt", "提示注入"),
+    ("race", "竞态", "并发竞争", "toctou"),
+    ("prompt", "提示注入", "越狱"),
     ("injection", "注入"),
+    ("ssrf", "服务端请求伪造", "内网探测"),
+    ("deserialization", "deserialize", "反序列化"),
+    ("idor", "越权", "水平越权", "垂直越权", "bola", "权限绕过"),
+    ("jwt", "令牌", "token", "jwks", "jku"),
+    ("prototype", "原型链", "原型污染", "proto"),
+    ("waf", "403", "406", "绕过", "bypass"),
+    ("upload", "文件上传", "上传绕过"),
+    ("csrf", "跨站请求伪造"),
+    ("xxe", "外部实体", "xml注入"),
+    ("graphql", "图查询", "introspection"),
+    ("nextjs", "dify", "comfyui", "n8n"),
+    # Binary / Reverse / Pwn
+    ("binary", "二进制", "elf", "可执行文件"),
+    ("reverse", "逆向", "逆向分析"),
+    ("golang", "go语言", "gopclntab", "pclntab"),
+    ("stripped", "去符号", "无符号"),
+    ("decompile", "反编译", "r2ghidra", "pdg", "ghidra"),
+    ("vm", "虚拟机", "字节码", "opcode"),
+    ("pwn", "栈溢出", "堆溢出", "rop", "buffer overflow"),
+    # Lateral / Cloud / Multi-stage
+    ("pivot", "跳板", "内网穿透", "横向", "横移"),
+    ("tunnel", "隧道", "chisel", "ligolo", "socks"),
+    ("smb", "ldap", "kerberos", "域控", "active directory", "gpp", "ntlm"),
+    ("cloud", "云安全", "metadata", "imds", "iam", "s3", "sas", "k8s"),
+    # Non-HTTP protocols
+    ("telnet", "iac"),
+    ("jdwp", "5005", "java调试"),
+    ("rpc", "grpc", "xmlrpc", "jsonrpc"),
+    ("ssh", "私钥", "authorized_keys"),
 )
 
 
@@ -76,12 +106,43 @@ def _expand_query_synonyms(query: str, core_tokens: set[str]) -> set[str]:
     q_low = query.lower()
     expanded: set[str] = set()
     for grp in _SYNONYM_GROUPS:
-        if any(term in core_tokens or term in q_low for term in grp):
+        matched_group = False
+        for term in grp:
+            if term in core_tokens:
+                matched_group = True
+                break
+            if (not term.isascii() or len(term) >= 3) and term in q_low:
+                matched_group = True
+                break
+        if matched_group:
             for term in grp:
                 expanded |= _tokenize(term)
     if "prompt injection" in q_low or "提示注入" in q_low:
         expanded |= {"prompt", "injection", "提示注入", "提示", "注入"}
     return expanded - core_tokens
+
+
+def _base_doc_key(doc_id: str) -> str:
+    """Normalize doc_id to its base document key (stripping section anchors) for doc-level dedup."""
+    raw = str(doc_id or "").strip().lower()
+    if "#" in raw:
+        raw = raw.split("#", 1)[0].strip()
+    return raw
+
+
+def _build_exclude_tokens(exclude_terms: Sequence[str] | None) -> set[str]:
+    if not exclude_terms:
+        return set()
+    tokens: set[str] = set()
+    for term in exclude_terms:
+        t_str = str(term or "").strip()
+        if not t_str:
+            continue
+        tokens |= _tokenize(t_str)
+        safe = _sanitize_fts_term(t_str)
+        if len(safe) >= 2:
+            tokens.add(safe)
+    return tokens
 
 
 def _sanitize_fts_term(raw: str) -> str:
@@ -434,7 +495,8 @@ def _query_fts5_table(
     query: str,
     q_tokens: set[str],
     syn_tokens: set[str],
-) -> list[tuple[tuple[float, int, int, int], str, DocSearchHit]]:
+    exclude_tokens: set[str] | None = None,
+) -> list[tuple[tuple[float, int, int, int], str, str, DocSearchHit]]:
     if not fts_query:
         return []
     cols_info = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
@@ -484,7 +546,8 @@ def _query_fts5_table(
         except sqlite3.OperationalError:
             return []
 
-    scored_by_doc: dict[str, list[tuple[tuple[float, int, int, int], str, DocSearchHit]]] = {}
+    scored_by_doc: dict[str, list[tuple[tuple[float, int, int, int], str, str, DocSearchHit]]] = {}
+    excl_toks = exclude_tokens or set()
     for row in raw_rows:
         doc_id = str(row[0] or "")
         cat_mode = str(row[1] or "technique")
@@ -534,6 +597,11 @@ def _query_fts5_table(
             score *= 1.1
         if cat_mode == "experience":
             score *= 1.35 if mode == "experience" else 1.05
+        # Corrective RAG soft dead-end demotion (never hard-deletes sole clues)
+        if excl_toks:
+            excl_overlap = len(excl_toks & c_tokens)
+            if excl_overlap > 0:
+                score *= max(0.20, 0.50 ** min(3, excl_overlap))
 
         cap = 1200 if (src_prio == 1 or is_community or cat_mode == "experience") else 800
         if is_community:
@@ -554,6 +622,7 @@ def _query_fts5_table(
             (
                 rank_key,
                 sec_key,
+                cat_mode,
                 DocSearchHit(
                     doc_id=doc_id,
                     revision=revision,
@@ -564,16 +633,16 @@ def _query_fts5_table(
             )
         )
 
-    out: list[tuple[tuple[float, int, int, int], str, DocSearchHit]] = []
+    out: list[tuple[tuple[float, int, int, int], str, str, DocSearchHit]] = []
     for doc_id, cands in scored_by_doc.items():
         cands.sort(key=lambda item: item[0], reverse=True)
         seen_sec: set[str] = set()
         picked = 0
-        for rkey, sec_key, hit in cands:
+        for rkey, sec_key, cmode, hit in cands:
             if sec_key in seen_sec:
                 continue
             seen_sec.add(sec_key)
-            out.append((rkey, sec_key, hit))
+            out.append((rkey, sec_key, cmode, hit))
             picked += 1
             if picked >= 2:
                 break
@@ -612,7 +681,7 @@ def _get_missing_local_rows_cached(
     kb_dir: Path | None,
     corpus_version: str,
     exclude_doc_ids: frozenset[str] | set[str],
-) -> list[tuple[str, str, str, str, str, str, int, int, str, int]]:
+) -> tuple[tuple[str, str, str, str, str, str, int, int, str, int], ...]:
     candidates: list[tuple[str, Path, bool, bool]] = []
     sig_items: list[tuple[str, int, int]] = []
     for doc_id, path, is_kb, is_prompt in _collect_safe_doc_files(root, kb_dir=kb_dir):
@@ -626,7 +695,7 @@ def _get_missing_local_rows_cached(
         candidates.append((doc_id, path, is_kb, is_prompt))
 
     if not candidates:
-        return []
+        return ()
 
     cache_key = (str(root), str(kb_dir or ""), corpus_version, tuple(sig_items))
     with _CACHE_LOCK:
@@ -664,17 +733,87 @@ def _get_missing_local_rows_cached(
                     1 if is_intro else 0,
                 )
             )
+    frozen_rows = tuple(rows)
     with _CACHE_LOCK:
         if len(_LOCAL_ROWS_CACHE) >= 16:
             _LOCAL_ROWS_CACHE.clear()
-        _LOCAL_ROWS_CACHE[cache_key] = rows
-    return rows
+        _LOCAL_ROWS_CACHE[cache_key] = frozen_rows
+    return frozen_rows
+
+
+def _select_diversified_hits(
+    all_candidates: list[tuple[tuple[float, int, int, int], str, str, DocSearchHit]],
+    *,
+    limit: int,
+    mode: CategoryMode,
+    diversify_modes: bool,
+) -> list[DocSearchHit]:
+    """Select up to `limit` hits with doc-level dedup (max 1 per base doc first) and optional mode quota."""
+    if not all_candidates or limit <= 0:
+        return []
+
+    all_candidates.sort(key=lambda item: item[0], reverse=True)
+    selected: list[tuple[tuple[float, int, int, int], str, str, DocSearchHit]] = []
+    seen_base_docs: set[str] = set()
+    seen_keys: set[tuple[str, str]] = set()
+
+    def _try_add(item: tuple[tuple[float, int, int, int], str, str, DocSearchHit], *, allow_dup_doc: bool) -> bool:
+        _, _, _, hit = item
+        uniq = (hit.doc_id, hit.span)
+        if uniq in seen_keys:
+            return False
+        bkey = _base_doc_key(hit.doc_id)
+        if not allow_dup_doc and bkey in seen_base_docs:
+            return False
+        selected.append(item)
+        seen_keys.add(uniq)
+        seen_base_docs.add(bkey)
+        return True
+
+    # Always preserve the #1 highest-scoring match first
+    _try_add(all_candidates[0], allow_dup_doc=False)
+    top_score = float(all_candidates[0][0][0])
+
+    # Tiered mode quota when mode="all" and limit >= 3: ensure high-value experience/advisory/payload aren't drowned
+    if diversify_modes and mode == "all" and limit >= 3 and len(selected) < limit:
+        min_quota_score = top_score * 0.25
+        already_modes = {selected[0][2]}
+        for target_mode in ("experience", "advisory", "payload"):
+            if len(selected) >= limit:
+                break
+            if target_mode in already_modes:
+                continue
+            for item in all_candidates:
+                if item[2] != target_mode:
+                    continue
+                if float(item[0][0]) < min_quota_score:
+                    break
+                if _try_add(item, allow_dup_doc=False):
+                    already_modes.add(target_mode)
+                    break
+
+    # Pass 1: fill remaining slots with strictly distinct base documents
+    for item in all_candidates:
+        if len(selected) >= limit:
+            break
+        _try_add(item, allow_dup_doc=False)
+
+    # Pass 2: only if unique base documents < limit, allow a 2nd section from an already-seen document
+    if len(selected) < limit:
+        for item in all_candidates:
+            if len(selected) >= limit:
+                break
+            _try_add(item, allow_dup_doc=True)
+
+    # Sort selected items by descending score so best match stays first
+    selected.sort(key=lambda item: item[0], reverse=True)
+    return [hit for _, _, _, hit in selected[:limit]]
 
 
 def search_docs(
     query: str,
     *,
-    corpus_version: str = "v0.8.0",
+    corpus_version: str = "v0.8.1",
     limit: int = 5,
     project_root: Path | None = None,
     kb_dir: Path | None = None,
@@ -682,6 +821,8 @@ def search_docs(
     mode: CategoryMode = "all",
     prebuilt_db_path: Path | None = None,
     evolution_db_dir: Path | None = None,
+    diversify_modes: bool = True,
+    exclude_terms: Sequence[str] | None = None,
 ) -> list[DocSearchHit]:
     """Search prebuilt SQLite FTS5 corpus, local KB/docs fallback, and isolated ExperienceMemory."""
     if not enabled or limit <= 0:
@@ -700,6 +841,7 @@ def search_docs(
     fts_query = _build_safe_fts5_query(query, q_tokens, syn_tokens)
     if not fts_query:
         return []
+    excl_tokens = _build_exclude_tokens(exclude_terms)
 
     root = (project_root or PROJECT_ROOT).resolve()
     resolved_kb = Path(kb_dir).resolve() if kb_dir else (root / "tihu_agent" / "kb").resolve()
@@ -714,7 +856,7 @@ def search_docs(
                 cand_prebuilt = p
                 break
 
-    all_candidates: list[tuple[tuple[float, int, int, int], str, DocSearchHit]] = []
+    all_candidates: list[tuple[tuple[float, int, int, int], str, str, DocSearchHit]] = []
     prebuilt_doc_ids: frozenset[str] = frozenset()
 
     # 1. Read-only prebuilt SQLite FTS5 corpus (authoritative + distilled community packs)
@@ -731,6 +873,7 @@ def search_docs(
                     query=query,
                     q_tokens=q_tokens,
                     syn_tokens=syn_tokens,
+                    exclude_tokens=excl_tokens,
                 )
             )
             prebuilt_doc_ids = _get_prebuilt_doc_ids_cached(conn_ro, cand_prebuilt)
@@ -766,6 +909,7 @@ def search_docs(
                         query=query,
                         q_tokens=q_tokens,
                         syn_tokens=syn_tokens,
+                        exclude_tokens=excl_tokens,
                     )
                 )
             finally:
@@ -785,10 +929,15 @@ def search_docs(
                         query=query,
                         q_tokens=q_tokens,
                         syn_tokens=syn_tokens,
+                        exclude_tokens=excl_tokens,
                     )
                 )
         finally:
             exp_conn.close()
 
-    all_candidates.sort(key=lambda item: item[0], reverse=True)
-    return [hit for _, _, hit in all_candidates[:limit]]
+    return _select_diversified_hits(
+        all_candidates,
+        limit=limit,
+        mode=mode,
+        diversify_modes=diversify_modes,
+    )

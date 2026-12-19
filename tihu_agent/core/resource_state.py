@@ -93,6 +93,7 @@ class RunManifest(BaseModel):
     total_llm_calls: int = 0
     total_container_starts: int = 0
     total_hints_unlocked: int = 0
+    rag_metrics: dict[str, Any] = Field(default_factory=dict)
     per_challenge_summary: dict[str, dict[str, Any]] = Field(default_factory=dict)
     task_coverage: dict[str, TaskCoverage] = Field(default_factory=dict)
     pending_reconcile: list[ResourceRecord] = Field(default_factory=list)

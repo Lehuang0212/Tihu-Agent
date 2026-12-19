@@ -30,6 +30,11 @@ class DocsSearchTool(BaseTool):
                 "enum": ["all", "technique", "advisory", "payload", "experience"],
                 "description": "Category filter (default 'all').",
             },
+            "exclude_terms": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Optional dead-end terms to demote in ranking.",
+            },
         },
         "required": ["query"],
         "additionalProperties": False,
@@ -40,7 +45,7 @@ class DocsSearchTool(BaseTool):
         *,
         project_root: Path | None = None,
         kb_dir: Path | None = None,
-        corpus_version: str = "v0.8.0",
+        corpus_version: str = "v0.8.1",
         enabled: bool = True,
         prebuilt_db_path: Path | None = None,
         evolution_db_dir: Path | None = None,
@@ -62,6 +67,12 @@ class DocsSearchTool(BaseTool):
         limit = max(1, min(int(kwargs.get("limit", 4) or 4), 8))
         raw_mode = str(kwargs.get("mode", "all") or "all").strip().lower()
         mode: CategoryMode = raw_mode if raw_mode in _VALID_MODES else "all"  # type: ignore[assignment]
+        raw_exclude = kwargs.get("exclude_terms")
+        exclude_terms: list[str] | None = (
+            [str(t).strip() for t in raw_exclude if str(t).strip()]
+            if isinstance(raw_exclude, (list, tuple))
+            else None
+        )
         hits = await asyncio.to_thread(
             search_docs,
             query,
@@ -73,6 +84,8 @@ class DocsSearchTool(BaseTool):
             mode=mode,
             prebuilt_db_path=self.prebuilt_db_path,
             evolution_db_dir=self.evolution_db_dir,
+            diversify_modes=True,
+            exclude_terms=exclude_terms,
         )
         if not hits:
             return ToolResult(ok=True, summary=f"No KB/doc matches found for query: {query!r}")

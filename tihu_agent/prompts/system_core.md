@@ -10,7 +10,7 @@
 
 ## 2. 工具路由
 - **批量并发**：多载荷探测（XSS/SSTI/LFI/SQLi）首选 `batch_probe(action="fuzz_payloads")`，竞态首选 `batch_probe(action="race_burst")`；均自动复用 `session_name` Cookie。
-- **会话与按需侦测**：黑板 `auth_sessions` 已有罐直接传 `session_name` 勿重登；常规交互用 `http_client`、`code_inspect`、`binary_inspect(action, function_name)`、`agent_prober`、`python_exec`（`save_name` 复用脚本）、`bash_exec`、`browser_inspect`（JS/DOM）、`callback_listener`（盲打外带）；查打法 `search_docs`，大面排查 `run_subagent`；参数规范见技能指南与 `kb/`。
+- **会话与按需侦测**：黑板 `auth_sessions` 已有罐直接传 `session_name` 勿重登；常规交互用 `http_client`、`code_inspect`、`binary_inspect(action, function_name)`、`agent_prober`、`python_exec`（`save_name` 复用脚本）、`bash_exec`、`browser_inspect`（JS/DOM）、`callback_listener`（盲打外带）；查打法 `search_docs(query, mode=all|technique|advisory|payload|experience)`，大面排查 `run_subagent`；参数规范见技能指南与 `kb/`。
 - **脚本沉淀**：已验证的多阶段脚本写入题目 `solve_scripts/`（黑板快照有实际路径），容器重建后优先重放恢复前置状态。
 
 ## 3. 停损与输出

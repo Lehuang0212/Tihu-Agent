@@ -415,8 +415,8 @@ class TestV060Upgrade(unittest.IsolatedAsyncioTestCase):
             )
             self.assertTrue(hits)
             self.assertEqual(hits[0].doc_id, "tihu_agent/kb/cve_advisories.md")
-            self.assertTrue(hits[0].revision.startswith("v0.8.0:"))
-            self.assertEqual(DocsSearchTool().corpus_version, "v0.8.0")
+            self.assertTrue(hits[0].revision.startswith("v0.8.1:"))
+            self.assertEqual(DocsSearchTool().corpus_version, "v0.8.1")
 
             py_tool = PythonTool()
             res_py = await py_tool.execute(code="import time; time.sleep(5)", timeout_sec=0.3)

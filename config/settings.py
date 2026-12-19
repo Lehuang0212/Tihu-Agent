@@ -122,6 +122,12 @@ class BudgetConfig(BaseModel):
     continuous_min_steps_before_stop: int = 20
     continuous_enable_on_demand_subagent: bool = True
 
+    # v0.8.1 Just-in-Time dual-anchor offline RAG switches
+    enable_auto_rag_on_bootstrap: bool = True
+    enable_auto_rag_on_stagnation: bool = True
+    auto_rag_max_hits: int = 3
+    auto_rag_min_score_threshold: float = 1.2
+
     # v0.5 / v0.8 Three-tier escalation (Flash -> Pro Takeover with cooldown)
     pro_takeover_max_steps: int = 9
     pro_takeover_stagnant_trigger: int = 2
@@ -204,7 +210,7 @@ class Settings(BaseSettings):
     offpeak_mode: bool = False
     enable_docs_search: bool = True
     enable_advisor_review: bool = True
-    corpus_version: str = "v0.8.0"
+    corpus_version: str = "v0.8.1"
     max_concurrent_challenges: int | None = Field(
         default=None,
         validation_alias=AliasChoices("TIHU_MAX_CONCURRENT_CHALLENGES", "MAX_CONCURRENT_CHALLENGES"),
