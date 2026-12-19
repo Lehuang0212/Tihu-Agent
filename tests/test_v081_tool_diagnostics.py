@@ -23,10 +23,7 @@ PY = sys.executable
 
 class TestRunSubprocessDiagnostics(unittest.IsolatedAsyncioTestCase):
     async def test_nonzero_exit_empty_output_gets_diagnosis(self) -> None:
-        if sys.platform == "win32":
-            res = await run_subprocess_safe(["cmd", "/c", "exit", "3"])
-        else:
-            res = await run_subprocess_safe(["false"])
+        res = await run_subprocess_safe([PY, "-c", "import sys; sys.exit(3)"])
         self.assertFalse(res.ok)
         self.assertIn("[诊断] 退出码=3", res.summary)
         self.assertIn("command -v", res.summary)

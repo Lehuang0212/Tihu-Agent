@@ -375,6 +375,8 @@ class TestV081RagAndSync(unittest.IsolatedAsyncioTestCase):
             env = dict(os.environ)
             env["TIHU_WORKSPACE_DIR"] = str(ws)
             env["TIHU_BUDGET__SOLVER_MODE"] = "continuous"
+            env["PYTHONIOENCODING"] = "utf-8"
+            repo_root = str(Path(__file__).resolve().parent.parent)
             proc = subprocess.run(
                 [
                     sys.executable,
@@ -388,9 +390,12 @@ class TestV081RagAndSync(unittest.IsolatedAsyncioTestCase):
                     "--max-cycles",
                     "3",
                 ],
+                cwd=repo_root,
                 env=env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
             )
             self.assertEqual(proc.returncode, 0, msg=f"CLI failed: {proc.stderr}\n{proc.stdout}")

@@ -152,6 +152,7 @@ jobs:
           PY
           EOF
           docker run --rm "tihu-agent:${IMAGE_TAG}" --mode cli --platform mock --offline-mock --max-cycles 3
+          docker run --rm -e TIHU_BUDGET__SOLVER_MODE=continuous "tihu-agent:${IMAGE_TAG}" --mode cli --platform mock --offline-mock --max-cycles 3
 
       - name: Export tar.gz & upload to GitHub Release
         env:
