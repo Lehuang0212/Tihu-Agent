@@ -17,12 +17,12 @@ class BashTool(BaseTool):
     """Execute shell commands safely with process-group timeout cleanup and <=3000 char summaries."""
 
     name = "bash_exec"
-    description = "Run shell command with hard timeout (default 30s, max 120s) and truncated output."
+    description = "Run shell command with hard timeout (default 30s, max 120s) and truncated output. 选用铁律：简单命令/系统工具/管道用本工具；多行逻辑、解析与数据处理用 python_exec。"
     parameters_schema = {
         "type": "object",
         "properties": {
             "command": {"type": "string", "description": "Shell command."},
-            "timeout_sec": {"type": "number", "description": "Timeout sec (0.1-120)."},
+            "timeout_sec": {"type": "number", "description": "Timeout sec (0.1-120, default 30)."},
             "cwd": {"type": "string", "description": "Working directory."},
             "env": {
                 "type": "object",

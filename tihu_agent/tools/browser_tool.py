@@ -393,9 +393,15 @@ class BrowserTool(BaseTool):
         except Exception as exc:
             msg = str(exc)
             err_code = "playwright_unavailable" if "Executable doesn't exist" in msg else type(exc).__name__
+            hint = ""
+            low = msg.lower()
+            if "refused" in low:
+                hint = "\n[诊断] 连接被拒：目标端口未监听或被防火墙拦截，先 nmap -sV -Pn 确认端口。"
+            elif "timeout" in low or "timed out" in low:
+                hint = "\n[诊断] 页面加载超时：调大 timeout_sec 或改 wait_until='domcontentloaded' 缩短等待。"
             return ToolResult(
                 ok=False,
-                summary=f"Browser action '{action}' on {url} failed: {type(exc).__name__}: {msg[:400]}",
+                summary=f"Browser action '{action}' on {url} failed: {type(exc).__name__}: {msg[:400]}{hint}",
                 error=err_code,
             )
 

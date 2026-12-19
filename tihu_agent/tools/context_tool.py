@@ -206,6 +206,7 @@ class ReadContextTool(BaseTool):
     description = (
         "Read paginated historical turns from a context archive created during this challenge "
         "(read_context). Enforces challenge-scope isolation and max 20 records per call."
+        " 选用铁律：只读本挑战归档历史；查工作区源码/原始日志用 code_inspect。"
     )
     parameters_schema = {
         "type": "object",

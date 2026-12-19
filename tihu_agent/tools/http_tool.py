@@ -28,6 +28,7 @@ class HttpTool(BaseTool):
     name = "http_client"
     description = (
         "Send HTTP/HTTPS request with headers, cookies, query/body, redirect control, and persistent 'session_name' jar."
+        " 选用铁律：单请求/取响应/维护会话用本工具；多载荷并发探测或竞态用 batch_probe。"
     )
     parameters_schema = {
         "type": "object",
@@ -337,11 +338,37 @@ class HttpTool(BaseTool):
                         total_read += len(chunk)
                 if session_name:
                     self._session_jars[session_name] = client.cookies
-        except httpx.TimeoutException:
+        except httpx.TimeoutException as exc:
             return ToolResult(
                 ok=False,
-                summary=f"HTTP {method} {url} timed out after {timeout:.1f}s.",
+                summary=(
+                    f"HTTP {method} {url} timed out after {timeout:.1f}s (类型={type(exc).__name__}).\n"
+                    "[诊断] 目标未响应：端口未监听/防火墙丢包/服务过慢；先 nmap -sV -Pn 确认端口，或调大 timeout_sec。"
+                ),
                 error="timeout",
+            )
+        except httpx.ConnectError as exc:
+            exc_str = str(exc)
+            low = exc_str.lower() + type(exc).__name__.lower()
+            if "tls" in low or "ssl" in low or "certificate" in low:
+                hint = "TLS 异常：可先 verify_tls=false 复测，确认是否自签证书/协议版本问题。"
+            elif "refused" in low:
+                hint = "连接被拒：目标端口未监听或被防火墙拦截，先 nmap -sV -Pn 确认端口。"
+            else:
+                hint = "连接不可达：检查目标地址/网络路由/DNS 是否正确。"
+            return ToolResult(
+                ok=False,
+                summary=f"HTTP {method} {url} 连接失败: {type(exc).__name__}: {exc_str[:300]}\n[诊断] {hint}",
+                error=type(exc).__name__,
+            )
+        except httpx.TLSException as exc:
+            return ToolResult(
+                ok=False,
+                summary=(
+                    f"HTTP {method} {url} TLS 握手失败: {type(exc).__name__}: {str(exc)[:300]}\n"
+                    "[诊断] TLS 异常：可先 verify_tls=false 复测，确认是否自签证书/协议版本问题。"
+                ),
+                error=type(exc).__name__,
             )
         except httpx.HTTPError as exc:
             return ToolResult(
@@ -351,6 +378,11 @@ class HttpTool(BaseTool):
             )
 
         header_lines = "\n".join(f"  {k}: {v}" for k, v in resp_headers)
+        redirect_chain = (
+            "\nRedirect-Chain: " + " -> ".join(str(h.request.url) for h in resp.history)
+            if resp.history
+            else ""
+        )
         jar_obj = self._session_jars[session_name] if session_name else resp_cookies
         cookie_entries = [
             f"{c.name}={c.value} (domain={c.domain or target_domain or ''}, path={c.path or '/'})"
@@ -365,7 +397,7 @@ class HttpTool(BaseTool):
         formatted = (
             f"HTTP {status_code} {reason_phrase}\n"
             f"Final-URL: {final_url}\n"
-            f"Redirects: {redirect_count}\n"
+            f"Redirects: {redirect_count}{redirect_chain}\n"
             f"{session_tag}"
             f"Headers:\n{header_lines}\n"
             f"Cookies: {cookie_summary}\n"

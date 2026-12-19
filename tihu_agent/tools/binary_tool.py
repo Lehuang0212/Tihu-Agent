@@ -99,7 +99,7 @@ class BinaryTool(BaseTool):
             "min_str_len": {"type": "integer", "description": "Min string len (default 4)."},
             "filter_pattern": {"type": "string", "description": "Substring filter."},
             "extra_args": {"type": "array", "items": {"type": "string"}, "description": "Safe CLI flags."},
-            "timeout_sec": {"type": "number", "description": "Timeout sec (0.1-120)."},
+            "timeout_sec": {"type": "number", "description": "Timeout sec (0.1-120, default 30)."},
         },
         "required": ["action", "binary_path"],
         "additionalProperties": False,
@@ -380,7 +380,10 @@ class BinaryTool(BaseTool):
                 _kill_r2_proc()
                 return ToolResult(
                     ok=False,
-                    summary=f"radare2 {action} timed out after {effective_timeout:.1f}s.",
+                    summary=(
+                        f"radare2 {action} timed out after {effective_timeout:.1f}s.\n"
+                        "[诊断] r2 分析超时：调大 timeout_sec（上限 120s），或先用 overview/nm 摸底再对指定地址 disasm。"
+                    ),
                     error="timeout",
                 )
             except FileNotFoundError:
@@ -401,6 +404,12 @@ class BinaryTool(BaseTool):
                 static_info = await self._collect_static_elf_fallback(path, timeout_sec=effective_timeout)
                 if static_info:
                     raw_text = f"{raw_text}\n\n{static_info}"
+            if "status=function_not_found" in raw_text:
+                raw_text += (
+                    "\n[hint] 符号未命中：可能是 stripped ELF 或 Go 二进制（函数名在 pclntab/.gopclntab，nm 不可见）。"
+                    "先用 disasm_func(function_name='afl') 列出 r2 识别的函数，或对已知地址 0x... 直接 disasm；"
+                    "Go 二进制可 strings 查 'go1.x' buildinfo 辅助定位。"
+                )
 
             summary, truncated, full_log = truncate_output(
                 raw_text,

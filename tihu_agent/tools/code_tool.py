@@ -22,7 +22,7 @@ class CodeTool(BaseTool):
     """Read-only source navigation, regex/keyword search, and line-numbered file/log reader."""
 
     name = "code_inspect"
-    description = "Read-only file/log inspection: 'tree', 'search', 'read_lines'."
+    description = "Read-only file/log inspection: 'tree', 'search', 'read_lines'. 选用铁律：查工作区源码/原始日志用本工具；读归档历史上下文用 read_context。"
     parameters_schema = {
         "type": "object",
         "properties": {

@@ -337,6 +337,33 @@ async def run_subprocess_safe(
     if cap_state["capped"]:
         combined += "... [SUBPROCESS_OUTPUT_CAPPED]\n"
 
+    # Diagnostic annotations: never leave ambiguous empty/vague outputs (error type + exit code + next-step hint).
+    diag_lines: list[str] = []
+    err_text_l = stderr.lower()
+    if proc.returncode != 0:
+        if not stdout and not stderr:
+            diag_lines.append(
+                f"[诊断] 退出码={proc.returncode} 且无任何输出：命令可能不存在/被权限拦截/静默失败；"
+                f"先 `which <命令>` 或 `bash_exec command -v <命令>` 确认可用性。"
+            )
+        elif not stdout and stderr:
+            diag_lines.append(
+                f"[诊断] stdout 为空但 stderr 有信息（退出码={proc.returncode}），失败原因以 stderr 为准。"
+            )
+    if proc.returncode == 0 and not stdout and not stderr and not cap_state["capped"]:
+        diag_lines.append("[诊断] 命令成功退出（exit_code=0）但无任何输出：考虑加 -v/-vV 或检查命令是否真的写出了结果。")
+    if "connection refused" in err_text_l or "connectionreseterror" in err_text_l or "err_connection_refused" in err_text_l:
+        diag_lines.append(
+            "[诊断] 连接被拒：目标端口未监听或被防火墙拦截，先 nmap -sV -Pn 确认端口再重试。"
+        )
+    if stdout.count("\ufffd") > 32:
+        diag_lines.append(
+            "[诊断] stdout 含大量非 UTF-8 字节（二进制输出已被替换符降级）；"
+            "如需精确字节请改用 python_exec 以 base64/hexdump 读取后再处理。"
+        )
+    if diag_lines:
+        combined += "\n" + "\n".join(diag_lines)
+
     summary, truncated, full_log_path = truncate_output(
         combined.strip(),
         max_chars=MAX_TOOL_SUMMARY_CHARS,

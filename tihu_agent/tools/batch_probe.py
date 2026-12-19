@@ -77,6 +77,7 @@ class BatchProbeTool(BaseTool):
     description = (
         "Batch HTTP probe: 'fuzz_payloads' (<=30 payloads, smart response clustering) and "
         "'race_burst' (<=30 synchronized TOCTOU requests). Auto-reuses HttpTool 'session_name' cookies."
+        " 选用铁律：>=3 个载荷的批量/竞态探测用本工具；单请求用 http_client。"
     )
     parameters_schema = {
         "type": "object",
@@ -474,6 +475,22 @@ class BatchProbeTool(BaseTool):
             summary_lines.append(
                 f"C{idx_c}(n={len(items)}): HTTP {st} len={len_desc}{loc_tag}{hint_tag} | 代表={samples} | 样本={snip}"
             )
+        # Incremental diagnostics: soft-404 / uniform-template baseline & all-failure hint
+        err_records = [r for r in records if r.get("error")]
+        if err_records:
+            summary_lines.append(
+                f"[诊断] {len(err_records)}/{len(records)} 个请求网络级失败（{err_records[0]['error']}）："
+                "若为 ConnectionRefused/ConnectError，先 nmap -sV -Pn 确认端口再重试。"
+            )
+        dominant = sorted_clusters[0] if sorted_clusters else None
+        if dominant and len(dominant[1]) >= max(3, int(len(records) * 0.6)):
+            base_body = dominant[1][0]["body_full"]
+            uniform = all(x["body_full"] == base_body for x in dominant[1])
+            if uniform:
+                summary_lines.append(
+                    "[诊断] 最大簇响应体逐字节一致且占比>=60%：疑似统一模板/软404基线响应；"
+                    "请先抓一个基线请求对照，重点排查少数小簇差异，避免在噪音簇上空转。"
+                )
         if full_log_path:
             summary_lines.append(f"[full_log_path={full_log_path}]")
 
@@ -614,6 +631,11 @@ class BatchProbeTool(BaseTool):
             f"batch_probe race_burst: {method} {url} | 并发={len(results)}{partial_tag} | 状态分布=[{dist_s}] | 耗时={elapsed}s"
             + (f" | session={session_name}" if session_name else "")
         )
+        if status_counts.get(0) == len(results):
+            lines.append(
+                f"[诊断] 全部 {len(results)} 个并发请求网络级失败（{results[0].get('error')}）："
+                "连接被拒则端口未监听或被防火墙拦截，先 nmap -sV -Pn 确认端口。"
+            )
         sorted_groups = sorted(diff_groups.items(), key=lambda kv: kv[1], reverse=True)
         top_groups = sorted_groups[:6]
         top_gkeys = {k for k, _ in top_groups}

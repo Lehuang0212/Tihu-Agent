@@ -21,13 +21,13 @@ class PythonTool(BaseTool):
     """Execute Python code in an isolated temporary script with timeout and truncation."""
 
     name = "python_exec"
-    description = "Run Python script in isolated temp dir with hard timeout and truncated output."
+    description = "Run Python script in isolated temp dir with hard timeout and truncated output. 选用铁律：多行逻辑/解析/复用脚本(save_name)用本工具；一次性命令与系统工具用 bash_exec。"
     parameters_schema = {
         "type": "object",
         "properties": {
             "code": {"type": "string", "description": "Python code."},
             "args": {"type": "array", "items": {"type": "string"}, "description": "CLI args."},
-            "timeout_sec": {"type": "number", "description": "Timeout sec (0.1-120)."},
+            "timeout_sec": {"type": "number", "description": "Timeout sec (0.1-120, default 30)."},
             "cwd": {"type": "string", "description": "Working directory."},
             "save_name": {"type": "string", "description": "Optional filename to save in custom_scripts_dir."},
         },
