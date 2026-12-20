@@ -564,7 +564,12 @@ class Orchestrator:
     @staticmethod
     def _is_global_or_reservation_budget_reason(reason: str | None) -> bool:
         r = (reason or "").lower()
-        return ("global_" in r) or ("_reservation_exceeded" in r)
+        return (
+            ("global_" in r)
+            or ("_reservation_exceeded" in r)
+            or ("session_time_limit" in r)
+            or ("session_deadline" in r)
+        )
 
     @staticmethod
     def _is_rapid_stop_yield_reason(reason: str | None) -> bool:
@@ -898,15 +903,19 @@ class Orchestrator:
                         self.state.current_challenge_id = None
                 raise
             except Exception as exc:
+                is_budget_limit_exc = (
+                    isinstance(exc, LLMRouterError) and exc.error_category == "budget_limit"
+                )
                 is_transient = (
                     isinstance(exc, LLMRouterError)
                     and exc.error_category in ("timeout", "http_5xx", "rate_limit", "network_error")
                 ) or isinstance(exc, TimeoutError)
                 self.logger.log_event(
-                    "challenge_error",
+                    "challenge_budget_limit_exception" if is_budget_limit_exc else "challenge_error",
                     challenge_id=cid,
                     data={
                         "transient": is_transient,
+                        "budget_limit": is_budget_limit_exc,
                         "error": f"{type(exc).__name__}: {str(exc)[:240]}",
                         "trace": traceback.format_exc()[-400:],
                     },
@@ -923,13 +932,50 @@ class Orchestrator:
                     except Exception:
                         cov.close_confirmed = False
                 async with state_lock:
-                    self._record_challenge_exception(
-                        cid,
-                        cov=cov,
-                        cycle=max(cycle_seq, dispatch_seq),
-                        is_transient=is_transient,
-                        reason=f"{type(exc).__name__}",
-                    )
+                    if is_budget_limit_exc:
+                        reason_str = str(exc) or "budget_limit"
+                        if self._is_global_or_reservation_budget_reason(reason_str):
+                            if "_reservation_exceeded" in reason_str.lower():
+                                cur_cd = self.state.transient_cooldown_until_cycle.get(cid, 0)
+                                self.state.transient_cooldown_until_cycle[cid] = max(
+                                    cur_cd, max(cycle_seq, dispatch_seq) + 2
+                                )
+                                cov.result_state = "transient_error"
+                            else:
+                                cov.result_state = "paused"
+                            cov.absence_reason = reason_str[:200]
+                            can_global_bp, global_bp_reason = self.state.budget.can_continue_global(
+                                self.settings.budget
+                            )
+                            if not can_global_bp:
+                                stop_reason = stop_reason or global_bp_reason
+                                should_stop = True
+                                self.logger.log_event(
+                                    "orchestrator_stop",
+                                    challenge_id=cid,
+                                    data={"reason": stop_reason},
+                                )
+                        else:
+                            if cid not in self.state.budget_paused_ids:
+                                self.state.budget_paused_ids.append(cid)
+                            if cid not in self.state.stalled_ids:
+                                self.state.stalled_ids.append(cid)
+                            cov.result_state = "budget_paused"
+                            cov.absence_reason = reason_str[:200]
+                            if stream_mode:
+                                self.logger.log_event(
+                                    "stream_challenge_stalled_wait_next",
+                                    challenge_id=cid,
+                                    data={"reason": reason_str[:200], "result_state": "budget_paused"},
+                                )
+                    else:
+                        self._record_challenge_exception(
+                            cid,
+                            cov=cov,
+                            cycle=max(cycle_seq, dispatch_seq),
+                            is_transient=is_transient,
+                            reason=f"{type(exc).__name__}",
+                        )
                     if self.state.current_challenge_id == cid:
                         self.state.current_challenge_id = None
                 return

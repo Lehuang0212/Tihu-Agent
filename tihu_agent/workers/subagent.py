@@ -996,11 +996,11 @@ class IntentWorker:
                         is_validation_err = (not res.ok) and (str(res.error or "") in _validation_errors)
 
                         if tc.name not in ("submit_observation", "query_ledger"):
-                            if res.full_log_path:
+                            if res.full_log_path and tc.name != "search_docs":
                                 real_evidence_refs.append(f"log:{res.full_log_path}")
-                            elif res.ok:
+                            elif res.ok and tc.name != "search_docs":
                                 real_evidence_refs.append(f"tool:{tc.name}:{ticket.intent_id}:s{step}")
-                            if res.summary and not is_validation_err:
+                            if res.summary and not is_validation_err and tc.name != "search_docs":
                                 tool_snippets.append(res.summary[:1500])
                             if not is_validation_err:
                                 sig_raw = f"{tc.name}:{res.ok}:{res.error or ''}:{res.summary[:240]}"

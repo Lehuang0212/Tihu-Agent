@@ -1381,6 +1381,124 @@ class TestV082P0Hotfixes(unittest.IsolatedAsyncioTestCase):
             events = [e["event_type"] for e in orch.logger.read_events()]
             self.assertNotIn("all_remaining_challenges_stalled", events)
 
+    # ------------------------------------------------------------------
+    # 14. P1-STATE-1: LLMRouterError(budget_limit) reservation/global never enters stalled_ids
+    # ------------------------------------------------------------------
+    async def test_orchestrator_budget_limit_reservation_exception_not_stalled(self) -> None:
+        from tihu_agent.core.llm_router import LLMRouterError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            settings = _make_settings(ws, solver_mode="continuous")
+            chal = ChallengeSpec(
+                challenge_id="resv-01",
+                title="Reservation Race",
+                description="Test reservation race handling.",
+                category="web",
+                difficulty="medium",
+                points=200,
+                target_url="http://127.0.0.1:18099",
+            )
+            adapter = MockAdapter(
+                challenges=[MockChallengeRecord(spec=chal, flag="flag{recovered_after_reservation}")]
+            )
+            router = LLMRouter(settings, transport=httpx.MockTransport(lambda req: httpx.Response(200, json={})))
+            orch = Orchestrator(settings=settings, adapter=adapter, llm_router=router, tools=[MockTool()])
+
+            attempts = {"n": 0}
+
+            async def flaky_reservation_solve(challenge: ChallengeSpec, **kwargs: Any) -> SolveOutcome:
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    raise LLMRouterError(
+                        "global_reservation_exceeded (reserved=24.99 >= 25.0)",
+                        error_category="budget_limit",
+                    )
+                bb = Blackboard(challenge_id=challenge.challenge_id, category=challenge.category)
+                bb.add_flag("flag{recovered_after_reservation}", step=2)
+                return SolveOutcome(
+                    challenge_id=challenge.challenge_id,
+                    solved=True,
+                    status="solved",
+                    steps_executed=2,
+                    chap_epochs=1,
+                    reason="solved",
+                    blackboard=bb,
+                )
+
+            orch.solver.solve_challenge = mock.AsyncMock(side_effect=flaky_reservation_solve)  # type: ignore[method-assign]
+            state = await orch.run(max_cycles=3)
+
+            self.assertNotIn("resv-01", state.terminal_failed_ids)
+            self.assertNotIn("resv-01", state.stalled_ids)
+            self.assertNotIn("resv-01", state.budget_paused_ids)
+            self.assertIn("resv-01", state.solved_ids)
+            self.assertEqual(attempts["n"], 2)
+
+            # Also verify session_time_limit / session_deadline are classified as global budget reasons
+            self.assertTrue(Orchestrator._is_global_or_reservation_budget_reason("session_time_limit_reached"))
+            self.assertTrue(Orchestrator._is_global_or_reservation_budget_reason("session_deadline_reached"))
+
+    # ------------------------------------------------------------------
+    # 15. P1-RAG-1: Cairn docs noise filter blocks real DocsSearchTool output format
+    # ------------------------------------------------------------------
+    async def test_cairn_docs_noise_filter_blocks_real_search_docs_format(self) -> None:
+        real_docs_output = (
+            "Found 1 KB/doc matches for 'ssti':\n\n"
+            "[1] tihu_agent/kb/web_patterns.md (L10-L30) score=4.2\n"
+            "Example output: flag{docs_example_should_never_submit_999}"
+        )
+        # Snippet without header (e.g., truncated tail starting at [1]) must also be caught
+        hit_only_output = (
+            "[1] tihu_agent/kb/web_patterns.md (L10-L30) score=4.2\n"
+            "Example output: flag{docs_example_should_never_submit_999}"
+        )
+        self.assertTrue(SolverLoop._is_docs_noise_snippet(real_docs_output))
+        self.assertTrue(SolverLoop._is_docs_noise_snippet(hit_only_output))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            settings = _make_settings(ws, solver_mode="cairn")
+            chal = ChallengeSpec(
+                challenge_id="cairn-doc-noise-01",
+                title="Cairn Doc Noise Guard",
+                description="Test cairn pre-close docs noise filtering.",
+                category="web",
+                difficulty="medium",
+                points=200,
+                target_url="http://127.0.0.1:18100",
+            )
+            adapter = MockAdapter(
+                challenges=[MockChallengeRecord(spec=chal, flag="flag{real_flag_000}")]
+            )
+            submitted: list[str] = []
+            orig_submit = adapter.submit_answer
+
+            async def spy_submit(cid: str, ans: str) -> SubmitResult:
+                submitted.append(ans)
+                return await orig_submit(cid, ans)
+
+            adapter.submit_answer = spy_submit  # type: ignore[method-assign]
+            loop, _, _ = _make_solver(
+                settings,
+                adapter,
+                lambda req: httpx.Response(200, json={}),
+            )
+            bb = Blackboard(challenge_id=chal.challenge_id, category=chal.category)
+            st = ChallengeCheckpoint(challenge_id=chal.challenge_id, blackboard=bb)
+            solved, _ = await loop._run_pre_close_pending_flag_guard(
+                challenge=chal,
+                state=st,
+                recent_outputs=[real_docs_output, hit_only_output],
+                source_tag="cairn_pre_close_guard",
+            )
+            self.assertFalse(solved)
+            self.assertEqual(
+                submitted,
+                [],
+                f"Real DocsSearchTool output leaked into cairn_pre_close_guard submit: {submitted}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

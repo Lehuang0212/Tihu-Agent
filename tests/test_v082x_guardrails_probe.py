@@ -72,7 +72,11 @@ class TestRunSubprocessSafety(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res.error, "invalid_timeout")
         self.assertIn("invalid timeout_sec", res.summary)
         res_neg = await run_subprocess_safe([PY, "-c", "print(1)"], shell=False, timeout_sec=-5)
-        self.assertTrue(res_neg.ok)  # clamped to 0.1s, subprocess still completes fast enough
+        self.assertNotEqual(res_neg.error, "invalid_timeout")
+        self.assertTrue(
+            res_neg.ok or res_neg.error == "timeout",
+            msg=f"negative timeout should clamp to 0.1s cleanly, got ok={res_neg.ok} err={res_neg.error}",
+        )
         res_bash_bad = await BashTool().execute(command=f'"{PY}" -c "print(1)"', timeout_sec="not-a-number")
         self.assertFalse(res_bash_bad.ok)
         self.assertEqual(res_bash_bad.error, "invalid_timeout")

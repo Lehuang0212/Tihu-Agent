@@ -3,20 +3,7 @@
     "allow": [
       "Edit(Review-CMDC/**)",
       "Shell(python -m pytest *)",
-      "Shell(python scripts/build_offline_kb.py *)",
-      "Shell(python -c \"import importlib.metadata as m; print(m.version('impacket')); dist=m.distribution('impacket'); print('\\n'.join(s.split('=')[0].strip() for s in (dist.read_text('entry_points.txt') or '').splitlines() if s.startswith('impacket-Get-GPPPassword') or s.startswith('impacket-GetNPUsers') or s.startswith('impacket-GetUserSPNs')))\" 2>&1; python -c \"import shutil; print('Get-GPPPassword.py:', shutil.which('Get-GPPPassword.py')); print('impacket-Get-GPPPassword:', shutil.which('impacket-Get-GPPPassword'))\")",
-      "Shell(python -m venv %COMMANDCODE_SCRATCHPAD%\\venv_imp)",
-      "Shell(%COMMANDCODE_SCRATCHPAD%\\venv_imp\\Scripts\\python.exe:*)",
-      "Shell(dir:*)",
-      "Shell(tar:*)",
-      "Shell(tar -xzf \"%COMMANDCODE_SCRATCHPAD%\\imp_dl\"/impacket-0.12.0.tar.gz -C \"%COMMANDCODE_SCRATCHPAD%\\imp_dl\" && grep -rn \"Get-GPPPassword\" \"%COMMANDCODE_SCRATCHPAD%\\imp_dl\\impacket-0.12.0\\setup.py\" \"%COMMANDCODE_SCRATCHPAD%\\imp_dl\\impacket-0.12.0\\pyproject.toml\" 2>/dev/null; grep -n \"console_scripts\" -A 40 \"%COMMANDCODE_SCRATCHPAD%\\imp_dl\\impacket-0.12.0\\setup.py\" | head -50)",
-      "powershell",
-      "Shell(del:*)",
-      "Shell(python -m pytest -v -W default 2 >& 1)",
-      "Shell(cd /d \"D:\\Workspace\\CTF\\Tihu-Agent\" && git diff --stat 2>nul | tail -10 && echo ---UNTRACKED--- && git status --short | grep \"^??\" && echo ---SQLITE-CHECK--- && dir /b tihu_agent\\kb\\*.sqlite 2>&1)",
-      "Shell(cd /d \"D:\\Workspace\\CTF\\Tihu-Agent\" && git diff --stat -- tihu_agent/kb tihu_agent/prompts/reasoner.md tihu_agent/prompts/skills 2>nul)",
-      "Shell(cd:*)",
-      "Shell(git:*)"
+      "Shell(python scripts/build_offline_kb.py *)"
     ],
     "ask": [
       "Shell(git commit *)",

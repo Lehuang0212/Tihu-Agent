@@ -1728,6 +1728,7 @@ class SolverLoop:
         "[离线参考线索",
         "[参考假设·须结合靶机实证]",
         "No KB/doc matches",
+        "KB/doc matches for ",
     )
 
     @classmethod
@@ -1736,7 +1737,7 @@ class SolverLoop:
             return True
         if any(marker in text for marker in cls._DOCS_NOISE_MARKERS):
             return True
-        if re.search(r"^\[\d+\]\s+\S+\s+\(L\d+-L\d+,\s*score=", text, re.MULTILINE):
+        if re.search(r"^\[\d+\]\s+\S+\s+\(L\d+-L\d+(?:,\s*|\)\s+)score=", text, re.MULTILINE):
             return True
         return False
 

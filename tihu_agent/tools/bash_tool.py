@@ -99,7 +99,7 @@ _HARNESS_CORE_PATTERNS: tuple[re.Pattern[str], ...] = (
     # External payload dictionaries & broad whole-disk/system scans for framework/payload repos
     re.compile(r"payloadsallthethings", re.IGNORECASE),
     re.compile(
-        r"(?:^|[;&|`(\n])\s*find\s+(?:/(?:\s|$)|/app\b|/usr\b|/opt\b|/var\b)[^\n;&|]*"
+        r"(?:^|[;&|`(\n])\s*find\s+(?:/(?:\s|$)|/app(?!/workspace_data/challenges/)\b|/usr\b|/opt\b|/var\b)[^\n;&|]*"
         r"(?:tihu(?:[_-]?(?:agent|state))?|prebuilt_kb|evolution\.db|trace_|"
         r"payloadsallthethings|payloads?\b|seclists|rockyou|prompts|skills)",
         re.IGNORECASE,
