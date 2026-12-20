@@ -1,6 +1,7 @@
 {
   "permissions": {
     "allow": [
+      "Edit(Review-CMDC/**)",
       "Shell(python -m pytest *)",
       "Shell(python scripts/build_offline_kb.py *)"
     ],

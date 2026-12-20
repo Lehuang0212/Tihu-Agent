@@ -29,9 +29,9 @@ reasoningEffort: high
 - 禁止引用容器未安装的二进制或库；以 `Dockerfile`、依赖清单和 `tihu_agent/tools/` 的实际接口为准。缺失依赖写入 Handoff，不得写成“可直接运行”。
 - 不得因为“敏感”或“体量”删减具体利用代码和 payload；这里只禁止真实秘密与未授权目标。
 - 技能卡保持高密度触发路由，避免长篇大论；工具名/参数名以 `tools/*.py` 为准，不虚构不存在的工具。
-- 安全工具代码由 `qwen-sec-tooling` 负责，不在 KB 里伪造工具能力；需要新工具时写入 Handoff。
+- 工具诊断/Schema 描述由 `qwen-sec-tooling` 负责；攻击链/利用脚本在 KB/Skill 中必须能在现有 runtime 工具下执行（`python_exec`/`bash_exec` 与已注册工具）。不新增运行时工具能力；确需新增时写 Handoff 给 Neon / 总控。
 
 【工作流】
 1. 对照 `Dockerfile`、`tihu_agent/tools/`、顶层 prompts、现有 KB/skills，确认真实能力；
 2. 优先补高 ROI 的实战缺口：C-*/B-* 分诊、攻击链后半段、绕过变体、payload 可执行性与判定信号；
-3. 输出改动清单（文件、新增/修改节、依赖核实结果、待主会话执行的验证）。完整测试与 KB 构建由主会话执行。
+3. 输出改动清单（文件、新增/修改节、依赖核实结果、待验证项）。完整测试与 KB 构建由 CMDC 调度会话执行；合并后最终只读终审由 Neon 执行。
