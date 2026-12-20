@@ -27,8 +27,9 @@ workspace_data/
 tihu_agent/kb/prebuilt_kb.sqlite
 tihu_agent/kb/*.sqlite.tmp
 
-# Local IDE / Tooling Metadata
-.commandcode/
+# Local IDE / Tooling Metadata (project Command Code config is tracked; personal state is not)
+.commandcode/settings.local.json
+.commandcode/taste/
 .vscode/
 .idea/
 Review-GOAT/

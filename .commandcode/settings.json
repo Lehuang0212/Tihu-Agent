@@ -1,0 +1,52 @@
+{
+  "permissions": {
+    "allow": [
+      "Shell(python -m pytest *)",
+      "Shell(python scripts/build_offline_kb.py *)"
+    ],
+    "ask": [
+      "Shell(git commit *)",
+      "Shell(git push *)"
+    ],
+    "deny": [
+      "Read(.env*)",
+      "Read(.dsh-meow/**)",
+      "Read(workspace_data/**)",
+      "Edit(.env*)",
+      "Edit(.dsh-meow/**)",
+      "Edit(workspace_data/**)",
+      "Edit(.commandcode/**)",
+      "Edit(AGENTS.md)",
+      "Edit(tihu_agent/core/**)",
+      "Edit(tihu_agent/workers/**)",
+      "Edit(tihu_agent/adapters/**)",
+      "Edit(tihu_agent/evaluation/**)",
+      "Edit(config/**)",
+      "Edit(scripts/**)",
+      "Edit(Dockerfile)",
+      "Edit(.github/**)",
+      "Edit(.git/**)",
+      "Shell(git reset *)",
+      "Shell(git checkout *)",
+      "Shell(git restore *)",
+      "Shell(git clean *)",
+      "Shell(git apply *)",
+      "Shell(git am *)"
+    ],
+    "defaultMode": "default",
+    "disableBypass": true
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python .commandcode/hooks/guard_scope.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
