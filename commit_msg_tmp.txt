@@ -1,7 +1,0 @@
-feat(v0.8.2): reliability hotfixes, guardrails and CMDC domain rework
-
-- Neon engineering: tool timeouts (invalid_timeout), tihu_state guardrail hardening, orchestrator/solver_loop version annotations, CI/KB build updates, v0.8.2 test suite (197 passed)
-- CMDC rework: reasoner.md pro_takeover budget aligned with code gating; KB/skills rewrite removing fabricated dependencies (boto3, gmpy2, yafu, factordb, mysql/psql/redis-cli/mongosh, cloud CLIs), impacket sdist entry points corrected to <Name>.py with -xmlfile flag, SigV4 + stdlib crypto helpers, prompt-injection payload fence formatting
-- CMDC signed off: Go; final review by Neon, release by controller
-
-Co-authored-by: CommandCodeBot <noreply@commandcode.ai>
