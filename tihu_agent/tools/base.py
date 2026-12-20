@@ -7,6 +7,7 @@ import contextvars
 import copy
 import hashlib
 import json
+import math
 import os
 import re
 import signal
@@ -112,6 +113,7 @@ async def terminate_process_tree(proc: asyncio.subprocess.Process) -> None:
                 "/T",
                 "/PID",
                 str(proc.pid),
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
@@ -212,12 +214,34 @@ async def run_subprocess_safe(
     tool_name: str = "subprocess",
 ) -> ToolResult:
     """Execute a subprocess with clamped hard timeout, process pool cap, group kill, and truncation."""
-    timeout = max(0.1, min(float(timeout_sec), MAX_TOOL_TIMEOUT_SEC))
+    try:
+        raw_t = float(timeout_sec)
+        if math.isnan(raw_t):
+            raise ValueError("timeout_sec cannot be NaN")
+    except (ValueError, TypeError) as exc:
+        raw_val = repr(timeout_sec)
+        if len(raw_val) > 120:
+            raw_val = raw_val[:117] + "..."
+        summary, truncated, full_log = truncate_output(
+            f"Tool '{tool_name}' received invalid timeout_sec={raw_val}: {exc}",
+            max_chars=MAX_TOOL_SUMMARY_CHARS,
+            log_dir=log_dir,
+            tool_name=tool_name,
+        )
+        return ToolResult(
+            ok=False,
+            summary=summary,
+            full_log_path=full_log,
+            truncated=truncated,
+            error="invalid_timeout",
+        )
+    timeout = max(0.1, min(raw_t, MAX_TOOL_TIMEOUT_SEC))
     merged_env = {k: v for k, v in os.environ.items() if k not in _SENSITIVE_ENV_KEYS}
     if env:
         merged_env.update({str(k): str(v) for k, v in env.items()})
 
     spawn_kwargs: dict[str, Any] = {
+        "stdin": asyncio.subprocess.DEVNULL,
         "stdout": asyncio.subprocess.PIPE,
         "stderr": asyncio.subprocess.PIPE,
         "cwd": str(cwd) if cwd else None,
@@ -471,9 +495,30 @@ class BaseTool(ABC):
         **kwargs: Any,
     ) -> ToolResult:
         """Run execute() with clamped hard timeout and automatic summary truncation."""
-        requested = self.default_timeout_sec if timeout_sec is None else float(timeout_sec)
-        clamped_timeout = max(0.1, min(requested, MAX_TOOL_TIMEOUT_SEC))
+        clamped_timeout = max(0.1, min(float(self.default_timeout_sec), MAX_TOOL_TIMEOUT_SEC))
         try:
+            try:
+                requested = self.default_timeout_sec if timeout_sec is None else float(timeout_sec)
+                if math.isnan(requested):
+                    raise ValueError("timeout_sec cannot be NaN")
+            except (ValueError, TypeError) as exc:
+                raw_val = repr(timeout_sec)
+                if len(raw_val) > 120:
+                    raw_val = raw_val[:117] + "..."
+                summary, truncated, full_log = truncate_output(
+                    f"Tool '{self.name}' received invalid timeout_sec={raw_val}: {exc}",
+                    max_chars=MAX_TOOL_SUMMARY_CHARS,
+                    log_dir=log_dir,
+                    tool_name=self.name,
+                )
+                return ToolResult(
+                    ok=False,
+                    summary=summary,
+                    full_log_path=full_log,
+                    truncated=truncated,
+                    error="invalid_timeout",
+                )
+            clamped_timeout = max(0.1, min(requested, MAX_TOOL_TIMEOUT_SEC))
             result = await asyncio.wait_for(
                 self.execute(log_dir=log_dir, timeout_sec=clamped_timeout, **kwargs),
                 timeout=clamped_timeout + 8.0,

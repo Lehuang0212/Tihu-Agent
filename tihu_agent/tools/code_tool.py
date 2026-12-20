@@ -14,6 +14,11 @@ from tihu_agent.tools.base import (
     ToolResult,
     truncate_output,
 )
+from tihu_agent.tools.bash_tool import (
+    build_harness_introspection_blocked_result,
+    detect_harness_introspection,
+    is_blocked_harness_path,
+)
 
 _SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".mypy_cache", ".pytest_cache"}
 
@@ -74,7 +79,12 @@ class CodeTool(BaseTool):
                 return
             try:
                 entries = sorted(
-                    [e for e in curr.iterdir() if e.name not in _SKIP_DIRS],
+                    [
+                        e
+                        for e in curr.iterdir()
+                        if e.name not in _SKIP_DIRS
+                        and not is_blocked_harness_path(e, allow_tool_log_file=False)
+                    ],
                     key=lambda p: (not p.is_dir(), p.name.lower()),
                 )
             except OSError:
@@ -106,11 +116,20 @@ class CodeTool(BaseTool):
             files_to_scan.append(target)
         else:
             for root, dirs, files in os.walk(target):
-                dirs[:] = [d for d in sorted(dirs) if d not in _SKIP_DIRS]
+                root_path = Path(root)
+                dirs[:] = [
+                    d
+                    for d in sorted(dirs)
+                    if d not in _SKIP_DIRS
+                    and not is_blocked_harness_path(root_path / d, allow_tool_log_file=False)
+                ]
                 for fname in sorted(files):
                     if include_glob and not fnmatch.fnmatch(fname, include_glob):
                         continue
-                    files_to_scan.append(Path(root) / fname)
+                    candidate = root_path / fname
+                    if is_blocked_harness_path(candidate, allow_tool_log_file=False):
+                        continue
+                    files_to_scan.append(candidate)
 
         matches: list[str] = []
         for fpath in files_to_scan:
@@ -137,10 +156,24 @@ class CodeTool(BaseTool):
         if not raw_path:
             return ToolResult(ok=False, summary="Missing required 'path'.", error="missing_path")
 
+        allow_tool_log = action in ("read_lines", "search")
+        if is_blocked_harness_path(raw_path, base_dir=self.root_dir, allow_tool_log_file=allow_tool_log):
+            return build_harness_introspection_blocked_result()
+
+        if action == "search":
+            raw_pattern = str(kwargs.get("pattern", ""))
+            raw_glob = kwargs.get("include_glob")
+            if (raw_pattern and detect_harness_introspection(raw_pattern)) or (
+                raw_glob and detect_harness_introspection(str(raw_glob))
+            ):
+                return build_harness_introspection_blocked_result()
+
         try:
             target = self._resolve_path(raw_path)
         except PermissionError as exc:
             return ToolResult(ok=False, summary=str(exc), error="path_outside_root")
+        if is_blocked_harness_path(target, base_dir=self.root_dir, allow_tool_log_file=allow_tool_log):
+            return build_harness_introspection_blocked_result()
         if not target.exists():
             return ToolResult(ok=False, summary=f"Path not found: {target}", error="path_not_found")
 

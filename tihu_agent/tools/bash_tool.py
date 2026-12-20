@@ -2,15 +2,222 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
+import re
 from typing import Any
 
 from tihu_agent.tools.base import (
     DEFAULT_TOOL_TIMEOUT_SEC,
+    MAX_TOOL_SUMMARY_CHARS,
     BaseTool,
     ToolResult,
     run_subprocess_safe,
+    truncate_output,
 )
+
+HARNESS_INTROSPECTION_ERROR = "harness_introspection_blocked"
+HARNESS_INTROSPECTION_BLOCKED_SUMMARY = (
+    "[护栏] 禁止读取或枚举 Agent 自身框架/运行日志，请仅针对当前靶机目标及题内 solve_scripts/ 开展分析；"
+    "查离线知识请使用 search_docs"
+)
+
+_FRAMEWORK_PKG_DIR = Path(__file__).resolve().parent.parent
+_FRAMEWORK_SUBDIRS = frozenset(
+    {
+        "core",
+        "tools",
+        "kb",
+        "prompts",
+        "adapters",
+        "workers",
+        "evaluation",
+        "utils",
+        "main.py",
+        "__init__.py",
+    }
+)
+_BLOCKED_DB_FILENAMES = frozenset(
+    {
+        "tihu_state.db",
+        "tihu_state.db-wal",
+        "tihu_state.db-shm",
+        "tihu_state.db-journal",
+        "evolution.db",
+        "evolution.db-wal",
+        "evolution.db-shm",
+        "evolution.db-journal",
+        "prebuilt_kb.sqlite",
+        "prebuilt_kb.sqlite-wal",
+        "prebuilt_kb.sqlite-shm",
+        "prebuilt_kb.sqlite-journal",
+    }
+)
+_TRACE_JSONL_NAME_RE = re.compile(r"^trace_.*\.jsonl$", re.IGNORECASE)
+_ALLOWED_TOOL_LOG_NAME_RE = re.compile(
+    r"^(?:pre_recon_[A-Za-z0-9._-]+|"
+    r"(?:agent_prober|bash_exec|batch_probe|binary_inspect|browser_inspect|"
+    r"callback_listener|code_inspect|read_context|search_docs|http_client|"
+    r"query_ledger|mock_probe|python_exec|subprocess|tool)_\d{8}_\d{6}_[0-9a-f]{8})\.log$",
+    re.IGNORECASE,
+)
+
+_HARNESS_CORE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # Framework trace JSONL files (exact or glob/regex patterns)
+    re.compile(r"(?:^|[^a-z0-9_])trace_[^/\s'\"`\\]*\.jsonl(?=$|[^a-z0-9_])", re.IGNORECASE),
+    # Internal SQLite state / evolution / offline KB databases (including bare `tihu_state` references)
+    re.compile(
+        r"(?:^|[^a-z0-9_])(?:tihu_state(?:\.db(?:-(?:wal|shm|journal))?)?|"
+        r"(?:evolution\.db|prebuilt_kb\.sqlite)(?:-(?:wal|shm|journal))?)(?=$|[^a-z0-9_])",
+        re.IGNORECASE,
+    ),
+    # Installed site-packages/dist-packages tihu_agent paths
+    re.compile(
+        r"(?:site-packages|dist-packages)(?:[/\\]+|['\"\s,+/\\()]+)tihu_agent(?=$|[^a-z0-9_])",
+        re.IGNORECASE,
+    ),
+    # Framework package source / KB / prompt directories or dotted module references
+    re.compile(
+        r"(?:^|[^a-z0-9_])tihu_agent(?:[/\\.]+|['\"\s,+/\\()]+)"
+        r"(?:core|tools|kb|prompts|adapters|workers|evaluation|utils|main(?:\.py)?|__init__\.py)"
+        r"(?=$|[^a-z0-9_])",
+        re.IGNORECASE,
+    ),
+    # Standalone tihu_agent directory / glob references (e.g. `ls /app/tihu_agent`, `*tihu_agent*`)
+    re.compile(r"(?:^|[\s'\"`=/\\;(*])tihu_agent[/\\*]?(?=$|[\s'\"`;|&),*])", re.IGNORECASE),
+    # Python import introspection of framework modules
+    re.compile(
+        r"(?:^|[^a-z0-9_])(?:from\s+tihu_agent(?:\.[a-z0-9_]+)*\s+import|"
+        r"import\s+tihu_agent(?:\.[a-z0-9_]+)*)(?=$|[^a-z0-9_])",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:import_module|find_spec|__import__)\s*\(\s*['\"]tihu_agent(?:\.[a-z0-9_]+)*['\"]",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?:^|[\s;&|(])python(?:\d+(?:\.\d+)?)?\s+[^\n;&|]*-m\s+tihu_agent\b", re.IGNORECASE),
+    # External payload dictionaries & broad whole-disk/system scans for framework/payload repos
+    re.compile(r"payloadsallthethings", re.IGNORECASE),
+    re.compile(
+        r"(?:^|[;&|`(\n])\s*find\s+(?:/(?:\s|$)|/app\b|/usr\b|/opt\b|/var\b)[^\n;&|]*"
+        r"(?:tihu(?:[_-]?(?:agent|state))?|prebuilt_kb|evolution\.db|trace_|"
+        r"payloadsallthethings|payloads?\b|seclists|rockyou|prompts|skills)",
+        re.IGNORECASE,
+    ),
+)
+
+_WORKSPACE_LOGS_PATTERN = re.compile(
+    r"(?:^|[^a-z0-9_])workspace_data(?:[/\\]+|['\"\s,+/\\()]+)logs(?=$|[^a-z0-9_])",
+    re.IGNORECASE,
+)
+_CD_WORKSPACE_LOGS_PATTERN = re.compile(
+    r"(?:^|[;&|(\n])\s*cd\s+[^\n;&|]*workspace_data[^\n;&|]*(?:&&|;|\n)[^\n]*\blogs\b",
+    re.IGNORECASE,
+)
+_REL_LOGS_TOKEN_PATTERN = re.compile(
+    r"(?:^|[\s'\"`;(|&])(?:\.[/\\])?logs(?:[/\\]|$|\s|['\"`;|&)])",
+    re.IGNORECASE,
+)
+
+
+def build_harness_introspection_blocked_result() -> ToolResult:
+    """Return the locked guardrail ToolResult when harness introspection is detected."""
+    return ToolResult(
+        ok=False,
+        summary=HARNESS_INTROSPECTION_BLOCKED_SUMMARY,
+        error=HARNESS_INTROSPECTION_ERROR,
+    )
+
+
+def detect_harness_introspection(text: str, *, cwd: Path | str | None = None) -> bool:
+    """Return True if a shell command, Python snippet, or pattern attempts harness introspection."""
+    raw = str(text or "")
+    if not raw.strip():
+        return False
+    for pattern in _HARNESS_CORE_PATTERNS:
+        if pattern.search(raw):
+            return True
+    if _WORKSPACE_LOGS_PATTERN.search(raw) or _CD_WORKSPACE_LOGS_PATTERN.search(raw):
+        return True
+    if cwd is not None:
+        try:
+            cwd_name = Path(cwd).resolve().name.lower()
+        except (OSError, ValueError):
+            cwd_name = Path(str(cwd)).name.lower()
+        if cwd_name == "workspace_data" and _REL_LOGS_TOKEN_PATTERN.search(raw):
+            return True
+    return False
+
+
+def _is_allowed_truncated_tool_log(resolved: Path, raw_str: str) -> bool:
+    """Allow CodeTool read_lines/search ONLY on single truncated tool output .log files."""
+    if any(ch in raw_str for ch in "*?[]"):
+        return False
+    if not _ALLOWED_TOOL_LOG_NAME_RE.match(resolved.name):
+        return False
+    try:
+        if resolved.exists() and resolved.is_dir():
+            return False
+    except OSError:
+        return False
+    return resolved.parent.name.lower() == "logs"
+
+
+def is_blocked_harness_path(
+    raw_path: str | Path,
+    *,
+    base_dir: Path | None = None,
+    allow_tool_log_file: bool = False,
+) -> bool:
+    """Return True if raw_path or its resolved target points at harness internals or audit logs."""
+    raw_str = str(raw_path or "").strip()
+    if not raw_str:
+        return False
+
+    for pattern in _HARNESS_CORE_PATTERNS:
+        if pattern.search(raw_str):
+            return True
+
+    candidate = Path(raw_str)
+    if not candidate.is_absolute() and base_dir is not None:
+        candidate = Path(base_dir) / candidate
+    try:
+        resolved = candidate.resolve()
+    except (OSError, ValueError):
+        resolved = candidate
+
+    try:
+        if resolved == _FRAMEWORK_PKG_DIR or resolved.is_relative_to(_FRAMEWORK_PKG_DIR):
+            return True
+    except ValueError:
+        pass
+
+    name_low = resolved.name.lower()
+    if name_low in _BLOCKED_DB_FILENAMES or _TRACE_JSONL_NAME_RE.match(name_low):
+        return True
+
+    parts_low = tuple(p.lower() for p in resolved.parts)
+    if any("payloadsallthethings" in p for p in parts_low):
+        return True
+
+    for idx, part in enumerate(parts_low):
+        if part in ("site-packages", "dist-packages") and idx + 1 < len(parts_low):
+            if parts_low[idx + 1] == "tihu_agent":
+                return True
+        if part == "tihu_agent":
+            if idx + 1 == len(parts_low) or parts_low[idx + 1] in _FRAMEWORK_SUBDIRS:
+                return True
+        if part == "workspace_data" and idx + 1 < len(parts_low) and parts_low[idx + 1] == "logs":
+            if allow_tool_log_file and len(parts_low) == idx + 3 and _is_allowed_truncated_tool_log(resolved, raw_str):
+                continue
+            return True
+
+    if _WORKSPACE_LOGS_PATTERN.search(raw_str):
+        if allow_tool_log_file and _is_allowed_truncated_tool_log(resolved, raw_str):
+            return False
+        return True
+
+    return False
 
 
 class BashTool(BaseTool):
@@ -42,8 +249,36 @@ class BashTool(BaseTool):
         if not command:
             return ToolResult(ok=False, summary="Empty command.", error="empty_command")
 
-        timeout_sec = float(kwargs.get("timeout_sec", DEFAULT_TOOL_TIMEOUT_SEC))
-        cwd = kwargs.get("cwd") or self.default_cwd
+        raw_timeout = kwargs.get("timeout_sec", DEFAULT_TOOL_TIMEOUT_SEC)
+        try:
+            timeout_sec = float(raw_timeout)
+            if math.isnan(timeout_sec):
+                raise ValueError("timeout_sec cannot be NaN")
+        except (ValueError, TypeError) as exc:
+            raw_val = repr(raw_timeout)
+            if len(raw_val) > 120:
+                raw_val = raw_val[:117] + "..."
+            summary, truncated, full_log = truncate_output(
+                f"Tool '{self.name}' received invalid timeout_sec={raw_val}: {exc}",
+                max_chars=MAX_TOOL_SUMMARY_CHARS,
+                log_dir=log_dir,
+                tool_name=self.name,
+            )
+            return ToolResult(
+                ok=False,
+                summary=summary,
+                full_log_path=full_log,
+                truncated=truncated,
+                error="invalid_timeout",
+            )
+        raw_cwd = kwargs.get("cwd")
+        cwd = raw_cwd or self.default_cwd
+        if raw_cwd is not None and str(raw_cwd).strip():
+            if is_blocked_harness_path(str(raw_cwd), base_dir=self.default_cwd, allow_tool_log_file=False):
+                return build_harness_introspection_blocked_result()
+        if detect_harness_introspection(command, cwd=cwd):
+            return build_harness_introspection_blocked_result()
+
         env = kwargs.get("env")
         if env is not None and not isinstance(env, dict):
             return ToolResult(ok=False, summary="Parameter 'env' must be an object.", error="invalid_env")

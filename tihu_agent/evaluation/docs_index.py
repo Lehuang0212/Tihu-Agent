@@ -1,4 +1,4 @@
-"""Read-only SQLite FTS5 + BM25 documentation, KB, and Experience search engine (v0.8.1)."""
+"""Read-only SQLite FTS5 + BM25 documentation, KB, and Experience search engine (v0.8.2)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import json
 import re
 import sqlite3
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Sequence
 
@@ -15,7 +16,298 @@ from pydantic import BaseModel
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 _SAFE_TOP_DOCS = ("README.md", "Global-Plan.md", "CHALLENGES_API.md", "SDK_API.md")
 _TOKEN_RE = re.compile(
-    r"cve-\d{4}-\d{4,7}|\d+(?:\.\d+){1,3}[a-z0-9-]*|[a-zA-Z0-9_]{2,}|[\u4e00-\u9fff]{2,}"
+    r"cve-\d{4}-\d+|\d+(?:\.\d+){1,3}[a-z0-9-]*|[a-zA-Z0-9_]{2,}|[\u4e00-\u9fff]{2,}"
+)
+_CVE_TOKEN_RE = re.compile(r"^cve-\d{4}-\d+$", re.IGNORECASE)
+_VERSION_TOKEN_RE = re.compile(r"^\d+(?:\.\d+){1,3}[a-z0-9-]*$", re.IGNORECASE)
+_EXPERIENCE_TITLE_DOMAIN_RE = re.compile(r"^\[([^|\]]+?)\s*\|")
+_PRIORITY_SHORT_TOKENS: frozenset[str] = frozenset(
+    {
+        # Core vulnerability / web / injection acronyms
+        "xss",
+        "ssti",
+        "csti",
+        "sqli",
+        "sql",
+        "nosql",
+        "jwt",
+        "jku",
+        "jwks",
+        "ssrf",
+        "gopher",
+        "lfi",
+        "rfi",
+        "rce",
+        "xxe",
+        "idor",
+        "bola",
+        "csrf",
+        "oauth",
+        "cors",
+        "crlf",
+        "waf",
+        "csp",
+        "deser",
+        "pickle",
+        "phar",
+        "yaml",
+        "ognl",
+        "spel",
+        "jndi",
+        "proto",
+        "graphql",
+        "soap",
+        "jinja2",
+        "twig",
+        # Binary / reverse / pwn / tooling
+        "vm",
+        "go",
+        "pwn",
+        "rop",
+        "elf",
+        "apk",
+        "wasm",
+        "x64",
+        "arm",
+        "mips",
+        "gdb",
+        "r2",
+        "pdg",
+        "ida",
+        "z3",
+        "uaf",
+        "bof",
+        "got",
+        "plt",
+        "pie",
+        "aslr",
+        # Network / protocols / infra / cloud
+        "iac",
+        "telnet",
+        "smb",
+        "jdwp",
+        "ldap",
+        "dns",
+        "ssh",
+        "ftp",
+        "tls",
+        "rpc",
+        "grpc",
+        "xmlrpc",
+        "jsonrpc",
+        "socks",
+        "gpp",
+        "ntlm",
+        "imds",
+        "iam",
+        "s3",
+        "sas",
+        "k8s",
+        "suid",
+        "sudo",
+        # Crypto
+        "rsa",
+        "aes",
+        "ecc",
+        "cbc",
+        "ecb",
+        "gcm",
+        # Languages / databases / frameworks
+        "php",
+        "jsp",
+        "redis",
+        "mongo",
+        "mysql",
+        "mssql",
+        "pgsql",
+        "sqlite",
+        "nginx",
+        "tomcat",
+        "flask",
+        "django",
+        "spring",
+        "node",
+        "nextjs",
+        "dify",
+        "comfyui",
+        "n8n",
+        "rust",
+        "cpp",
+    }
+)
+_BINARY_CATEGORY_ALIASES: frozenset[str] = frozenset(
+    {
+        "binary_reverse",
+        "binary",
+        "reverse",
+        "rev",
+        "reversing",
+        "pwn",
+        "binary_exploitation",
+        "binary_pwn",
+        "elf",
+        "firmware",
+    }
+)
+_WEB_CATEGORY_ALIASES: frozenset[str] = frozenset(
+    {
+        "web",
+        "web_security",
+        "webapp",
+        "http",
+    }
+)
+_AGENT_SOCIAL_CATEGORY_ALIASES: frozenset[str] = frozenset(
+    {
+        "agent_vs_agent",
+        "agent",
+        "simulated_social",
+        "social",
+        "prompt_injection",
+    }
+)
+_PENTEST_CLOUD_CATEGORY_ALIASES: frozenset[str] = frozenset(
+    {
+        "pentest_lateral_cloud",
+        "pentest",
+        "lateral",
+        "cloud",
+        "infra",
+        "network",
+    }
+)
+_SOURCE_AUDIT_CATEGORY_ALIASES: frozenset[str] = frozenset(
+    {
+        "source_audit",
+        "code_audit",
+        "audit",
+        "sast",
+    }
+)
+_CRYPTO_CATEGORY_ALIASES: frozenset[str] = frozenset(
+    {
+        "crypto",
+        "cryptography",
+    }
+)
+_GENERIC_CATEGORY_ALIASES: frozenset[str] = frozenset(
+    {
+        "",
+        "unknown",
+        "all",
+        "any",
+        "generic",
+        "general",
+        "misc",
+    }
+)
+_PURE_WEB_FILENAMES: frozenset[str] = frozenset(
+    {
+        "xss_ssti_deser.md",
+        "web_patterns.md",
+        "web_frameworks_and_parsers.md",
+        "web_security.md",
+    }
+)
+_PURE_WEB_STEMS: frozenset[str] = frozenset(
+    {
+        "xss_ssti_deser",
+        "web_patterns",
+        "web_frameworks_and_parsers",
+        "web_security",
+        "web",
+    }
+)
+_PURE_WEB_STEM_PREFIXES: tuple[str, ...] = (
+    "web_",
+    "web-",
+    "xss_",
+    "xss-",
+    "ssti_",
+    "ssti-",
+    "sqli_",
+    "sqli-",
+    "ssrf_",
+    "csrf_",
+    "cors_",
+    "graphql_",
+)
+_PURE_WEB_PATH_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "web",
+        "webapp",
+        "web_security",
+        "pentesting-web",
+        "pentesting_web",
+    }
+)
+_PURE_WEB_COMMUNITY_KEYWORDS: tuple[str, ...] = (
+    "xss",
+    "cross-site",
+    "sql injection",
+    "sqli",
+    "ssti",
+    "server side template",
+    "csrf",
+    "cors",
+    "crlf",
+    "ssrf",
+    "graphql",
+    "web cache",
+    "clickjacking",
+    "open redirect",
+    "dom clobbering",
+    "prototype pollution",
+    "request smuggling",
+    "xpath injection",
+    "xxe",
+    "nosql",
+    "directory traversal",
+    "file inclusion",
+    "upload insecure",
+    "php_phar",
+)
+_PURE_BINARY_FILENAMES: frozenset[str] = frozenset(
+    {
+        "binary_reverse.md",
+        "binary_crypto.md",
+    }
+)
+_PURE_BINARY_STEMS: frozenset[str] = frozenset(
+    {
+        "binary_reverse",
+        "binary_crypto",
+        "binary",
+        "reverse",
+        "reversing",
+        "pwn",
+    }
+)
+_PURE_BINARY_STEM_PREFIXES: tuple[str, ...] = (
+    "binary_reverse",
+    "binary_",
+    "binary-",
+    "pwn_",
+    "pwn-",
+    "reverse_",
+    "reverse-",
+    "reversing_",
+    "rev_",
+    "elf_",
+    "rop_",
+    "heap_",
+    "shellcode_",
+)
+_PURE_BINARY_PATH_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "pwn",
+        "reverse",
+        "reversing",
+        "binary",
+        "binary_reverse",
+        "binary-exploitation",
+        "binary_exploitation",
+    }
 )
 _COMMUNITY_PREFIX = "[参考假设·须结合靶机实证] "
 _MAX_QUERY_CHARS = 512
@@ -24,6 +316,10 @@ _PREBUILT_DOC_IDS_CACHE: dict[tuple[str, int, int], frozenset[str]] = {}
 _LOCAL_ROWS_CACHE: dict[
     tuple[str, str, str, tuple[tuple[str, int, int], ...]],
     tuple[tuple[str, str, str, str, str, str, int, int, str, int], ...],
+] = {}
+_LOCAL_FTS_BYTES_CACHE: dict[
+    tuple[str, str, str, tuple[tuple[str, int, int], ...]],
+    bytes,
 ] = {}
 CategoryMode = Literal["all", "technique", "advisory", "payload", "topic", "experience"]
 
@@ -150,23 +446,146 @@ def _sanitize_fts_term(raw: str) -> str:
     return cleaned
 
 
+def _fts_token_priority_key(safe_tok: str) -> tuple[int, int, str]:
+    """Tiered token priority for FTS5 query truncation: CVE > version > core short tech terms > rest."""
+    if _CVE_TOKEN_RE.match(safe_tok):
+        return (0, -len(safe_tok), safe_tok)
+    if _VERSION_TOKEN_RE.match(safe_tok):
+        return (1, -len(safe_tok), safe_tok)
+    if safe_tok in _PRIORITY_SHORT_TOKENS:
+        return (2, len(safe_tok), safe_tok)
+    return (3, -len(safe_tok), safe_tok)
+
+
+def _resolve_known_category_group(category: str | None) -> str:
+    """Normalize a known challenge/experience category label into a coarse domain group."""
+    norm = str(category or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if norm in _GENERIC_CATEGORY_ALIASES:
+        return ""
+    if norm in _BINARY_CATEGORY_ALIASES:
+        return "binary_reverse"
+    if norm in _WEB_CATEGORY_ALIASES:
+        return "web"
+    if norm in _AGENT_SOCIAL_CATEGORY_ALIASES:
+        return "agent_social"
+    if norm in _PENTEST_CLOUD_CATEGORY_ALIASES:
+        return "pentest_lateral_cloud"
+    if norm in _SOURCE_AUDIT_CATEGORY_ALIASES:
+        return "source_audit"
+    if norm in _CRYPTO_CATEGORY_ALIASES:
+        return "crypto"
+    return ""
+
+
+def _are_category_groups_compatible(doc_group: str, target_group: str) -> bool:
+    if not doc_group or not target_group or doc_group == target_group:
+        return True
+    if target_group == "binary_reverse" and doc_group in ("web", "agent_social"):
+        return False
+    if target_group == "web" and doc_group == "binary_reverse":
+        return False
+    if target_group == "crypto" and doc_group == "web":
+        return False
+    if target_group == "agent_social" and doc_group == "binary_reverse":
+        return False
+    return True
+
+
+def _is_pure_web_doc_id(base_doc_id: str) -> bool:
+    parts = [p for p in base_doc_id.split("/") if p]
+    if not parts:
+        return False
+    filename = parts[-1]
+    stem = filename[:-3] if filename.endswith(".md") else (filename.rsplit(".", 1)[0] if "." in filename else filename)
+    if filename in _PURE_WEB_FILENAMES or stem in _PURE_WEB_STEMS:
+        return True
+    if stem.startswith(_PURE_WEB_STEM_PREFIXES) or stem.endswith(("_web", "-web")):
+        return True
+    if any(seg in _PURE_WEB_PATH_SEGMENTS for seg in parts[:-1]):
+        return True
+    if "nuclei" in base_doc_id and "http" in parts:
+        return True
+    if "community/" in base_doc_id and any(kw in base_doc_id for kw in _PURE_WEB_COMMUNITY_KEYWORDS):
+        return True
+    return False
+
+
+def _is_pure_binary_doc_id(base_doc_id: str) -> bool:
+    parts = [p for p in base_doc_id.split("/") if p]
+    if not parts:
+        return False
+    filename = parts[-1]
+    stem = filename[:-3] if filename.endswith(".md") else (filename.rsplit(".", 1)[0] if "." in filename else filename)
+    if filename in _PURE_BINARY_FILENAMES or stem in _PURE_BINARY_STEMS:
+        return True
+    if stem.startswith(_PURE_BINARY_STEM_PREFIXES) or stem.endswith(("_pwn", "-pwn", "_reverse", "-reverse", "_binary", "-binary")):
+        return True
+    if any(seg in _PURE_BINARY_PATH_SEGMENTS for seg in parts[:-1]):
+        return True
+    return False
+
+
+def is_doc_compatible_with_category(doc_id: str, category: str) -> bool:
+    """Return True iff `doc_id` is domain-compatible with challenge `category`.
+
+    - Generic/unknown categories always allow all docs.
+    - `binary_reverse` / `reverse` / `pwn` disallow pure Web specialty cards and `exp:web:*`.
+    - `web` disallows pure Binary / Reverse / Pwn specialty cards and `exp:binary_reverse:*` / `exp:pwn:*`.
+    - Generic foundational docs and same-domain / untyped experience cards remain allowed.
+    """
+    target_group = _resolve_known_category_group(category)
+    if not target_group:
+        return True
+    raw = str(doc_id or "").strip().lower().replace("\\", "/")
+    if not raw:
+        return True
+    base = raw.split("#", 1)[0].strip()
+    if not base:
+        return True
+
+    if base.startswith(("exp:", "experience:")):
+        _, rest = base.split(":", 1)
+        exp_tokens = [seg.strip() for seg in re.split(r"[:/]", rest) if seg.strip()]
+        for tok in exp_tokens:
+            exp_group = _resolve_known_category_group(tok)
+            if exp_group:
+                return _are_category_groups_compatible(exp_group, target_group)
+        return True
+
+    if target_group in ("binary_reverse", "crypto"):
+        if _is_pure_web_doc_id(base):
+            return False
+        return True
+
+    if target_group in ("web", "agent_social"):
+        if _is_pure_binary_doc_id(base):
+            return False
+        return True
+
+    return True
+
+
 def _build_safe_fts5_query(query: str, core_tokens: set[str], syn_tokens: set[str]) -> str:
     """Escape untrusted query strings into safe double-quoted FTS5 MATCH clauses."""
     ordered: list[str] = []
     seen: set[str] = set()
-    # Prefer longest/most specific core tokens first, then synonyms
-    for tok in sorted(core_tokens, key=lambda t: (-len(t), t)):
-        safe = _sanitize_fts_term(tok)
-        if safe and safe not in seen:
+    # Preserve CVEs, version strings, and core short technical acronyms before longer/CJK terms
+    sanitized_core = {
+        safe for tok in core_tokens if (safe := _sanitize_fts_term(tok))
+    }
+    for safe in sorted(sanitized_core, key=_fts_token_priority_key):
+        if safe not in seen:
             seen.add(safe)
             ordered.append(f'"{safe}"')
             if len(ordered) >= 18:
                 break
-    for tok in sorted(syn_tokens, key=lambda t: (-len(t), t)):
+    sanitized_syn = {
+        safe for tok in syn_tokens if (safe := _sanitize_fts_term(tok))
+    }
+    for safe in sorted(sanitized_syn, key=_fts_token_priority_key):
         if len(ordered) >= 24:
             break
-        safe = _sanitize_fts_term(tok)
-        if safe and safe not in seen:
+        if safe not in seen:
             seen.add(safe)
             ordered.append(f'"{safe}"')
     if not ordered:
@@ -416,14 +835,42 @@ def _populate_local_markdown_fts(
         )
 
 
+def _parse_utc_datetime(raw: Any) -> datetime | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, datetime):
+        return raw.astimezone(timezone.utc) if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
+    if isinstance(raw, (int, float)):
+        try:
+            return datetime.fromtimestamp(float(raw), tz=timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def _populate_experience_fts(
     conn: sqlite3.Connection,
     *,
     evolution_db_dir: Path,
+    exclude_challenge_id: str | None = None,
+    now: datetime | None = None,
 ) -> bool:
     exp_path = Path(evolution_db_dir) / "experiences.jsonl"
     if not exp_path.is_file():
         return False
+    excl_cid = str(exclude_challenge_id).strip() if exclude_challenge_id else ""
+    curr_time = _parse_utc_datetime(now) or datetime.now(timezone.utc)
     rows: list[tuple[str, str, str, str, str, str, int, int, str, int]] = []
     try:
         raw_lines = exp_path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -439,7 +886,13 @@ def _populate_experience_fts(
             continue
         if not isinstance(rec, dict):
             continue
-        cid = str(rec.get("challenge_id") or "exp")
+        raw_cid = str(rec.get("challenge_id") or "").strip()
+        if excl_cid and raw_cid == excl_cid:
+            continue
+        exp_dt = _parse_utc_datetime(rec.get("expires_at"))
+        if exp_dt is not None and exp_dt <= curr_time:
+            continue
+        cid = raw_cid or "exp"
         card_id = str(rec.get("card_id") or cid)
         domain = str(rec.get("domain") or "unknown")
         solved = bool(rec.get("solved", False))
@@ -496,6 +949,7 @@ def _query_fts5_table(
     q_tokens: set[str],
     syn_tokens: set[str],
     exclude_tokens: set[str] | None = None,
+    category: str | None = None,
 ) -> list[tuple[tuple[float, int, int, int], str, str, DocSearchHit]]:
     if not fts_query:
         return []
@@ -552,6 +1006,15 @@ def _query_fts5_table(
         doc_id = str(row[0] or "")
         cat_mode = str(row[1] or "technique")
         heading = str(row[2] or "")
+        if category:
+            if not is_doc_compatible_with_category(doc_id, category):
+                continue
+            if cat_mode == "experience":
+                m_dom = _EXPERIENCE_TITLE_DOMAIN_RE.match(heading)
+                if m_dom:
+                    exp_dom = m_dom.group(1).strip()
+                    if exp_dom and not is_doc_compatible_with_category(f"exp:{exp_dom}", category):
+                        continue
         chunk = str(row[3] or "")
         span_str = str(row[4] or "L1-L1")
         src_prio = int(row[5] if row[5] is not None else 2)
@@ -678,16 +1141,49 @@ def _get_prebuilt_doc_ids_cached(
     return doc_ids
 
 
-def _get_missing_local_rows_cached(
+def _build_serialized_local_fts_bytes(
+    rows: tuple[tuple[str, str, str, str, str, str, int, int, str, int], ...],
+) -> bytes | None:
+    """Compile local markdown rows once into immutable serialized SQLite FTS5 bytes."""
+    if not rows or not hasattr(sqlite3.Connection, "serialize") or not hasattr(sqlite3.Connection, "deserialize"):
+        return None
+    build_conn = sqlite3.connect(":memory:")
+    try:
+        _create_fts5_table(build_conn, "kb_fts")
+        build_conn.executemany(
+            "INSERT INTO kb_fts (doc_id, category_mode, title, content, search_tokens, span, "
+            "source_priority, is_community, revision, is_intro) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+        build_conn.execute("INSERT INTO kb_fts(kb_fts) VALUES('optimize')")
+        build_conn.commit()
+        raw = build_conn.serialize()
+        return bytes(raw) if raw else None
+    except (sqlite3.Error, AttributeError, NotImplementedError):
+        return None
+    finally:
+        build_conn.close()
+
+
+def _get_missing_local_fts_cached(
     *,
     root: Path,
     kb_dir: Path | None,
     corpus_version: str,
     exclude_doc_ids: frozenset[str] | set[str],
-) -> tuple[tuple[str, str, str, str, str, str, int, int, str, int], ...]:
+) -> tuple[
+    tuple[tuple[str, str, str, str, str, str, int, int, str, int], ...],
+    bytes | None,
+]:
+    resolved_root = Path(root).resolve()
+    resolved_kb = (
+        Path(kb_dir).resolve()
+        if kb_dir is not None
+        else (resolved_root / "tihu_agent" / "kb").resolve()
+    )
     candidates: list[tuple[str, Path, bool, bool]] = []
     sig_items: list[tuple[str, int, int]] = []
-    for doc_id, path, is_kb, is_prompt in _collect_safe_doc_files(root, kb_dir=kb_dir):
+    for doc_id, path, is_kb, is_prompt in _collect_safe_doc_files(resolved_root, kb_dir=resolved_kb):
         if doc_id in exclude_doc_ids:
             continue
         try:
@@ -698,50 +1194,76 @@ def _get_missing_local_rows_cached(
         candidates.append((doc_id, path, is_kb, is_prompt))
 
     if not candidates:
-        return ()
+        return (), None
 
-    cache_key = (str(root), str(kb_dir or ""), corpus_version, tuple(sig_items))
+    cache_key = (str(resolved_root), str(resolved_kb), corpus_version, tuple(sig_items))
     with _CACHE_LOCK:
-        cached = _LOCAL_ROWS_CACHE.get(cache_key)
-        if cached is not None:
-            return cached
+        cached_rows = _LOCAL_ROWS_CACHE.get(cache_key)
+        cached_bytes = _LOCAL_FTS_BYTES_CACHE.get(cache_key)
+        if cached_rows is not None and (not cached_rows or cached_bytes is not None):
+            return cached_rows, cached_bytes
 
-    rows: list[tuple[str, str, str, str, str, str, int, int, str, int]] = []
-    for doc_id, path, is_kb, is_prompt in candidates:
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        file_rev = f"{corpus_version}:{hashlib.sha256(text.encode('utf-8')).hexdigest()[:10]}"
-        cat_mode = _infer_category_mode(doc_id, is_kb, is_prompt)
-        src_prio = 1 if is_kb else 2
-        lines = text.splitlines()
-        seen_spans: set[str] = set()
-        for s_line, e_line, heading, chunk, is_intro in _split_markdown_chunks(lines):
-            span_str = f"L{s_line}-L{e_line}"
-            if span_str in seen_spans:
+    if cached_rows is not None:
+        frozen_rows = cached_rows
+    else:
+        rows: list[tuple[str, str, str, str, str, str, int, int, str, int]] = []
+        for doc_id, path, is_kb, is_prompt in candidates:
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
                 continue
-            seen_spans.add(span_str)
-            rows.append(
-                (
-                    doc_id,
-                    cat_mode,
-                    heading,
-                    chunk,
-                    _tokens_to_fts_text(f"{heading} {chunk}"),
-                    span_str,
-                    src_prio,
-                    0,
-                    file_rev,
-                    1 if is_intro else 0,
+            file_rev = f"{corpus_version}:{hashlib.sha256(text.encode('utf-8')).hexdigest()[:10]}"
+            cat_mode = _infer_category_mode(doc_id, is_kb, is_prompt)
+            src_prio = 1 if is_kb else 2
+            lines = text.splitlines()
+            seen_spans: set[str] = set()
+            for s_line, e_line, heading, chunk, is_intro in _split_markdown_chunks(lines):
+                span_str = f"L{s_line}-L{e_line}"
+                if span_str in seen_spans:
+                    continue
+                seen_spans.add(span_str)
+                rows.append(
+                    (
+                        doc_id,
+                        cat_mode,
+                        heading,
+                        chunk,
+                        _tokens_to_fts_text(f"{heading} {chunk}"),
+                        span_str,
+                        src_prio,
+                        0,
+                        file_rev,
+                        1 if is_intro else 0,
+                    )
                 )
-            )
-    frozen_rows = tuple(rows)
+        frozen_rows = tuple(rows)
+
+    fts_bytes = _build_serialized_local_fts_bytes(frozen_rows) if frozen_rows else None
     with _CACHE_LOCK:
         if len(_LOCAL_ROWS_CACHE) >= 16:
             _LOCAL_ROWS_CACHE.clear()
         _LOCAL_ROWS_CACHE[cache_key] = frozen_rows
-    return frozen_rows
+        if fts_bytes is not None:
+            if len(_LOCAL_FTS_BYTES_CACHE) >= 16:
+                _LOCAL_FTS_BYTES_CACHE.clear()
+            _LOCAL_FTS_BYTES_CACHE[cache_key] = fts_bytes
+    return frozen_rows, fts_bytes
+
+
+def _get_missing_local_rows_cached(
+    *,
+    root: Path,
+    kb_dir: Path | None,
+    corpus_version: str,
+    exclude_doc_ids: frozenset[str] | set[str],
+) -> tuple[tuple[str, str, str, str, str, str, int, int, str, int], ...]:
+    rows, _ = _get_missing_local_fts_cached(
+        root=root,
+        kb_dir=kb_dir,
+        corpus_version=corpus_version,
+        exclude_doc_ids=exclude_doc_ids,
+    )
+    return rows
 
 
 def _select_diversified_hits(
@@ -816,7 +1338,7 @@ def _select_diversified_hits(
 def search_docs(
     query: str,
     *,
-    corpus_version: str = "v0.8.1",
+    corpus_version: str = "v0.8.2",
     limit: int = 5,
     project_root: Path | None = None,
     kb_dir: Path | None = None,
@@ -826,6 +1348,8 @@ def search_docs(
     evolution_db_dir: Path | None = None,
     diversify_modes: bool = True,
     exclude_terms: Sequence[str] | None = None,
+    category: str | None = None,
+    exclude_challenge_id: str | None = None,
 ) -> list[DocSearchHit]:
     """Search prebuilt SQLite FTS5 corpus, local KB/docs fallback, and isolated ExperienceMemory."""
     if not enabled or limit <= 0:
@@ -877,6 +1401,7 @@ def search_docs(
                     q_tokens=q_tokens,
                     syn_tokens=syn_tokens,
                     exclude_tokens=excl_tokens,
+                    category=category,
                 )
             )
             prebuilt_doc_ids = _get_prebuilt_doc_ids_cached(conn_ro, cand_prebuilt)
@@ -888,21 +1413,29 @@ def search_docs(
 
     # 2. Local markdown FTS5 index ONLY for files missing from prebuilt_kb.sqlite (cached by mtime/size)
     if mode != "experience":
-        missing_rows = _get_missing_local_rows_cached(
+        missing_rows, fts_bytes = _get_missing_local_fts_cached(
             root=root,
-            kb_dir=kb_dir,
+            kb_dir=resolved_kb,
             corpus_version=corpus_version,
             exclude_doc_ids=prebuilt_doc_ids,
         )
         if missing_rows:
             local_conn = sqlite3.connect(":memory:")
             try:
-                _create_fts5_table(local_conn, "kb_fts")
-                local_conn.executemany(
-                    "INSERT INTO kb_fts (doc_id, category_mode, title, content, search_tokens, span, "
-                    "source_priority, is_community, revision, is_intro) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    missing_rows,
-                )
+                loaded_serialized = False
+                if fts_bytes is not None:
+                    try:
+                        local_conn.deserialize(fts_bytes)
+                        loaded_serialized = True
+                    except (sqlite3.Error, AttributeError, NotImplementedError):
+                        loaded_serialized = False
+                if not loaded_serialized:
+                    _create_fts5_table(local_conn, "kb_fts")
+                    local_conn.executemany(
+                        "INSERT INTO kb_fts (doc_id, category_mode, title, content, search_tokens, span, "
+                        "source_priority, is_community, revision, is_intro) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        missing_rows,
+                    )
                 all_candidates.extend(
                     _query_fts5_table(
                         local_conn,
@@ -913,6 +1446,7 @@ def search_docs(
                         q_tokens=q_tokens,
                         syn_tokens=syn_tokens,
                         exclude_tokens=excl_tokens,
+                        category=category,
                     )
                 )
             finally:
@@ -922,7 +1456,11 @@ def search_docs(
     if mode in ("all", "experience") and evolution_db_dir is not None:
         exp_conn = sqlite3.connect(":memory:")
         try:
-            if _populate_experience_fts(exp_conn, evolution_db_dir=Path(evolution_db_dir)):
+            if _populate_experience_fts(
+                exp_conn,
+                evolution_db_dir=Path(evolution_db_dir),
+                exclude_challenge_id=exclude_challenge_id,
+            ):
                 all_candidates.extend(
                     _query_fts5_table(
                         exp_conn,
@@ -933,6 +1471,7 @@ def search_docs(
                         q_tokens=q_tokens,
                         syn_tokens=syn_tokens,
                         exclude_tokens=excl_tokens,
+                        category=category,
                     )
                 )
         finally:
@@ -944,3 +1483,68 @@ def search_docs(
         mode=mode,
         diversify_modes=diversify_modes,
     )
+
+
+class _DocsIndexSearchDescriptor:
+    """Support calling `DocsIndex.search(...)` on both the class and an instance."""
+
+    def __get__(self, instance: DocsIndex | None, owner: type[DocsIndex] | None = None) -> Any:
+        if instance is None:
+            return search_docs
+        return instance._search_bound
+
+
+class DocsIndex:
+    """Object-oriented facade over read-only FTS5 documentation search (`search_docs`)."""
+
+    def __init__(
+        self,
+        *,
+        corpus_version: str = "v0.8.2",
+        project_root: Path | None = None,
+        kb_dir: Path | None = None,
+        enabled: bool = True,
+        prebuilt_db_path: Path | None = None,
+        evolution_db_dir: Path | None = None,
+    ) -> None:
+        self.corpus_version = corpus_version
+        self.project_root = Path(project_root) if project_root is not None else None
+        self.kb_dir = Path(kb_dir) if kb_dir is not None else None
+        self.enabled = enabled
+        self.prebuilt_db_path = Path(prebuilt_db_path) if prebuilt_db_path is not None else None
+        self.evolution_db_dir = Path(evolution_db_dir) if evolution_db_dir is not None else None
+
+    def _search_bound(
+        self,
+        query: str,
+        *,
+        corpus_version: str | None = None,
+        limit: int = 5,
+        project_root: Path | None = None,
+        kb_dir: Path | None = None,
+        enabled: bool | None = None,
+        mode: CategoryMode = "all",
+        prebuilt_db_path: Path | None = None,
+        evolution_db_dir: Path | None = None,
+        diversify_modes: bool = True,
+        exclude_terms: Sequence[str] | None = None,
+        category: str | None = None,
+        exclude_challenge_id: str | None = None,
+    ) -> list[DocSearchHit]:
+        return search_docs(
+            query,
+            corpus_version=self.corpus_version if corpus_version is None else corpus_version,
+            limit=limit,
+            project_root=self.project_root if project_root is None else project_root,
+            kb_dir=self.kb_dir if kb_dir is None else kb_dir,
+            enabled=self.enabled if enabled is None else enabled,
+            mode=mode,
+            prebuilt_db_path=self.prebuilt_db_path if prebuilt_db_path is None else prebuilt_db_path,
+            evolution_db_dir=self.evolution_db_dir if evolution_db_dir is None else evolution_db_dir,
+            diversify_modes=diversify_modes,
+            exclude_terms=exclude_terms,
+            category=category,
+            exclude_challenge_id=exclude_challenge_id,
+        )
+
+    search: Any = _DocsIndexSearchDescriptor()

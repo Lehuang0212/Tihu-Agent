@@ -84,6 +84,20 @@ class SubagentWorker:
             if hasattr(tobj, "clear_scope") and callable(getattr(tobj, "clear_scope")):
                 tobj.clear_scope(challenge_id)
 
+    def bind_scripts_dir_getter(self, getter: Any) -> None:
+        """Forward per-challenge solve_scripts directory getter to inner tools."""
+        for tname in self.registry.list_names():
+            tobj = self.registry.get(tname)
+            if hasattr(tobj, "bind_scripts_dir_getter") and callable(getattr(tobj, "bind_scripts_dir_getter")):
+                tobj.bind_scripts_dir_getter(getter)
+
+    def bind_blackboard_getter(self, getter: Any) -> None:
+        """Forward active Blackboard getter to inner tools."""
+        for tname in self.registry.list_names():
+            tobj = self.registry.get(tname)
+            if hasattr(tobj, "bind_blackboard_getter") and callable(getattr(tobj, "bind_blackboard_getter")):
+                tobj.bind_blackboard_getter(getter)
+
     async def run_task(
         self,
         *,
@@ -94,6 +108,7 @@ class SubagentWorker:
         max_steps: int = 6,
         timeout_sec: float | None = None,
         log_dir: Path | None = None,
+        step_limit_override: int | None = None,
     ) -> SubagentResult:
         """Execute an isolated sub-task with parent budget, deadline, and strict result status."""
         capped_steps = max(1, min(int(max_steps), 12))
@@ -134,8 +149,13 @@ class SubagentWorker:
                         full_log_path=full_log,
                     )
 
+                effective_step_limit = step_limit_override
+                if effective_step_limit is None and self.settings.budget.solver_mode == "continuous":
+                    effective_step_limit = int(self.settings.budget.continuous_challenge_max_steps)
                 can_go, budget_reason = self.budget.can_continue_challenge(
-                    challenge_id, self.settings.budget
+                    challenge_id,
+                    self.settings.budget,
+                    step_limit_override=effective_step_limit,
                 )
                 if not can_go:
                     summary, _, full_log = truncate_output(
@@ -322,12 +342,33 @@ class SubagentTool(BaseTool):
         "additionalProperties": False,
     }
 
-    def __init__(self, worker: SubagentWorker, challenge_id_getter: Any = None) -> None:
+    def __init__(
+        self,
+        worker: SubagentWorker,
+        challenge_id_getter: Any = None,
+        step_limit_getter: Any = None,
+        scripts_dir_getter: Any = None,
+        blackboard_getter: Any = None,
+    ) -> None:
         self.worker = worker
         self._challenge_id_getter = challenge_id_getter
+        self._step_limit_getter = step_limit_getter
+        if scripts_dir_getter is not None:
+            self.bind_scripts_dir_getter(scripts_dir_getter)
+        if blackboard_getter is not None:
+            self.bind_blackboard_getter(blackboard_getter)
 
     def bind_challenge_getter(self, getter: Any) -> None:
         self._challenge_id_getter = getter
+
+    def bind_step_limit_getter(self, getter: Any) -> None:
+        self._step_limit_getter = getter
+
+    def bind_scripts_dir_getter(self, getter: Any) -> None:
+        self.worker.bind_scripts_dir_getter(getter)
+
+    def bind_blackboard_getter(self, getter: Any) -> None:
+        self.worker.bind_blackboard_getter(getter)
 
     def bind_challenge_scope(self, challenge_id: str, generation: int = 0) -> None:
         self.worker.bind_challenge_scope(challenge_id, generation)
@@ -347,6 +388,16 @@ class SubagentTool(BaseTool):
         chal_id = (
             (self._challenge_id_getter() if callable(self._challenge_id_getter) else "") or "subagent"
         )
+        step_limit_override: int | None = None
+        if callable(self._step_limit_getter):
+            try:
+                raw_limit = self._step_limit_getter()
+                if raw_limit is not None and not isinstance(raw_limit, bool):
+                    parsed_limit = int(raw_limit)
+                    if parsed_limit > 0:
+                        step_limit_override = parsed_limit
+            except (TypeError, ValueError):
+                step_limit_override = None
 
         res = await self.worker.run_task(
             task=task,
@@ -356,6 +407,7 @@ class SubagentTool(BaseTool):
             max_steps=max_steps,
             timeout_sec=inner_timeout,
             log_dir=log_dir,
+            step_limit_override=step_limit_override,
         )
         formatted = (
             f"[Subagent status={res.status}, challenge={chal_id}, steps={res.steps_used}, "
@@ -811,12 +863,19 @@ class IntentWorker:
                         break
                     step_override = step_limit_override
                     if step_override is None and blackboard is not None and getattr(blackboard, "discovered_flags", None):
+                        base_steps = (
+                            self.settings.budget.continuous_challenge_max_steps
+                            if self.settings.budget.solver_mode == "continuous"
+                            else self.settings.budget.challenge_max_steps
+                        )
                         step_override = int(
                             round(
-                                self.settings.budget.challenge_max_steps
+                                base_steps
                                 * self.settings.budget.multi_flag_step_multiplier
                             )
                         )
+                    elif step_override is None and self.settings.budget.solver_mode == "continuous":
+                        step_override = int(self.settings.budget.continuous_challenge_max_steps)
                     can_go, _ = self.budget.can_continue_challenge(
                         challenge.challenge_id,
                         self.settings.budget,

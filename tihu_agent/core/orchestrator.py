@@ -43,6 +43,7 @@ class OrchestratorState(BaseModel):
     transient_cooldown_until_cycle: dict[str, int] = Field(default_factory=dict)
     last_closed_cycle: dict[str, int] = Field(default_factory=dict)
     revisit_cooldown_until_cycle: dict[str, int] = Field(default_factory=dict)
+    revisit_cooldown_until_ts: dict[str, float] = Field(default_factory=dict)
     slice_count: dict[str, int] = Field(default_factory=dict)
     last_progress_cycle: dict[str, int] = Field(default_factory=dict)
     challenge_categories: dict[str, str] = Field(default_factory=dict)
@@ -52,12 +53,15 @@ class OrchestratorState(BaseModel):
     distilled_ids: list[str] = Field(default_factory=list)
     current_challenge_id: str | None = None
     effective_concurrency: int = 1
+    dispatch_seq: int = 0
     total_runs: int = 0
     manifest: RunManifest = Field(default_factory=lambda: RunManifest(run_id="default"))
 
 
 class Orchestrator:
     """Top-level autonomous competition scheduler (v0.4 3-stage real-clock + controlled concurrency)."""
+
+    DEFAULT_REVISIT_WALL_CLOCK_COOLDOWN_SEC: float = 30.0
 
     def __init__(
         self,
@@ -243,7 +247,7 @@ class Orchestrator:
         return os.environ.get("TIHU_GIT_COMMIT", "").strip()[:16]
 
     def _refresh_manifest_observability(self) -> None:
-        """Aggregate v0.8.1 run-level, RAG, and per-challenge observability metrics into RunManifest."""
+        """Aggregate v0.8.2 run-level, RAG, and per-challenge observability metrics into RunManifest."""
         manifest = self.state.manifest
         manifest.solver_mode = self.settings.budget.solver_mode
         manifest.total_llm_calls = len(self.state.budget.ledger.receipts)
@@ -280,10 +284,14 @@ class Orchestrator:
                 tool_search_docs_zero_hits += int(getattr(cp, "tool_search_docs_zero_hits", 0) or 0)
                 for did in getattr(cp, "served_rag_doc_ids", []) or []:
                     if did:
-                        unique_docs.add(str(did))
+                        base_did = str(did).split("#", 1)[0].strip()
+                        if base_did:
+                            unique_docs.add(base_did)
                 for did in getattr(cp, "injected_rag_doc_ids", []) or []:
                     if did:
-                        unique_docs.add(str(did))
+                        base_did = str(did).split("#", 1)[0].strip()
+                        if base_did:
+                            unique_docs.add(base_did)
             else:
                 sessions = 0
                 flags_cnt = 0
@@ -546,8 +554,39 @@ class Orchestrator:
             return max(5.0, min(base_dur, float(self.settings.budget.zero_signal_revisit_sec)))
         return base_dur
 
+    @staticmethod
+    def _now_wall_ts() -> float:
+        wall_fn = getattr(time, "time", None)
+        if callable(wall_fn):
+            return float(wall_fn())
+        return datetime.now(timezone.utc).timestamp()
+
+    @staticmethod
+    def _is_global_or_reservation_budget_reason(reason: str | None) -> bool:
+        r = (reason or "").lower()
+        return ("global_" in r) or ("_reservation_exceeded" in r)
+
+    @staticmethod
+    def _is_rapid_stop_yield_reason(reason: str | None) -> bool:
+        r = (reason or "").lower()
+        return ("continuous_model_stopped" in r) or ("repetitive_dead_end_yield" in r)
+
+    def _revisit_wall_clock_cooldown_sec(self) -> float:
+        raw = getattr(
+            self.settings.budget,
+            "revisit_wall_clock_cooldown_sec",
+            self.DEFAULT_REVISIT_WALL_CLOCK_COOLDOWN_SEC,
+        )
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            val = self.DEFAULT_REVISIT_WALL_CLOCK_COOLDOWN_SEC
+        return max(0.0, val)
+
     async def _maybe_distill(self, challenge: ChallengeSpec, outcome: SolveOutcome) -> None:
         if outcome.reason == "already_solved_in_checkpoint":
+            return
+        if outcome.status == "budget_paused" and self._is_global_or_reservation_budget_reason(outcome.reason):
             return
         if outcome.solved or outcome.status in ("circuit_broken", "budget_paused"):
             if challenge.challenge_id not in self.state.distilled_ids or outcome.solved:
@@ -560,6 +599,8 @@ class Orchestrator:
                         llm_router=self.llm_router,
                         budget=self.state.budget,
                         logger=self.logger,
+                        outcome_status=outcome.status,
+                        outcome_reason=outcome.reason,
                     )
                     if challenge.challenge_id not in self.state.distilled_ids:
                         self.state.distilled_ids.append(challenge.challenge_id)
@@ -607,7 +648,8 @@ class Orchestrator:
         self.save_global_state()
         state_lock = asyncio.Lock()
 
-        dispatch_seq = 0
+        dispatch_seq = int(self.state.dispatch_seq)
+        cycles_this_run = 0
         should_stop = False
         stop_reason: str | None = None
         stream_mode = self.settings.budget.schedule_mode == "single_challenge_stream"
@@ -624,6 +666,7 @@ class Orchestrator:
         waiting_logged = False
         logged_loaded = False
         backoff_streak = 0
+        stream_list_error_streak = 0
         clean_completions_since_409 = 0
         cancelled_exc: asyncio.CancelledError | None = None
 
@@ -631,6 +674,7 @@ class Orchestrator:
             if stream_mode:
                 return False
             next_c = dispatch_seq + 1
+            now_ts = self._now_wall_ts()
             for ch_item in challenges:
                 if ch_item.solved:
                     continue
@@ -644,6 +688,8 @@ class Orchestrator:
                 ):
                     continue
                 if next_c < self.state.transient_cooldown_until_cycle.get(ch_id, 0):
+                    continue
+                if now_ts < self.state.revisit_cooldown_until_ts.get(ch_id, 0.0):
                     continue
                 return True
             return False
@@ -652,6 +698,7 @@ class Orchestrator:
             if stream_mode:
                 return False
             next_c = dispatch_seq + 1
+            now_ts = self._now_wall_ts()
             for ch_item in challenges:
                 if ch_item.solved:
                     continue
@@ -665,6 +712,8 @@ class Orchestrator:
                 ):
                     continue
                 if next_c < self.state.transient_cooldown_until_cycle.get(ch_id, 0):
+                    continue
+                if now_ts < self.state.revisit_cooldown_until_ts.get(ch_id, 0.0):
                     continue
                 cov_other = self.state.manifest.task_coverage.get(ch_id)
                 if self._effective_confirmed_starts(cov_other) == 0:
@@ -747,11 +796,26 @@ class Orchestrator:
             except PlatformAPIError as exc:
                 if exc.status_code == 404 and exc.code == "task_not_found":
                     async with state_lock:
-                        stop_reason = f"task_not_found: {exc.api_message}"
-                        self.logger.log_event("orchestrator_stop", data={"reason": stop_reason})
-                        cov.result_state = "terminal_failed"
-                        cov.absence_reason = stop_reason
-                        should_stop = True
+                        if stream_mode:
+                            if cid not in self.state.terminal_failed_ids:
+                                self.state.terminal_failed_ids.append(cid)
+                            if cid not in self.state.stalled_ids:
+                                self.state.stalled_ids.append(cid)
+                            cov.result_state = "terminal_failed"
+                            cov.absence_reason = f"stream_task_not_found: {exc.api_message}"
+                            self.logger.log_event(
+                                "stream_task_not_found",
+                                challenge_id=cid,
+                                data={"error": exc.api_message[:200]},
+                            )
+                            if self.state.current_challenge_id == cid:
+                                self.state.current_challenge_id = None
+                        else:
+                            stop_reason = f"task_not_found: {exc.api_message}"
+                            self.logger.log_event("orchestrator_stop", data={"reason": stop_reason})
+                            cov.result_state = "terminal_failed"
+                            cov.absence_reason = stop_reason
+                            should_stop = True
                     return
 
                 is_slot_409 = self._is_concurrency_slot_limit_error(exc)
@@ -804,15 +868,21 @@ class Orchestrator:
                                 self.state.stalled_ids.append(cid)
                             cov.result_state = "pending_reconcile"
                             cov.absence_reason = f"repeated_409_slot_conflict ({exc.code})"
+                            if stream_mode:
+                                self.logger.log_event(
+                                    "stream_challenge_stalled_wait_next",
+                                    challenge_id=cid,
+                                    data={"reason": cov.absence_reason, "result_state": "pending_reconcile"},
+                                )
                         else:
-                            self.state.transient_cooldown_until_cycle[cid] = cycle_seq + 2
+                            self.state.transient_cooldown_until_cycle[cid] = max(cycle_seq, dispatch_seq) + 2
                             cov.result_state = "transient_error"
                             cov.absence_reason = f"409_slot_backoff ({exc.code})"
                     else:
                         self._record_challenge_exception(
                             cid,
                             cov=cov,
-                            cycle=cycle_seq,
+                            cycle=max(cycle_seq, dispatch_seq),
                             is_transient=is_transient,
                             reason=f"tsecbench_{exc.status_code}_{exc.code}",
                         )
@@ -856,7 +926,7 @@ class Orchestrator:
                     self._record_challenge_exception(
                         cid,
                         cov=cov,
-                        cycle=cycle_seq,
+                        cycle=max(cycle_seq, dispatch_seq),
                         is_transient=is_transient,
                         reason=f"{type(exc).__name__}",
                     )
@@ -888,15 +958,41 @@ class Orchestrator:
                         self.state.solved_ids.append(cid)
                     if cid in self.state.stalled_ids:
                         self.state.stalled_ids.remove(cid)
+                    self.state.revisit_cooldown_until_cycle.pop(cid, None)
+                    self.state.revisit_cooldown_until_ts.pop(cid, None)
                     cov.result_state = "solved"
                     cov.absence_reason = outcome.reason[:200]
                 elif outcome.status == "budget_paused":
-                    if cid not in self.state.budget_paused_ids:
-                        self.state.budget_paused_ids.append(cid)
-                    if cid not in self.state.stalled_ids:
-                        self.state.stalled_ids.append(cid)
-                    cov.result_state = "budget_paused"
-                    cov.absence_reason = outcome.reason
+                    reason_str = outcome.reason or ""
+                    if self._is_global_or_reservation_budget_reason(reason_str):
+                        if "_reservation_exceeded" in reason_str.lower():
+                            self.state.transient_cooldown_until_cycle[cid] = dispatch_seq + 2
+                            cov.result_state = "transient_error"
+                        else:
+                            cov.result_state = "paused"
+                        cov.absence_reason = reason_str
+                        can_global_bp, global_bp_reason = self.state.budget.can_continue_global(self.settings.budget)
+                        if not can_global_bp:
+                            stop_reason = stop_reason or global_bp_reason
+                            should_stop = True
+                            self.logger.log_event(
+                                "orchestrator_stop",
+                                challenge_id=cid,
+                                data={"reason": stop_reason},
+                            )
+                    else:
+                        if cid not in self.state.budget_paused_ids:
+                            self.state.budget_paused_ids.append(cid)
+                        if cid not in self.state.stalled_ids:
+                            self.state.stalled_ids.append(cid)
+                        cov.result_state = "budget_paused"
+                        cov.absence_reason = reason_str
+                        if stream_mode:
+                            self.logger.log_event(
+                                "stream_challenge_stalled_wait_next",
+                                challenge_id=cid,
+                                data={"reason": reason_str[:200], "result_state": "budget_paused"},
+                            )
                 elif outcome.status == "circuit_broken":
                     rem_sess_cb = (
                         self.settings.budget.session_hours * 3600.0
@@ -983,13 +1079,11 @@ class Orchestrator:
                     self.state.last_closed_cycle[cid] = dispatch_seq
                     if outcome.blackboard.discovered_flags or outcome.blackboard.verified_only():
                         self.state.last_progress_cycle[cid] = dispatch_seq
-                    if (
-                        not stream_mode
-                        and self.settings.budget.solver_mode in ("cairn", "continuous")
-                        and slot_stage in ("revisit", "closing")
-                        and self.settings.budget.revisit_yield_cooldown_cycles > 0
-                    ):
-                        idle_comp_cnt = sum(
+                    now_ts = self._now_wall_ts()
+                    idle_comp_cnt = (
+                        0
+                        if stream_mode
+                        else sum(
                             1
                             for ch_item in challenges
                             if not ch_item.solved
@@ -997,24 +1091,53 @@ class Orchestrator:
                             and ch_item.challenge_id not in self.state.solved_ids
                             and ch_item.challenge_id not in self.state.stalled_ids
                             and ch_item.challenge_id not in active_cids
-                            and (dispatch_seq + 1) >= self.state.transient_cooldown_until_cycle.get(ch_item.challenge_id, 0)
+                            and (dispatch_seq + 1)
+                            >= self.state.transient_cooldown_until_cycle.get(ch_item.challenge_id, 0)
+                            and now_ts >= self.state.revisit_cooldown_until_ts.get(ch_item.challenge_id, 0.0)
                         )
-                        if idle_comp_cnt > 0:
-                            base_cd = max(
-                                int(self.settings.budget.revisit_yield_cooldown_cycles),
-                                effective_concurrency,
+                    )
+                    if (
+                        not stream_mode
+                        and self.settings.budget.solver_mode in ("cairn", "continuous")
+                        and slot_stage in ("revisit", "closing")
+                        and self.settings.budget.revisit_yield_cooldown_cycles > 0
+                        and idle_comp_cnt > 0
+                    ):
+                        base_cd = max(
+                            int(self.settings.budget.revisit_yield_cooldown_cycles),
+                            effective_concurrency,
+                        )
+                        applied_cd = max(1, min(idle_comp_cnt, base_cd))
+                        until_revisit = dispatch_seq + applied_cd + 1
+                        self.state.revisit_cooldown_until_cycle[cid] = until_revisit
+                        self.logger.log_event(
+                            "revisit_yield_cooldown_set",
+                            challenge_id=cid,
+                            data={
+                                "dispatch_seq": dispatch_seq,
+                                "until_cycle": until_revisit,
+                                "applied_cd": applied_cd,
+                                "idle_competitors": idle_comp_cnt,
+                                "slice_count": self.state.slice_count[cid],
+                                "reason": outcome.reason[:120],
+                            },
+                        )
+                    elif idle_comp_cnt == 0 and self._is_rapid_stop_yield_reason(outcome.reason):
+                        wall_cd_sec = self._revisit_wall_clock_cooldown_sec()
+                        if wall_cd_sec > 0.0:
+                            until_ts = max(
+                                self.state.revisit_cooldown_until_ts.get(cid, 0.0),
+                                now_ts + wall_cd_sec,
                             )
-                            applied_cd = max(1, min(idle_comp_cnt, base_cd))
-                            until_revisit = dispatch_seq + applied_cd + 1
-                            self.state.revisit_cooldown_until_cycle[cid] = until_revisit
+                            self.state.revisit_cooldown_until_ts[cid] = until_ts
                             self.logger.log_event(
-                                "revisit_yield_cooldown_set",
+                                "revisit_wall_clock_cooldown_set",
                                 challenge_id=cid,
                                 data={
                                     "dispatch_seq": dispatch_seq,
-                                    "until_cycle": until_revisit,
-                                    "applied_cd": applied_cd,
-                                    "idle_competitors": idle_comp_cnt,
+                                    "cooldown_sec": round(wall_cd_sec, 3),
+                                    "until_ts": round(until_ts, 3),
+                                    "idle_competitors": 0,
                                     "slice_count": self.state.slice_count[cid],
                                     "reason": outcome.reason[:120],
                                 },
@@ -1044,11 +1167,64 @@ class Orchestrator:
 
                 if need_catalog_refresh:
                     try:
-                        challenges = await self.adapter.list_challenges()
+                        fetched_challenges = await self.adapter.list_challenges()
+                        if not isinstance(fetched_challenges, list):
+                            raise PlatformAPIError(
+                                200,
+                                "invalid_payload",
+                                f"Expected list from list_challenges(), got {type(fetched_challenges).__name__}",
+                                "list_challenges",
+                                str(fetched_challenges)[:200],
+                            )
+                        challenges = fetched_challenges
                         platform_waiting_wave = (
                             await self.adapter.is_waiting_for_next_challenge() if stream_mode else False
                         )
+                        stream_list_error_streak = 0
                     except PlatformAPIError as exc:
+                        if stream_mode and exc.status_code in (200, 404, 409, 429, 500, 502, 503, 504):
+                            stream_list_error_streak += 1
+                            base_poll = max(0.01, float(self.settings.budget.stream_poll_interval_sec))
+                            retry_delay = min(30.0, base_poll * (2 ** min(stream_list_error_streak - 1, 3)))
+                            rem_sess_list = (
+                                self.settings.budget.session_hours * 3600.0
+                            ) - self.state.budget.effective_elapsed_sec()
+                            retry_delay = min(retry_delay, max(0.01, rem_sess_list))
+                            self.logger.log_event(
+                                "stream_catalog_refresh_warning",
+                                data={
+                                    "status_code": exc.status_code,
+                                    "code": exc.code,
+                                    "message": exc.api_message[:200],
+                                    "retry_streak": stream_list_error_streak,
+                                    "delay_sec": round(retry_delay, 3),
+                                },
+                            )
+                            stream_done_on_err = False
+                            try:
+                                stream_done_on_err = await self.adapter.is_stream_finished()
+                            except Exception:
+                                stream_done_on_err = False
+                            if stream_done_on_err:
+                                stop_reason = "stream_finished"
+                                self.logger.log_event(
+                                    "orchestrator_stop",
+                                    data={"reason": stop_reason, "solved": self.state.solved_ids},
+                                )
+                                should_stop = True
+                                break
+                            if stop_event is not None:
+                                try:
+                                    await asyncio.wait_for(stop_event.wait(), timeout=retry_delay)
+                                    stop_reason = stop_reason or "stop_requested"
+                                    self.logger.log_event("orchestrator_stop", data={"reason": stop_reason})
+                                    should_stop = True
+                                    break
+                                except asyncio.TimeoutError:
+                                    pass
+                            else:
+                                await asyncio.sleep(retry_delay)
+                            continue
                         if exc.status_code in (200, 404, 409):
                             stop_reason = f"platform_list_failed ({exc.status_code} {exc.code}): {exc.api_message[:120]}"
                             self.logger.log_event("orchestrator_stop", data={"reason": stop_reason})
@@ -1058,7 +1234,6 @@ class Orchestrator:
                     need_catalog_refresh = False
 
                     async with state_lock:
-                        self.state.manifest.assigned_count = len(challenges)
                         for chal in challenges:
                             self.state.challenge_categories[chal.challenge_id] = chal.category
                             cov = self.state.manifest.task_coverage.get(chal.challenge_id)
@@ -1069,6 +1244,13 @@ class Orchestrator:
                                 cov.result_state = "solved"
                                 if chal.challenge_id not in self.state.solved_ids:
                                     self.state.solved_ids.append(chal.challenge_id)
+                        if stream_mode:
+                            self.state.manifest.assigned_count = max(
+                                self.state.manifest.assigned_count,
+                                len(self.state.manifest.task_coverage),
+                            )
+                        else:
+                            self.state.manifest.assigned_count = len(challenges)
 
                         if not logged_loaded:
                             logged_loaded = True
@@ -1093,11 +1275,14 @@ class Orchestrator:
                 # Continuous sliding fill: refill every open concurrency slot immediately
                 need_cooldown_backoff = False
                 cooldown_target_cid: str | None = None
+                need_wall_clock_wait = False
+                wall_clock_target_cid: str | None = None
+                wall_clock_wait_sec = 0.0
                 while (
                     not should_stop
                     and not (stream_mode and platform_waiting_wave)
                     and len(active_tasks) < effective_concurrency
-                    and (max_cycles is None or dispatch_seq < max_cycles)
+                    and (max_cycles is None or cycles_this_run < max_cycles)
                 ):
                     if stop_event is not None and stop_event.is_set():
                         stop_reason = stop_reason or "stop_requested"
@@ -1143,21 +1328,32 @@ class Orchestrator:
                         )
                         idle_ranked = [c for c in ranked_all if c.challenge_id not in active_cids]
                         next_seq = dispatch_seq + 1
+                        now_ts = self._now_wall_ts()
                         transient_ready = [
                             c
                             for c in idle_ranked
                             if next_seq >= self.state.transient_cooldown_until_cycle.get(c.challenge_id, 0)
                         ]
-                        ready = [
+                        transient_blocked = [
+                            c
+                            for c in idle_ranked
+                            if next_seq < self.state.transient_cooldown_until_cycle.get(c.challenge_id, 0)
+                        ]
+                        wall_clock_ready = [
                             c
                             for c in transient_ready
+                            if now_ts >= self.state.revisit_cooldown_until_ts.get(c.challenge_id, 0.0)
+                        ]
+                        ready = [
+                            c
+                            for c in wall_clock_ready
                             if next_seq >= self.state.revisit_cooldown_until_cycle.get(c.challenge_id, 0)
                         ]
-                        if not ready and transient_ready:
-                            # Early thaw when all remaining non-transient-blocked tasks are only in revisit yield cooldown
-                            # Pick oldest closed first so slots never starve or deadlock
+                        if not ready and wall_clock_ready:
+                            # Early thaw ONLY candidates whose wall-clock cooldown has already expired
+                            # Never thaw any task while revisit_cooldown_until_ts is still active
                             ready = sorted(
-                                transient_ready,
+                                wall_clock_ready,
                                 key=lambda c: (
                                     self.state.last_closed_cycle.get(c.challenge_id, -1),
                                     self.state.slice_count.get(c.challenge_id, 0),
@@ -1167,8 +1363,32 @@ class Orchestrator:
 
                         if not ready:
                             if idle_ranked and not active_tasks:
-                                need_cooldown_backoff = True
-                                cooldown_target_cid = idle_ranked[0].challenge_id
+                                if transient_blocked:
+                                    need_cooldown_backoff = True
+                                    cooldown_target_cid = transient_blocked[0].challenge_id
+                                    if transient_ready:
+                                        earliest_ts = min(
+                                            self.state.revisit_cooldown_until_ts.get(c.challenge_id, 0.0)
+                                            for c in transient_ready
+                                        )
+                                        wall_clock_wait_sec = max(0.01, earliest_ts - now_ts)
+                                elif transient_ready:
+                                    earliest_cid, earliest_ts = min(
+                                        (
+                                            (
+                                                c.challenge_id,
+                                                self.state.revisit_cooldown_until_ts.get(c.challenge_id, 0.0),
+                                            )
+                                            for c in transient_ready
+                                        ),
+                                        key=lambda kv: kv[1],
+                                    )
+                                    need_wall_clock_wait = True
+                                    wall_clock_target_cid = earliest_cid
+                                    wall_clock_wait_sec = max(0.01, earliest_ts - now_ts)
+                                else:
+                                    need_cooldown_backoff = True
+                                    cooldown_target_cid = idle_ranked[0].challenge_id
                             break
 
                         if effective_concurrency == 1 and self.state.current_challenge_id:
@@ -1179,7 +1399,10 @@ class Orchestrator:
 
                         target = ready[0]
                         dispatch_seq += 1
+                        cycles_this_run += 1
+                        self.state.dispatch_seq = dispatch_seq
                         cid = target.challenge_id
+                        self.state.revisit_cooldown_until_ts.pop(cid, None)
                         active_cids.add(cid)
                         cov = self.state.manifest.task_coverage[cid]
                         cov.dispatch_count += 1
@@ -1222,8 +1445,45 @@ class Orchestrator:
                 if should_stop:
                     break
 
+                if need_wall_clock_wait and not active_tasks:
+                    rem_sess_wc = (
+                        self.settings.budget.session_hours * 3600.0
+                    ) - self.state.budget.effective_elapsed_sec()
+                    if rem_sess_wc <= 0.0:
+                        continue
+                    wait_sec = min(wall_clock_wait_sec, max(0.01, rem_sess_wc))
+                    if stream_mode:
+                        wait_sec = min(
+                            wait_sec,
+                            max(0.01, float(self.settings.budget.stream_poll_interval_sec)),
+                        )
+                    self.logger.log_event(
+                        "revisit_wall_clock_cooldown_wait",
+                        challenge_id=wall_clock_target_cid,
+                        data={
+                            "wait_sec": round(wait_sec, 3),
+                            "remaining_cooldown_sec": round(wall_clock_wait_sec, 3),
+                        },
+                    )
+                    if stop_event is not None:
+                        try:
+                            await asyncio.wait_for(stop_event.wait(), timeout=wait_sec)
+                            stop_reason = stop_reason or "stop_requested"
+                            self.logger.log_event("orchestrator_stop", data={"reason": stop_reason})
+                            should_stop = True
+                            break
+                        except asyncio.TimeoutError:
+                            pass
+                    else:
+                        await asyncio.sleep(wait_sec)
+                    if stream_mode:
+                        need_catalog_refresh = True
+                    continue
+
                 if need_cooldown_backoff and not active_tasks:
                     delay_sec = min(4.0, 0.05 * (2 ** min(backoff_streak, 7)))
+                    if wall_clock_wait_sec > 0.0:
+                        delay_sec = min(delay_sec, wall_clock_wait_sec)
                     backoff_streak += 1
                     self.logger.log_event(
                         "scheduler_cooldown_backoff",
@@ -1234,6 +1494,7 @@ class Orchestrator:
                         try:
                             await asyncio.wait_for(stop_event.wait(), timeout=delay_sec)
                             stop_reason = stop_reason or "stop_requested"
+                            self.logger.log_event("orchestrator_stop", data={"reason": stop_reason})
                             should_stop = True
                             break
                         except asyncio.TimeoutError:
@@ -1241,7 +1502,20 @@ class Orchestrator:
                     else:
                         await asyncio.sleep(delay_sec)
                     if cooldown_target_cid is not None:
-                        self.state.transient_cooldown_until_cycle[cooldown_target_cid] = dispatch_seq + 1
+                        async with state_lock:
+                            existing_until = self.state.transient_cooldown_until_cycle.get(
+                                cooldown_target_cid, 0
+                            )
+                            if existing_until <= dispatch_seq + 1:
+                                self.state.transient_cooldown_until_cycle[cooldown_target_cid] = (
+                                    dispatch_seq + 1
+                                )
+                            else:
+                                # Never shorten multi-cycle cooldown or stream_mode backoff; advance idle cycle by 1
+                                dispatch_seq += 1
+                                self.state.dispatch_seq = dispatch_seq
+                    if stream_mode:
+                        need_catalog_refresh = True
                     continue
 
                 if not active_tasks:
@@ -1256,9 +1530,17 @@ class Orchestrator:
                             for c in remaining_unsolved
                             if c.challenge_id not in self.state.stalled_ids
                         ]
-                    if stream_mode and (platform_waiting_wave or not remaining_unsolved):
-                        if max_cycles is not None and dispatch_seq >= max_cycles:
-                            if not remaining_unsolved and await self.adapter.is_stream_finished():
+                    if stream_mode and (platform_waiting_wave or not remaining_unsolved or not runnable_left):
+                        stream_finished = False
+                        try:
+                            stream_finished = await self.adapter.is_stream_finished()
+                        except Exception as exc:
+                            self.logger.log_event(
+                                "stream_status_check_warning",
+                                data={"error": f"{type(exc).__name__}: {str(exc)[:180]}"},
+                            )
+                        if max_cycles is not None and cycles_this_run >= max_cycles:
+                            if not remaining_unsolved and stream_finished:
                                 stop_reason = "all_challenges_solved"
                                 self.logger.log_event(
                                     "all_challenges_solved", data={"solved": self.state.solved_ids}
@@ -1267,11 +1549,22 @@ class Orchestrator:
                                 stop_reason = f"max_cycles_reached ({max_cycles})"
                             should_stop = True
                             break
-                        if await self.adapter.is_stream_finished():
-                            stop_reason = "all_challenges_solved"
-                            self.logger.log_event(
-                                "all_challenges_solved", data={"solved": self.state.solved_ids}
-                            )
+                        if stream_finished:
+                            if not remaining_unsolved:
+                                stop_reason = "all_challenges_solved"
+                                self.logger.log_event(
+                                    "all_challenges_solved", data={"solved": self.state.solved_ids}
+                                )
+                            else:
+                                stop_reason = "stream_finished_with_stalled_challenges"
+                                self.logger.log_event(
+                                    "orchestrator_stop",
+                                    data={
+                                        "reason": stop_reason,
+                                        "solved": self.state.solved_ids,
+                                        "stalled": self.state.stalled_ids,
+                                    },
+                                )
                             should_stop = True
                             break
                         if not waiting_logged:
@@ -1280,11 +1573,17 @@ class Orchestrator:
                                 "stream_waiting_next_challenge",
                                 data={
                                     "solved_count": len(self.state.solved_ids),
+                                    "stalled_count": len(self.state.stalled_ids),
                                     "platform_waiting": platform_waiting_wave,
+                                    "empty_catalog": not challenges,
                                     "poll_interval_sec": self.settings.budget.stream_poll_interval_sec,
                                 },
                             )
                         poll_delay = max(0.01, float(self.settings.budget.stream_poll_interval_sec))
+                        rem_sess_poll = (
+                            self.settings.budget.session_hours * 3600.0
+                        ) - self.state.budget.effective_elapsed_sec()
+                        poll_delay = min(poll_delay, max(0.01, rem_sess_poll))
                         if stop_event is not None:
                             try:
                                 await asyncio.wait_for(stop_event.wait(), timeout=poll_delay)
@@ -1298,7 +1597,7 @@ class Orchestrator:
                             await asyncio.sleep(poll_delay)
                         need_catalog_refresh = True
                         continue
-                    if max_cycles is not None and dispatch_seq >= max_cycles and runnable_left:
+                    if max_cycles is not None and cycles_this_run >= max_cycles and runnable_left:
                         break
                     if not remaining_unsolved:
                         stop_reason = "all_challenges_solved"
@@ -1370,7 +1669,7 @@ class Orchestrator:
             except Exception:
                 pass
 
-            if stop_reason is None and max_cycles is not None and dispatch_seq >= max_cycles:
+            if stop_reason is None and max_cycles is not None and cycles_this_run >= max_cycles:
                 stop_reason = f"max_cycles_reached ({max_cycles})"
             self.state.manifest.stop_reason = stop_reason
             self.state.manifest.record_complete = True
@@ -1420,6 +1719,12 @@ class Orchestrator:
             self.state.stalled_ids.append(challenge_id)
         cov.result_state = "terminal_failed"
         cov.absence_reason = reason
+        if self.settings.budget.schedule_mode == "single_challenge_stream":
+            self.logger.log_event(
+                "stream_challenge_stalled_wait_next",
+                challenge_id=challenge_id,
+                data={"reason": reason, "result_state": "terminal_failed"},
+            )
 
     def inspect_challenge_checkpoint(self, challenge_id: str) -> ChallengeCheckpoint | None:
         return self.checkpoints.load_challenge_state(challenge_id, ChallengeCheckpoint)

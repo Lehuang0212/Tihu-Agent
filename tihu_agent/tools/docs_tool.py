@@ -45,10 +45,12 @@ class DocsSearchTool(BaseTool):
         *,
         project_root: Path | None = None,
         kb_dir: Path | None = None,
-        corpus_version: str = "v0.8.1",
+        corpus_version: str = "v0.8.2",
         enabled: bool = True,
         prebuilt_db_path: Path | None = None,
         evolution_db_dir: Path | None = None,
+        category: str | None = None,
+        exclude_challenge_id: str | None = None,
     ) -> None:
         self.project_root = Path(project_root) if project_root else PROJECT_ROOT
         self.kb_dir = Path(kb_dir) if kb_dir else (self.project_root / "tihu_agent" / "kb")
@@ -56,6 +58,8 @@ class DocsSearchTool(BaseTool):
         self.enabled = enabled
         self.prebuilt_db_path = Path(prebuilt_db_path) if prebuilt_db_path else None
         self.evolution_db_dir = Path(evolution_db_dir) if evolution_db_dir else None
+        self.category = category
+        self.exclude_challenge_id = exclude_challenge_id
 
     async def execute(self, *, log_dir: Path | None = None, **kwargs: Any) -> ToolResult:
         query = str(kwargs.get("query", "")).strip()
@@ -73,6 +77,18 @@ class DocsSearchTool(BaseTool):
             if isinstance(raw_exclude, (list, tuple))
             else None
         )
+        raw_category = kwargs.get("category")
+        category = (
+            str(raw_category).strip()
+            if raw_category is not None and str(raw_category).strip()
+            else self.category
+        )
+        raw_exclude_cid = kwargs.get("exclude_challenge_id")
+        exclude_challenge_id = (
+            str(raw_exclude_cid).strip()
+            if raw_exclude_cid is not None and str(raw_exclude_cid).strip()
+            else self.exclude_challenge_id
+        )
         hits = await asyncio.to_thread(
             search_docs,
             query,
@@ -86,6 +102,8 @@ class DocsSearchTool(BaseTool):
             evolution_db_dir=self.evolution_db_dir,
             diversify_modes=True,
             exclude_terms=exclude_terms,
+            category=category,
+            exclude_challenge_id=exclude_challenge_id,
         )
         if not hits:
             return ToolResult(ok=True, summary=f"No KB/doc matches found for query: {query!r}")

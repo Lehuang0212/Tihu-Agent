@@ -62,6 +62,69 @@ _SECRET_REDACT_RES = (
 )
 
 
+_PLACEHOLDER_VALUES = frozenset(
+    {
+        "",
+        "无",
+        "暂无",
+        "没有",
+        "未发现",
+        "none",
+        "n/a",
+        "na",
+        "null",
+        "nil",
+        "undefined",
+        "-",
+        "--",
+        "—",
+        "[]",
+        "()",
+    }
+)
+_REUSABLE_SCRIPT_DIR_TOKENS = ("custom_scripts", "solve_scripts")
+_REUSABLE_SCRIPT_EXTENSIONS = (".py", ".sh")
+
+
+def _is_placeholder_text(value: str | None) -> bool:
+    """Return True if value is empty or a null/placeholder token (case-insensitive)."""
+    cleaned = str(value or "").strip()
+    if not cleaned:
+        return True
+    low = cleaned.lower()
+    if low in _PLACEHOLDER_VALUES:
+        return True
+    stripped_punct = low.strip(" .。;；,，:：()（）[]【】")
+    return not stripped_punct or stripped_punct in _PLACEHOLDER_VALUES
+
+
+def _is_reusable_script_path(path_str: str) -> bool:
+    """Return True if path points to custom_scripts/solve_scripts or a .py/.sh script."""
+    cleaned = str(path_str or "").strip()
+    if not cleaned or _is_placeholder_text(cleaned):
+        return False
+    norm = cleaned.replace("\\", "/").lower()
+    parts = [seg for seg in norm.split("/") if seg]
+    if any(seg in _REUSABLE_SCRIPT_DIR_TOKENS for seg in parts):
+        return True
+    if any(tok in norm for tok in _REUSABLE_SCRIPT_DIR_TOKENS):
+        return True
+    return norm.endswith(_REUSABLE_SCRIPT_EXTENSIONS)
+
+
+def _safe_challenge_dirname(challenge_id: str) -> str:
+    """Mirror Settings.ensure_challenge_workspace directory name sanitization."""
+    import hashlib
+
+    raw = str(challenge_id or "default").strip()
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("._-")
+    if not safe:
+        safe = f"challenge_{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:8]}"
+    elif safe != raw and len(safe) > 64:
+        safe = f"{safe[:48]}_{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:8]}"
+    return safe
+
+
 def _sanitize_cross_challenge_text(text: str) -> str:
     cleaned = text
     for pat in _SECRET_REDACT_RES:
@@ -97,7 +160,7 @@ class ExperienceCard(BaseModel):
     verification_method: str = ""
     boundary_pattern: str = ""
     outcome: str = ""
-    corpus_version: str = "v0.8.1"
+    corpus_version: str = "v0.8.2"
     applicable_versions: list[str] = Field(default_factory=lambda: ["*"])
     expires_at: datetime | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
@@ -148,12 +211,20 @@ class EvolutionMemory:
         return [by_id[cid] for cid in order]
 
     @staticmethod
-    def _dedup_preserve(items: list[str], *, limit: int | None = None, case_insensitive: bool = False) -> list[str]:
+    def _dedup_preserve(
+        items: list[str],
+        *,
+        limit: int | None = None,
+        case_insensitive: bool = False,
+        drop_placeholders: bool = False,
+    ) -> list[str]:
         out: list[str] = []
         seen: set[str] = set()
         for raw in items:
             cleaned = str(raw or "").strip()
             if not cleaned:
+                continue
+            if drop_placeholders and _is_placeholder_text(cleaned):
                 continue
             key = cleaned.lower() if case_insensitive else cleaned
             if key in seen:
@@ -166,24 +237,33 @@ class EvolutionMemory:
 
     @classmethod
     def _sanitize_card(cls, card: ExperienceCard) -> ExperienceCard:
+        sig_pat = _sanitize_cross_challenge_text(card.signal_pattern).strip()[:240]
+        ver_met = _sanitize_cross_challenge_text(card.verification_method).strip()[:240]
+        bnd_pat = _sanitize_cross_challenge_text(card.boundary_pattern).strip()[:240]
         updates = {
             "target_signatures": cls._dedup_preserve(
                 [_sanitize_cross_challenge_text(s)[:80] for s in card.target_signatures],
                 limit=16,
                 case_insensitive=True,
+                drop_placeholders=True,
             ),
             "effective_tactics": cls._dedup_preserve(
                 [_sanitize_cross_challenge_text(s)[:200] for s in card.effective_tactics],
                 limit=12,
+                drop_placeholders=True,
             ),
             "dead_ends": cls._dedup_preserve(
                 [_sanitize_cross_challenge_text(s)[:200] for s in card.dead_ends],
                 limit=12,
+                drop_placeholders=True,
             ),
-            "reusable_script_paths": cls._dedup_preserve(card.reusable_script_paths),
-            "signal_pattern": _sanitize_cross_challenge_text(card.signal_pattern)[:240],
-            "verification_method": _sanitize_cross_challenge_text(card.verification_method)[:240],
-            "boundary_pattern": _sanitize_cross_challenge_text(card.boundary_pattern)[:240],
+            "reusable_script_paths": cls._dedup_preserve(
+                card.reusable_script_paths,
+                drop_placeholders=True,
+            ),
+            "signal_pattern": "" if _is_placeholder_text(sig_pat) else sig_pat,
+            "verification_method": "" if _is_placeholder_text(ver_met) else ver_met,
+            "boundary_pattern": "" if _is_placeholder_text(bnd_pat) else bnd_pat,
         }
         return card.model_copy(update=updates)
 
@@ -248,17 +328,21 @@ class EvolutionMemory:
                         [*ex.target_signatures, *sanitized.target_signatures],
                         limit=16,
                         case_insensitive=True,
+                        drop_placeholders=True,
                     ),
                     "effective_tactics": self._dedup_preserve(
                         [*ex.effective_tactics, *sanitized.effective_tactics],
                         limit=12,
+                        drop_placeholders=True,
                     ),
                     "dead_ends": self._dedup_preserve(
                         [*ex.dead_ends, *sanitized.dead_ends],
                         limit=12,
+                        drop_placeholders=True,
                     ),
                     "reusable_script_paths": self._dedup_preserve(
-                        [*sanitized.reusable_script_paths, *ex.reusable_script_paths]
+                        [*sanitized.reusable_script_paths, *ex.reusable_script_paths],
+                        drop_placeholders=True,
                     ),
                     "solved": merged_solved,
                     "outcome": "solved" if merged_solved else (sanitized.outcome or ex.outcome),
@@ -292,6 +376,11 @@ class EvolutionMemory:
         llm_router: LLMRouter | None = None,
         budget: BudgetTracker | None = None,
         logger: TraceLogger | None = None,
+        outcome_status: str | None = None,
+        outcome_reason: str | None = None,
+        status: str | None = None,
+        reason: str | None = None,
+        solve_scripts_dir: Path | None = None,
     ) -> ExperienceCard:
         """Distill a compact experience card when a challenge ends (solved or switched)."""
         effective_ver = (corpus_version or "*").strip() or "*"
@@ -311,24 +400,104 @@ class EvolutionMemory:
         runtime_tokens = sorted(_tokenize_keywords(sanitized_runtime) - set(title_desc_tokens))
         signatures = (title_desc_tokens + runtime_tokens)[:12]
         effective_tactics = [
-            _sanitize_cross_challenge_text(f.statement)[:200]
+            clean
             for f in blackboard.verified_only()[-6:]
+            if not _is_placeholder_text(f.statement)
+            and (clean := _sanitize_cross_challenge_text(f.statement).strip()[:200])
+            and not _is_placeholder_text(clean)
         ]
         dead_ends = [
-            _sanitize_cross_challenge_text(f"{r.item} ({r.reason})")[:200]
+            clean
             for r in blackboard.ruled_out[-6:]
+            if not _is_placeholder_text(r.item)
+            and (
+                clean := _sanitize_cross_challenge_text(
+                    f"{r.item} ({r.reason})" if not _is_placeholder_text(r.reason) else r.item
+                ).strip()[:200]
+            )
+            and not _is_placeholder_text(clean)
         ]
         reusable = [
-            p for p in blackboard.discovered_artifacts if "custom_scripts" in p or p.endswith(".py")
+            str(p).strip()
+            for p in blackboard.discovered_artifacts
+            if _is_reusable_script_path(p)
         ]
+        candidate_script_dirs: list[Path] = []
+        if solve_scripts_dir is not None:
+            candidate_script_dirs.append(Path(solve_scripts_dir))
+        inferred_scripts_dir = (
+            self.db_dir.parent
+            / "challenges"
+            / _safe_challenge_dirname(challenge.challenge_id)
+            / "solve_scripts"
+        )
+        if inferred_scripts_dir not in candidate_script_dirs:
+            candidate_script_dirs.append(inferred_scripts_dir)
+
+        seen_reusable_keys: set[str] = set()
+        for existing_path in reusable:
+            seen_reusable_keys.add(existing_path.replace("\\", "/").lower())
+            try:
+                seen_reusable_keys.add(str(Path(existing_path).resolve()).replace("\\", "/").lower())
+            except OSError:
+                pass
+        for sdir in candidate_script_dirs:
+            if not sdir.is_dir():
+                continue
+            try:
+                for item in sorted(sdir.iterdir()):
+                    if not item.is_file():
+                        continue
+                    if item.name.startswith(".") or item.suffix.lower() in (".pyc", ".tmp"):
+                        continue
+                    item_str = str(item)
+                    norm_key = item_str.replace("\\", "/").lower()
+                    try:
+                        resolved_key = str(item.resolve()).replace("\\", "/").lower()
+                    except OSError:
+                        resolved_key = norm_key
+                    if norm_key not in seen_reusable_keys and resolved_key not in seen_reusable_keys:
+                        seen_reusable_keys.add(norm_key)
+                        seen_reusable_keys.add(resolved_key)
+                        reusable.append(item_str)
+            except OSError:
+                continue
+
+        status_norm = str(outcome_status or status or "").strip().lower()
+        reason_norm = str(outcome_reason or reason or "").strip().lower()
+        is_budget_paused = status_norm == "budget_paused" or "budget_paused" in reason_norm
+        budget_exhausted = False
+        if not solved and budget is not None and llm_router is not None:
+            router_settings = getattr(llm_router, "settings", None)
+            budget_cfg = getattr(router_settings, "budget", None) if router_settings is not None else None
+            if budget_cfg is not None:
+                ok_global, _ = budget.can_continue_global(budget_cfg)
+                if not ok_global:
+                    budget_exhausted = True
+                else:
+                    cstats = budget.get_challenge_stats(challenge.challenge_id)
+                    mult = max(1.0, float(getattr(cstats, "cost_limit_multiplier", 1.0)))
+                    eff_cost_cap = round(budget_cfg.challenge_max_cost_usd * mult, 6)
+                    if cstats.cost_usd >= eff_cost_cap:
+                        budget_exhausted = True
+        skip_llm_distillation = is_budget_paused or budget_exhausted
 
         signal_pattern = "; ".join(signatures[:4])
         verification_method = effective_tactics[0] if effective_tactics else ""
         boundary_pattern = dead_ends[0] if dead_ends else ""
-        outcome_lbl = "solved" if solved else ("partial" if blackboard.discovered_flags else "stalled")
+        outcome_lbl = (
+            "solved"
+            if solved
+            else (
+                "partial"
+                if blackboard.discovered_flags
+                else ("budget_paused" if is_budget_paused else "stalled")
+            )
+        )
 
-        # Optional Flash-tier distillation when llm_router is enabled and live
-        if llm_router is not None and llm_router.supports_distillation:
+        # Optional Flash-tier distillation when llm_router is enabled and live;
+        # skip invalid LLM calls when ended by budget_paused / budget exhaustion.
+        if llm_router is not None and llm_router.supports_distillation and not skip_llm_distillation:
             try:
                 distilled, usage, model_name = await llm_router.summarize_post_mortem(
                     challenge=challenge,
@@ -382,30 +551,56 @@ class EvolutionMemory:
                     sanitized_tactics = [
                         clean
                         for s in validated.effective_tactics[:8]
-                        if (clean := _sanitize_cross_challenge_text(s)[:200])
+                        if not _is_placeholder_text(s)
+                        and (clean := _sanitize_cross_challenge_text(s).strip()[:200])
+                        and not _is_placeholder_text(clean)
                     ]
                     if sanitized_tactics:
                         effective_tactics = sanitized_tactics
                     sanitized_dead_ends = [
                         clean
                         for s in validated.dead_ends[:8]
-                        if (clean := _sanitize_cross_challenge_text(s)[:200])
+                        if not _is_placeholder_text(s)
+                        and (clean := _sanitize_cross_challenge_text(s).strip()[:200])
+                        and not _is_placeholder_text(clean)
                     ]
                     if sanitized_dead_ends:
                         dead_ends = sanitized_dead_ends
-                    if validated.target_signatures:
-                        signatures = [
-                            _sanitize_cross_challenge_text(s)[:80] for s in validated.target_signatures[:12]
-                        ]
-                    if validated.signal_pattern:
-                        signal_pattern = _sanitize_cross_challenge_text(validated.signal_pattern)[:240]
-                    if validated.verification_method:
-                        verification_method = _sanitize_cross_challenge_text(validated.verification_method)[:240]
-                    if validated.boundary_pattern:
-                        boundary_pattern = _sanitize_cross_challenge_text(validated.boundary_pattern)[:240]
+                    sanitized_signatures = [
+                        clean
+                        for s in validated.target_signatures[:12]
+                        if not _is_placeholder_text(s)
+                        and (clean := _sanitize_cross_challenge_text(s).strip()[:80])
+                        and not _is_placeholder_text(clean)
+                    ]
+                    if sanitized_signatures:
+                        signatures = sanitized_signatures
+                    if not _is_placeholder_text(validated.signal_pattern):
+                        clean_sig = _sanitize_cross_challenge_text(validated.signal_pattern).strip()[:240]
+                        if not _is_placeholder_text(clean_sig):
+                            signal_pattern = clean_sig
+                    if not _is_placeholder_text(validated.verification_method):
+                        clean_ver = _sanitize_cross_challenge_text(validated.verification_method).strip()[:240]
+                        if not _is_placeholder_text(clean_ver):
+                            verification_method = clean_ver
+                    if not _is_placeholder_text(validated.boundary_pattern):
+                        clean_bnd = _sanitize_cross_challenge_text(validated.boundary_pattern).strip()[:240]
+                        if not _is_placeholder_text(clean_bnd):
+                            boundary_pattern = clean_bnd
             except Exception:
                 # Deterministic blackboard extraction remains reliable fallback
                 pass
+        elif llm_router is not None and llm_router.supports_distillation and skip_llm_distillation:
+            if logger is not None:
+                logger.log_event(
+                    "post_mortem_llm_skipped",
+                    challenge_id=challenge.challenge_id,
+                    data={
+                        "reason": "budget_paused" if is_budget_paused else "budget_exhausted",
+                        "outcome_status": status_norm or None,
+                        "outcome_reason": reason_norm or None,
+                    },
+                )
 
         card = ExperienceCard(
             challenge_id=challenge.challenge_id,
@@ -422,6 +617,8 @@ class EvolutionMemory:
             corpus_version=effective_ver,
             applicable_versions=applicable_versions,
         )
+        if is_budget_paused and not solved and not effective_tactics and not dead_ends and not reusable:
+            return self._sanitize_card(card)
         return self.append_card(card)
 
     def retrieve_top_k(

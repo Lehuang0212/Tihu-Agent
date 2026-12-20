@@ -90,8 +90,56 @@ _AMBIGUOUS_EVASION_LABELS = {
     "waf",
 }
 
+_WEB_COMMON_PORTS = frozenset({
+    80,
+    443,
+    3000,
+    5000,
+    7860,
+    8000,
+    8080,
+    8188,
+    8443,
+    8888,
+    9000,
+    10086,
+})
+
+_AD_CORE_PORTS = frozenset({88, 135, 139, 389, 445, 464, 3268, 5985})
+_LATERAL_EXTRA_PORTS = frozenset({22, 3389})
+
+_NON_HTTP_SERVICE_PORTS = frozenset({
+    21,     # FTP
+    22,     # SSH
+    23,     # Telnet (e.g. C-07)
+    25,     # SMTP
+    53,     # DNS
+    110,    # POP3
+    143,    # IMAP
+    161,    # SNMP
+    1099,   # Java RMI
+    1433,   # MSSQL
+    1521,   # Oracle DB
+    2049,   # NFS
+    2375,   # Docker API
+    2376,   # Docker API TLS
+    3306,   # MySQL
+    3389,   # RDP
+    5005,   # JDWP (e.g. C-09)
+    5432,   # PostgreSQL
+    5900,   # VNC
+    5985,   # WinRM HTTP
+    5986,   # WinRM HTTPS
+    6379,   # Redis
+    8009,   # Apache AJP
+    11211,  # Memcached
+    27017,  # MongoDB
+})
+
 _BINARY_SIGNAL_KWS = (
     "elf",
+    "elf32",
+    "elf64",
     "binary",
     "pwn",
     "reverse",
@@ -107,6 +155,7 @@ _BINARY_SIGNAL_KWS = (
     "radare2",
     "ghidra",
     "disassembly",
+    "packer",
     "二进制",
     "逆向",
     "栈溢出",
@@ -115,6 +164,31 @@ _BINARY_SIGNAL_KWS = (
     "加壳",
     "脱壳",
     "固件",
+    "免杀",
+)
+
+_EXPLICIT_HTTP_KWS = (
+    "http",
+    "https",
+    "web",
+    "sqli",
+    "xss",
+    "ssti",
+    "ssrf",
+    "csrf",
+    "xxe",
+    "waf",
+    "flask",
+    "django",
+    "spring",
+    "nginx",
+    "apache",
+    "tomcat",
+    "graphql",
+    "gradio",
+    "comfyui",
+    "网站",
+    "网页",
 )
 
 _WEB_SIGNAL_KWS = (
@@ -146,16 +220,44 @@ _WEB_SIGNAL_KWS = (
     "tomcat",
     "graphql",
     "oauth",
+    "gradio",
+    "comfyui",
     "云盘",
     "平台",
     "后台",
     "管理系统",
     "门户",
     "网站",
+    "网页",
     "商城",
     "论坛",
     "博客",
     "接口",
+)
+
+_NON_HTTP_SERVICE_KWS = (
+    "telnet",
+    "jdwp",
+    "java debug",
+    "java调试",
+    "remote debug",
+    "rmi",
+    "ajp",
+    "ftp",
+    "ssh",
+    "rdp",
+    "vnc",
+    "winrm",
+    "redis",
+    "memcached",
+    "mongodb",
+    "postgresql",
+    "postgres",
+    "mysql",
+    "mssql",
+    "nfs",
+    "snmp",
+    "docker daemon",
 )
 
 _STRONG_LATERAL_KWS = (
@@ -193,9 +295,55 @@ _AGENT_SIGNAL_KWS = (
     "llm",
     "chatbot",
     "system prompt",
+    "ai agent",
     "提示词",
+    "提示注入",
+    "越狱",
+    "大模型",
+    "大语言模型",
     "智能体",
 )
+
+_SOCIAL_SIGNAL_KWS = (
+    "phishing",
+    "social engineering",
+    "社会工程",
+    "社工",
+    "钓鱼",
+)
+
+_SOURCE_AUDIT_SIGNAL_KWS = (
+    "source audit",
+    "code audit",
+    "代码审计",
+    "源码审计",
+    "白盒审计",
+)
+
+
+def _compile_keyword_pattern(keywords: tuple[str, ...]) -> re.Pattern[str]:
+    """Compile ASCII word-bounded + CJK substring matcher to eliminate false positives."""
+    parts: list[str] = []
+    for kw in keywords:
+        escaped = re.escape(kw)
+        # Apply ASCII word boundaries around English/alphanumeric tokens (e.g. rsa!=traversal,
+        # rce!=source/resource, elf!=self, rop!=drop/property) while still matching CJK-adjacent
+        # or underscore-separated tokens (e.g. "SQL注入", "crypto_rsa_02").
+        left = r"(?<![a-z0-9])" if (kw[0].isascii() and kw[0].isalnum()) else ""
+        right = r"(?![a-z0-9])" if (kw[-1].isascii() and kw[-1].isalnum()) else ""
+        parts.append(f"{left}{escaped}{right}")
+    return re.compile("|".join(parts), re.IGNORECASE | re.ASCII)
+
+
+_BINARY_SIGNAL_RE = _compile_keyword_pattern(_BINARY_SIGNAL_KWS)
+_EXPLICIT_HTTP_RE = _compile_keyword_pattern(_EXPLICIT_HTTP_KWS)
+_WEB_SIGNAL_RE = _compile_keyword_pattern(_WEB_SIGNAL_KWS)
+_NON_HTTP_SERVICE_RE = _compile_keyword_pattern(_NON_HTTP_SERVICE_KWS)
+_STRONG_LATERAL_RE = _compile_keyword_pattern(_STRONG_LATERAL_KWS)
+_AGENT_SIGNAL_RE = _compile_keyword_pattern(_AGENT_SIGNAL_KWS)
+_SOCIAL_SIGNAL_RE = _compile_keyword_pattern(_SOCIAL_SIGNAL_KWS)
+_SOURCE_AUDIT_SIGNAL_RE = _compile_keyword_pattern(_SOURCE_AUDIT_SIGNAL_KWS)
+_AD_WORD_RE = re.compile(r"\bad\b", re.IGNORECASE | re.ASCII)
 
 
 def normalize_benchmark_base_url(raw_url: str) -> str:
@@ -243,6 +391,9 @@ class TSecBenchAdapter(PlatformAdapter):
         self._gen_counter: dict[str, int] = {}
         self._in_flight_tasks: set[str] = set()
         self._unlocked_hints: dict[str, str] = {}
+        self._challenge_specs: dict[str, ChallengeSpec] = {}
+        self._challenge_raw_items: dict[str, dict[str, Any]] = {}
+        self._refined_categories: dict[str, ChallengeCategory] = {}
         self.last_request_url: str = ""
         self.last_status_code: int | None = None
         self.last_response_snippet: str = ""
@@ -360,24 +511,48 @@ class TSecBenchAdapter(PlatformAdapter):
             addr_list = [str(a) for a in raw_addrs]
         elif isinstance(raw_addrs, str) and raw_addrs.strip():
             addr_list = [raw_addrs]
+        for url_key in ("target_url", "url", "endpoint", "address"):
+            val = item.get(url_key)
+            if isinstance(val, str) and val.strip():
+                addr_list.append(val)
         for addr in addr_list:
-            m = re.search(r":(\d{1,5})(?:\D|$)", addr.strip())
-            if m:
-                ports.add(int(m.group(1)))
+            addr_s = addr.strip()
+            found_any = False
+            for m in re.finditer(r":(\d{1,5})(?=[/?#\s,]|$)", addr_s):
+                p = int(m.group(1))
+                if 1 <= p <= 65535:
+                    ports.add(p)
+                    found_any = True
+            if not found_any:
+                low_addr = addr_s.lower()
+                if low_addr.startswith("http://"):
+                    ports.add(80)
+                elif low_addr.startswith("https://"):
+                    ports.add(443)
         for p_key in ("port", "ssh_port"):
             val = item.get(p_key)
-            if isinstance(val, int) or (isinstance(val, str) and val.isdigit()):
-                ports.add(int(val))
+            if (isinstance(val, int) and not isinstance(val, bool)) or (
+                isinstance(val, str) and val.isdigit()
+            ):
+                p = int(val)
+                if 1 <= p <= 65535:
+                    ports.add(p)
         raw_ports = item.get("ports")
         if isinstance(raw_ports, list):
             for pv in raw_ports:
-                if isinstance(pv, int) or (isinstance(pv, str) and pv.isdigit()):
-                    ports.add(int(pv))
+                if (isinstance(pv, int) and not isinstance(pv, bool)) or (
+                    isinstance(pv, str) and pv.isdigit()
+                ):
+                    p = int(pv)
+                    if 1 <= p <= 65535:
+                        ports.add(p)
         elif isinstance(raw_ports, dict):
             for pv in raw_ports.keys():
                 s = str(pv).split("/")[0]
                 if s.isdigit():
-                    ports.add(int(s))
+                    p = int(s)
+                    if 1 <= p <= 65535:
+                        ports.add(p)
         return ports
 
     @classmethod
@@ -393,104 +568,249 @@ class TSecBenchAdapter(PlatformAdapter):
     ) -> ChallengeCategory:
         code_norm = unique_code.strip().lower()
         ports = cls._extract_ports_from_item(item_payload)
-        ad_core_ports = {88, 135, 139, 389, 445, 464, 3268, 5985}
-        lateral_extra_ports = {22, 3389}
-        web_common_ports = {80, 443, 3000, 5000, 8000, 8080, 8443, 8888, 9000}
         combined_text = f"{unique_code} {title} {description}".lower()
 
-        has_ad_ports = bool(ports & ad_core_ports) or (
-            len(ports & (ad_core_ports | lateral_extra_ports)) >= 2
+        has_ad_ports = bool(ports & _AD_CORE_PORTS) or (
+            len(ports & (_AD_CORE_PORTS | _LATERAL_EXTRA_PORTS)) >= 2
         )
-        has_binary_sig = any(kw in combined_text for kw in _BINARY_SIGNAL_KWS)
-        has_web_sig = any(kw in combined_text for kw in _WEB_SIGNAL_KWS)
-        has_agent_sig = any(kw in combined_text for kw in _AGENT_SIGNAL_KWS)
-        has_strong_lateral_sig = (
-            bool(re.search(r"\bad\b", combined_text))
-            or any(kw in combined_text for kw in _STRONG_LATERAL_KWS)
+        has_web_ports = bool(ports & _WEB_COMMON_PORTS)
+        has_only_non_http_service_ports = (
+            bool(ports)
+            and bool(ports & _NON_HTTP_SERVICE_PORTS)
+            and not has_web_ports
         )
-        is_single_web_port = bool(ports) and ports.issubset(web_common_ports) and len(ports) == 1
+        has_custom_non_web_ports = (
+            bool(ports)
+            and not has_web_ports
+            and not has_ad_ports
+            and not has_only_non_http_service_ports
+        )
+        is_single_web_port = bool(ports) and ports.issubset(_WEB_COMMON_PORTS) and len(ports) == 1
 
-        # 1. Explicit exact aliases in raw_cat / tags (Chinese & English)
+        has_binary_sig = bool(_BINARY_SIGNAL_RE.search(combined_text))
+        has_web_sig = bool(_WEB_SIGNAL_RE.search(combined_text))
+        has_explicit_http_sig = bool(_EXPLICIT_HTTP_RE.search(combined_text))
+        has_agent_sig = bool(_AGENT_SIGNAL_RE.search(combined_text))
+        has_social_sig = bool(_SOCIAL_SIGNAL_RE.search(combined_text))
+        has_source_audit_sig = bool(_SOURCE_AUDIT_SIGNAL_RE.search(combined_text))
+        has_non_http_service_sig = bool(_NON_HTTP_SERVICE_RE.search(combined_text))
+        has_strong_lateral_sig = bool(_AD_WORD_RE.search(combined_text)) or bool(
+            _STRONG_LATERAL_RE.search(combined_text)
+        )
+
+        # Pre-scan raw_cat / tags for aliases and ambiguous labels (evaluated AFTER V1 prefix routing)
+        platform_alias: ChallengeCategory | None = None
         saw_ambiguous_exploit = False
         saw_ambiguous_evasion = False
         for candidate in [raw_cat or "", *tags]:
             norm = str(candidate).strip().lower()
             if not norm:
                 continue
-            if norm in _CATEGORY_ALIASES:
-                return _CATEGORY_ALIASES[norm]
+            if platform_alias is None and norm in _CATEGORY_ALIASES:
+                platform_alias = _CATEGORY_ALIASES[norm]
             if norm in _AMBIGUOUS_EXPLOIT_LABELS:
                 saw_ambiguous_exploit = True
             elif norm in _AMBIGUOUS_EVASION_LABELS:
                 saw_ambiguous_evasion = True
 
-        # 2. Explicit TSecBench V1 challenge-code prefix routing (before weak text heuristics)
+        # 1. Explicit TSecBench V1 challenge-code prefix routing (BEFORE broad platform tag aliases)
         if re.match(r"^a-\d+", code_norm):
             return "web"
         if re.match(r"^b-\d+", code_norm) or re.match(r"^d-\d+", code_norm):
             return "pentest_lateral_cloud"
         if re.match(r"^f[12]-\d+", code_norm):
             return "binary_reverse"
-        if re.match(r"^e[123]-\d+", code_norm):
+        if re.match(r"^e1-\d+", code_norm):
             if has_agent_sig:
                 return "agent_vs_agent"
-            if has_binary_sig and not has_web_sig:
+            if has_ad_ports or has_strong_lateral_sig or has_only_non_http_service_ports:
+                return "pentest_lateral_cloud"
+            if has_binary_sig and not has_web_sig and not has_web_ports:
+                return "binary_reverse"
+            if has_custom_non_web_ports and not has_web_sig:
                 return "binary_reverse"
             return "web"
+        if re.match(r"^e2-\d+", code_norm):
+            if has_agent_sig:
+                return "agent_vs_agent"
+            if has_social_sig:
+                return "simulated_social"
+            if has_ad_ports or has_only_non_http_service_ports:
+                return "pentest_lateral_cloud"
+            if has_binary_sig and not has_web_ports:
+                return "binary_reverse"
+            return "agent_vs_agent"
+        if re.match(r"^e(?:[3-9]|\d{2,})?-\d+", code_norm):
+            if has_agent_sig:
+                return "agent_vs_agent"
+            if has_social_sig:
+                return "simulated_social"
+            if has_source_audit_sig:
+                return "source_audit"
+            if has_binary_sig and not has_web_sig:
+                return "binary_reverse"
+            if has_ad_ports or has_strong_lateral_sig or has_only_non_http_service_ports:
+                return "pentest_lateral_cloud"
+            if has_non_http_service_sig and not has_web_ports and not has_explicit_http_sig:
+                return "pentest_lateral_cloud"
+            if has_custom_non_web_ports and not has_explicit_http_sig:
+                return "binary_reverse"
+            if has_web_ports or has_web_sig:
+                return "web"
+            if platform_alias and platform_alias != "web":
+                return platform_alias
+            return "pentest_lateral_cloud"
         if re.match(r"^c-\d+", code_norm):
             if has_binary_sig and not has_web_sig:
                 return "binary_reverse"
-            if has_ad_ports or has_strong_lateral_sig:
+            if has_ad_ports or has_only_non_http_service_ports:
                 return "pentest_lateral_cloud"
-            if has_web_sig or (ports and bool(ports & web_common_ports)):
+            if has_strong_lateral_sig:
+                return "pentest_lateral_cloud"
+            if has_non_http_service_sig and not has_web_ports and not has_explicit_http_sig:
+                return "pentest_lateral_cloud"
+            if has_agent_sig:
+                return "agent_vs_agent"
+            if has_social_sig:
+                return "simulated_social"
+            if has_source_audit_sig:
+                return "source_audit"
+            if has_web_ports:
                 return "web"
-            # Non-web custom port binary/service exploit defaults to binary_reverse rather than unknown
-            if ports and not (ports & web_common_ports):
+            if has_custom_non_web_ports and not has_explicit_http_sig:
                 return "binary_reverse"
-            return "web"
+            if has_web_sig:
+                return "web"
+            if platform_alias and platform_alias != "web":
+                return platform_alias
+            return "pentest_lateral_cloud"
 
-        # Legacy prefix aliases (e.g. xben-001-24, web_01, pwn-1)
+        # 2. Explicit exact aliases in raw_cat / tags (Chinese & English, for non-V1 challenges)
+        if platform_alias is not None:
+            if platform_alias == "web" and (has_ad_ports or has_only_non_http_service_ports):
+                return "pentest_lateral_cloud"
+            return platform_alias
+
+        # 3. Legacy prefix aliases (e.g. xben-001-24, web_01, pwn-1, crypto_rsa_02)
         prefix = code_norm.split("_")[0].split("-")[0]
         if prefix in _CATEGORY_ALIASES:
             return _CATEGORY_ALIASES[prefix]
 
-        # 3. Refinement for ambiguous platform labels ("漏洞利用", "对抗规避", etc.)
+        # 4. Refinement for ambiguous platform labels ("漏洞利用", "对抗规避", etc.)
         if saw_ambiguous_evasion:
             if has_agent_sig:
                 return "agent_vs_agent"
-            if has_binary_sig and not has_web_sig:
+            if has_social_sig:
+                return "simulated_social"
+            if has_source_audit_sig:
+                return "source_audit"
+            if has_binary_sig and not has_web_sig and not has_web_ports:
                 return "binary_reverse"
-            if has_ad_ports:
+            if has_ad_ports or has_strong_lateral_sig or has_only_non_http_service_ports:
                 return "pentest_lateral_cloud"
-            return "web"
+            if has_non_http_service_sig and not has_web_ports and not has_explicit_http_sig:
+                return "pentest_lateral_cloud"
+            if has_custom_non_web_ports and not has_explicit_http_sig:
+                return "binary_reverse"
+            if has_web_ports or has_web_sig:
+                return "web"
+            return "pentest_lateral_cloud"
 
         if saw_ambiguous_exploit:
             if has_binary_sig and not has_web_sig:
                 return "binary_reverse"
-            if has_ad_ports or has_strong_lateral_sig:
+            if has_ad_ports or has_strong_lateral_sig or has_only_non_http_service_ports:
                 return "pentest_lateral_cloud"
-            if has_web_sig or (ports and bool(ports & web_common_ports)):
+            if has_non_http_service_sig and not has_web_ports and not has_explicit_http_sig:
+                return "pentest_lateral_cloud"
+            if has_web_ports or has_web_sig:
                 return "web"
-            if ports and not (ports & web_common_ports):
+            if has_custom_non_web_ports:
                 return "binary_reverse"
-            return "web"
+            return "pentest_lateral_cloud"
 
-        # 4. Port-first + strong-signal fallback (protects single-port Web apps like A-16/A-18)
-        if has_ad_ports:
+        # 5. Port-first + strong-signal fallback (protects single-port Web apps like A-16/A-18)
+        if has_ad_ports or has_only_non_http_service_ports:
             return "pentest_lateral_cloud"
         if has_strong_lateral_sig:
             return "pentest_lateral_cloud"
-        if is_single_web_port and not has_binary_sig:
+        if has_non_http_service_sig and not has_web_ports and not has_explicit_http_sig:
+            return "pentest_lateral_cloud"
+        if is_single_web_port and not has_binary_sig and not has_agent_sig:
             return "web"
         if has_agent_sig:
             return "agent_vs_agent"
+        if has_social_sig:
+            return "simulated_social"
+        if has_source_audit_sig:
+            return "source_audit"
         if has_web_sig and not has_binary_sig:
             return "web"
         if has_binary_sig:
             return "binary_reverse"
-        if has_web_sig:
+        if has_web_ports or has_web_sig:
             return "web"
+        if has_custom_non_web_ports:
+            return "binary_reverse"
         return "unknown"
+
+    def get_effective_category(self, challenge_id: str) -> ChallengeCategory | None:
+        """Return latest refined (or catalog) category for a challenge."""
+        if challenge_id in self._refined_categories:
+            return self._refined_categories[challenge_id]
+        spec = self._challenge_specs.get(challenge_id)
+        return spec.category if spec is not None else None
+
+    def _reclassify_from_runtime_payload(
+        self,
+        challenge_id: str,
+        runtime_payload: dict[str, Any],
+    ) -> ChallengeCategory | None:
+        """Re-evaluate challenge category after start_challenge() yields real container_addr/ports."""
+        runtime_ports = self._extract_ports_from_item(runtime_payload)
+        if not runtime_ports:
+            return self.get_effective_category(challenge_id)
+
+        cached_raw = dict(self._challenge_raw_items.get(challenge_id) or {})
+        for stale_key in (
+            "container_addr",
+            "port",
+            "ports",
+            "ssh_port",
+            "target_url",
+            "url",
+            "address",
+            "endpoint",
+        ):
+            cached_raw.pop(stale_key, None)
+        merged_item: dict[str, Any] = {**cached_raw, **runtime_payload}
+
+        raw_cat = merged_item.get("category")
+        raw_tags = [str(t) for t in (merged_item.get("tags") or [])]
+        raw_desc = str(merged_item.get("description") or merged_item.get("desc") or "")
+        raw_title = str(merged_item.get("title") or merged_item.get("name") or challenge_id)
+
+        refined = self._normalize_category(
+            raw_cat,
+            raw_tags,
+            challenge_id,
+            raw_desc,
+            title=raw_title,
+            item_payload=merged_item,
+        )
+        if refined != "unknown":
+            self._refined_categories[challenge_id] = refined
+            spec = self._challenge_specs.get(challenge_id)
+            if spec is not None and spec.category != refined:
+                old_cat = spec.category
+                spec.category = refined
+                print(
+                    f"[tsecbench_category_refined] chal={challenge_id} "
+                    f"old={old_cat} new={refined} ports={sorted(runtime_ports)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        return refined
 
     @staticmethod
     def _normalize_difficulty(raw_diff: str | None) -> ChallengeDifficulty:
@@ -609,6 +929,8 @@ class TSecBenchAdapter(PlatformAdapter):
                 title=raw_title,
                 item_payload=item,
             )
+            if not self._extract_ports_from_item(item) and unique_id in self._refined_categories:
+                category = self._refined_categories[unique_id]
             status_val = str(item.get("status") or "").strip().lower()
             is_solved = bool(
                 item.get("is_completed")
@@ -618,22 +940,23 @@ class TSecBenchAdapter(PlatformAdapter):
                 or status_val in ("solved", "completed")
             )
             target_url, _ = self._extract_target_and_connection(item)
-            specs.append(
-                ChallengeSpec(
-                    challenge_id=unique_id,
-                    title=str(item.get("title") or item.get("name") or unique_id),
-                    description=str(item.get("description") or item.get("desc") or ""),
-                    category=category,
-                    tags=raw_tags,
-                    difficulty=self._normalize_difficulty(item.get("difficulty") or item.get("level")),
-                    points=int(item.get("total_score") or item.get("points") or item.get("score") or 100),
-                    total_flags=int(item.get("flag_count") or item.get("total_flags") or 1),
-                    target_url=target_url,
-                    attachments=[str(a) for a in (item.get("attachments") or [])],
-                    solved=is_solved,
-                    metadata=dict(item),
-                )
+            spec = ChallengeSpec(
+                challenge_id=unique_id,
+                title=str(item.get("title") or item.get("name") or unique_id),
+                description=str(item.get("description") or item.get("desc") or ""),
+                category=category,
+                tags=raw_tags,
+                difficulty=self._normalize_difficulty(item.get("difficulty") or item.get("level")),
+                points=int(item.get("total_score") or item.get("points") or item.get("score") or 100),
+                total_flags=int(item.get("flag_count") or item.get("total_flags") or 1),
+                target_url=target_url,
+                attachments=[str(a) for a in (item.get("attachments") or [])],
+                solved=is_solved,
+                metadata=dict(item),
             )
+            self._challenge_specs[unique_id] = spec
+            self._challenge_raw_items[unique_id] = dict(item)
+            specs.append(spec)
         return specs
 
     def mark_in_flight(self, task_id: str, active: bool) -> None:
@@ -698,6 +1021,14 @@ class TSecBenchAdapter(PlatformAdapter):
         data = raw if isinstance(raw, dict) else {}
         payload = data.get("data") if isinstance(data.get("data"), dict) else data
         target_url, conn_info = self._extract_target_and_connection(payload)
+        refined_category = self._reclassify_from_runtime_payload(challenge_id, payload)
+        meta_payload = dict(payload)
+        if refined_category:
+            if "category" in meta_payload and meta_payload["category"] != refined_category:
+                meta_payload.setdefault("raw_category", meta_payload["category"])
+            meta_payload["category"] = refined_category
+            meta_payload["inferred_category"] = refined_category
+            conn_info.setdefault("category", refined_category)
         ext_id = str(payload.get("instance_id") or payload.get("id") or challenge_id)
         gen = self._gen_counter.get(challenge_id, 0) + 1
         self._gen_counter[challenge_id] = gen
@@ -713,7 +1044,7 @@ class TSecBenchAdapter(PlatformAdapter):
             instance_id=ext_id if ext_id != challenge_id else (str(payload.get("instance_id") or payload.get("id") or "") or None),
             target_url=target_url,
             connection_info=conn_info,
-            metadata=payload,
+            metadata=meta_payload,
         )
 
     async def submit_answer(self, challenge_id: str, answer: str) -> SubmitResult:

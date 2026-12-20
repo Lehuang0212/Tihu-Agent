@@ -12,4 +12,4 @@ Pre-Recon 已完成常见入口（首页/robots/sitemap/login/register/admin/api
 单口快攻优先 `batch_probe fuzz_payloads`、`http_client` 或 `browser_inspect`；细节查 `search_docs`。
 
 ## 3. 停损与输出
-禁重抓预扫已测首页/robots；单猜想连试 ≤2 步；死胡同信号（软 404 均等响应、空操作循环）连续 2~3 步即换路；步尽时一行中文写清「`deep_single` 单口深挖」还是「`parallel` 多面并行」建议。
+禁重抓 pre_recon 已扫路径（见 system_core）；单猜想连试 ≤2 步；死胡同信号（软 404 均等响应、空操作循环）连续 2~3 步即换路；步尽时一行中文写清「`deep_single` 单口深挖」还是「`parallel` 多面并行」建议。

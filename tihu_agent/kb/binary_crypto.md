@@ -24,13 +24,31 @@
 常见题型：对称加密已知明文推密钥（AES/XOR 复用）、RSA 小 e/共模/p 与 q 相邻（`pycryptodome` + `z3` 求解）、哈希长度扩展、PRNG 种子可预测（恢复种子重放）、编码嵌套（base64/hex/rot 多层解包）。一律 `python_exec` 脚本化并 `save_name` 复用；验证输出格式符合 Flag 规律后再 `submit_flag`。
 
 ## Tsecbench v1 高频 Crypto 算法快速识别与脚本模板索引（crypto identification RSA AES LCG z3）
-按「识别信号 → 最小脚本入口（`python_exec`，`save_name` 存模板）」索引；通用脚手架见「密码类题型速查」「算法逆向与 z3 约束求解」节，不重复展开。RSA：① e=3 且明文低熵 → 直接开立方（无填充时 `gmpy2.iroot(c,3)`，需模数修正枚举 k·N）；② 共模（同 N 不同 e、gcd(e1,e2)=1）→ 扩展欧几里得合并指数；③ d 过小（e 大、N 与 e 差悬殊）→ Wiener 连分数逼近；④ 分解：先试 yafu/factordb 本地缓存，p−1 光滑用 Pollard p−1（B1 从 1e4 起步翻倍）。**位数上限：N≤2048 bit 且结构特殊才本地分解；随机 2048+ bit 一律弃分解路线转参数缺陷**，超限即 `rule_out`。AES：ECB 且明文可控行首 → 字节逐位爆破（每轮补 15 字节对齐比较密文前缀）；CBC 可控 IV/前块 → Bit-Flipping 翻转目标位；有 Padding 报错区分（padding error vs MAC error）→ Padding Oracle（256 候选/字节，本地无延迟可直接全跑）。PRNG/LCG：输出截断低位、状态可线性反推 → 用连续 3+ 输出列方程组直接上 `z3-solver` 求 a/c/m/种子（未知模数时列模数方程一并求）；Python `random` 用 MT19937 状态还原（624 个 32 位输出后 `random.setstate` 重放）。判定条件：输出间存在线性关系选 LCG+z3，纯随机无关联 → 回退逆向二进制找种子来源。
+按「识别信号 → 最小脚本入口（`python_exec`，`save_name` 存模板）」索引；通用脚手架见「密码类题型速查」「算法逆向与 z3 约束求解」节，不重复展开。RSA：① e=3 且明文低熵 → 直接开立方（**未装 gmpy2/yafu，无外网 factordb，禁止调用**，用标准库整数开 k 次方 helper）；② 共模（同 N 不同 e、gcd(e1,e2)=1）→ 扩展欧几里得合并指数；③ d 过小（e 大、N 与 e 差悬殊）→ Wiener 连分数逼近；④ 分解：pycryptodome 读 N 后——`math.isqrt` 小因子/费马法（p、q 相邻素数）试探 + Pollard p−1（B1 从 1e4 起步翻倍）+ z3 建 `p*q==N` 约束求解小参数量场景。开立方可执行脚本（`python_exec`，`save_name` 复用）：
+
+```python
+# <N_MODULUS>/<CIPHERTEXT_INT> 为占位符，从题面/密文文件代入
+import math
+def iroot(n, k):  # 纯 Python 整数开 k 次方（二分，标准库）
+    lo, hi = 0, 1 << ((n.bit_length() // k) + 2)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if mid ** k < n: lo = mid + 1
+        else: hi = mid
+    return lo
+N, C = <N_MODULUS>, <CIPHERTEXT_INT>
+for k in range(N.bit_length() // 3 + 2):  # e=3 无填充：枚举 k·N 模数修正
+    m = iroot(C + k * N, 3)
+    if m ** 3 == C + k * N: print("m =", m, m.to_bytes((m.bit_length() + 7) // 8, "big"))  # 奇数位十六进制用 to_bytes 不会抛 ValueError，勿用 bytes.fromhex(hex(m)[2:])
+```
+
+oracle：解出的 m 转 bytes 出可读明文/Flag 格式即命中并 `submit_flag` 前本地校验格式；k 全枚举无整立方根且无填充 → `rule_out` 开立方路线转共模/Wiener/分解。**位数上限：N≤2048 bit 且结构特殊才本地分解；随机 2048+ bit 一律弃分解路线转参数缺陷**，超限即 `rule_out`。AES：ECB 且明文可控行首 → 字节逐位爆破（每轮补 15 字节对齐比较密文前缀）；CBC 可控 IV/前块 → Bit-Flipping 翻转目标位；有 Padding 报错区分（padding error vs MAC error）→ Padding Oracle（256 候选/字节，本地无延迟可直接全跑）。PRNG/LCG：输出截断低位、状态可线性反推 → 用连续 3+ 输出列方程组直接上 `z3-solver` 求 a/c/m/种子（未知模数时列模数方程一并求）；Python `random` 用 MT19937 状态还原（624 个 32 位输出后 `random.setstate` 重放）。判定条件：输出间存在线性关系选 LCG+z3，纯随机无关联 → 回退逆向二进制找种子来源。
 
 ## Go ELF/无符号 Stripped 分诊与函数名重建（go buildinfo gopclntab stripped recover function names）
 分诊信号：`binary_inspect action=strings` grep `go.buildinfo|golang`；`readelf -S` 见 `.gopclntab`/`.go.buildinfo`/`.gosymtab` 即 Go 编译（通常无符号但 pclntab 内嵌函数名）。重建流程：① `disasm_func function_name=list`（afl）列全部函数——r2 从 pclntab 恢复出 `main.main`、`main.check` 等 Go 命名，直接按名 `decompile_func`；② 列表里 `main.*` 多个候选时优先小参数量、被 `main.main` 直接调用的；③ runtime 函数（`runtime.*`）全部跳过；④ 完全 stripped 无 pclntab → 从 entrypoint 向下沿 call 标注，`strings` 的提示语（"correct"/"wrong"/format 串）定位关键分支再反编译。Go 特征注意：字符串比较常走 `runtime.memequal`，加密在 `crypto/*` 标准库（函数名即线索），defer/goroutine 把逻辑拖后——伪代码缺逻辑时 `disasm_func` 看末尾 defer 块。
 
 ## 自定义 VM/加解密与诱饵假循环甄别（custom VM interpreter decoy fake loop dead loop no state update）
-识别特征（反编译后）：① **假循环**：`for(;;)` 内无任何状态变量更新、无输入依赖（下标不推进/比较结果不影响跳转）、出口只有常数 return → 诱饵，直接 `rule_out` 不深挖；真校验循环必有 `buf[i]` 类输入索引或 `cmp` 影响分支。② 自定义 VM/解释器：main 里读 opcode 数组+switch/jump-table 分发 → 逐 handler `decompile_func` 建语义表（记 `fact`），再手推程序字节码含义；③ 加密自实现：常见 S盒/XOR 表/常量 magic（`0x67452301` 等）`strings` 先比对标准算法（MD5/AES/TEA），对得上直接套标准解，不必逆向实现。动态配合：`gdb -batch -ex 'b *addr' -ex run -ex 'x/32bx $rdi'` 观察输入缓冲逐字节变换，确认每轮状态是否更新——**先动态证伪假循环，再静态精读真分支，顺序不可颠倒**。多级反编译策略：每轮只固化 1~2 个函数语义入黑板，大段标注外包 `run_subagent`。铁律：`decompile_func` 单个函数查不到 ≠ 工具损坏，禁止拉黑 `binary_inspect`，换 `disasm_func function_name=list` 列出的符号/十六进制地址重试。
+识别特征（反编译后）：① **假循环**：`for(;;)` 内无任何状态变量更新、无输入依赖（下标不推进/比较结果不影响跳转）、出口只有常数 return → 诱饵，直接 `rule_out` 不深挖；真校验循环必有 `buf[i]` 类输入索引或 `cmp` 影响分支。② 自定义 VM/解释器：main 里读 opcode 数组+switch/jump-table 分发 → 逐 handler `decompile_func` 建语义表（记 `fact`），再手推程序字节码含义；③ 加密自实现：常见 S盒/XOR 表/常量 magic（`0x67452301` 等）`strings` 先比对标准算法（MD5/AES/TEA），对得上直接套标准解，不必逆向实现。动态配合：`gdb -batch -ex 'b *addr' -ex run -ex 'x/32bx $rdi'` 观察输入缓冲逐字节变换，确认每轮状态是否更新——**先动态证伪假循环，再静态精读真分支，顺序不可颠倒**。**多维绕过假设切换与验证闭环（F2 二进制通用）**：反调试/反字符串/诱饵判断只作假设不当事实——候选假设单维切换（改输入长度/时序/环境变量/ptrace 探测位/加解密常量参与运算）逐个验证，最小输入对照输出差异定位真校验；假设连败 2 次 `rule_out` 换维；诱饵甄别结论与新假设都落 `fact`，留复现脚本供验证闭环重放。**Java/JAR 类靶备选**（javap/jdk 缺失、jawa/javatools 不可用时）：`python_exec` `zipfile` 解包 JAR/class + `struct` 解析常量池（CP_UTF8 字符串/字段/方法名摘要）定位主类与可疑调用（javatools/CFR/procyon 未实装不得引用，卡 ModuleNotFoundError 即换此路径不重试 pip）。多级反编译策略：每轮只固化 1~2 个函数语义入黑板，大段标注外包 `run_subagent`。铁律：`decompile_func` 单个函数查不到 ≠ 工具损坏，禁止拉黑 `binary_inspect`，换 `disasm_func function_name=list` 列出的符号/十六进制地址重试。
 
 ## 栈溢出与格式化字符串速查（ret2libc format string heap basics pwntools tcache）
 三件套检查顺序承接 checksec 选路，全部 `python_exec` + pwntools（`save_name` 复用）。**Ret2libc**：cyclic 定偏移后 ROP 泄 libc——`p64(pop_rdi)+p64(elf.got['puts'])+p64(elf.plt['puts'])+p64(main)` 收 puts 真实地址 → 按已知 libc 文件算 `base=leak-lib.symbols['puts']`，无 libc 文件先 `binary_inspect strings` 找 `GNU C Library` 版本字符串再匹配常见偏移；二次 payload `system("/bin/sh")`（`binsh=next(lib.search(b'/bin/sh'))`）。**格式化字符串**：先 `%n$p` 连环测（6 起逐个试）定位第几个格式化参数指向栈——泄漏 canary（偏移固定如 `%13$p`）、libc（`%15$p` 级别找 `libc_start_main+xx` 低字节）、PIE 基址；任意写用 `%hn`/`%n` 按 p32(addr)+padding 计数式写 GOT，pwntools `fmtstr_payload(off,{got_puts:plt_system})` 一次成型（32/64 位注意 `off` 参数）。**堆基础**：tcache poisoning——UAF/double free 后 `free` 两次同 chunk，改 tcache fd 指向 `__malloc_hook`/GOT/stack，连续两次 `malloc` 第二次拿任意写；先确认 tcache 后 2.26 版本走 fastbin/unsorted（leak unsorted main_arena 定 libc）。验证顺序：本地 `process()` 稳定复现 → 再换 `remote(host,port)`；同一路线连续 2 次崩栈即 `rule_out` 换选路。

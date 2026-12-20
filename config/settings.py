@@ -111,18 +111,20 @@ class BudgetConfig(BaseModel):
     zero_signal_stagnant_rounds: int = 3
     closing_phase_ratio: float = 0.20
 
-    # v0.8 Revisit fair-rotation cooldown, TTL guard, stick-until-solved & continuous mode
+    # v0.8 / v0.8.2 Revisit fair-rotation cooldown, TTL guard, stick-until-solved & continuous mode
     revisit_yield_cooldown_cycles: int = 3
     container_ttl_guard_sec: float = 1560.0
     stick_until_solved_in_coverage: bool = True
     stick_round_sec: float = 900.0
-    continuous_max_steps_per_slice: int = 45
+    continuous_challenge_max_steps: int = 240
+    continuous_max_steps_per_slice: int = 80
     continuous_stagnant_supervisor_steps: int = 10
     continuous_max_supervisor_reviews: int = 2
+    continuous_supervisor_grace_steps: int = 5
     continuous_min_steps_before_stop: int = 20
     continuous_enable_on_demand_subagent: bool = True
 
-    # v0.8.1 Just-in-Time dual-anchor offline RAG switches
+    # v0.8.2 Just-in-Time dual-anchor offline RAG switches
     enable_auto_rag_on_bootstrap: bool = True
     enable_auto_rag_on_stagnation: bool = True
     auto_rag_max_hits: int = 3
@@ -210,7 +212,7 @@ class Settings(BaseSettings):
     offpeak_mode: bool = False
     enable_docs_search: bool = True
     enable_advisor_review: bool = True
-    corpus_version: str = "v0.8.1"
+    corpus_version: str = "v0.8.2"
     max_concurrent_challenges: int | None = Field(
         default=None,
         validation_alias=AliasChoices("TIHU_MAX_CONCURRENT_CHALLENGES", "MAX_CONCURRENT_CHALLENGES"),

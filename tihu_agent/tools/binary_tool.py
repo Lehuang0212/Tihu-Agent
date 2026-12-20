@@ -4,19 +4,31 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import math
+import os
 import re
 import shutil
 import struct
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
 from tihu_agent.tools.base import (
+    _ACTIVE_PROCS_BY_SCOPE,
+    _MAX_SUBPROCESS_CAPTURE_BYTES,
+    _SENSITIVE_ENV_KEYS,
     DEFAULT_TOOL_TIMEOUT_SEC,
-    MAX_TOOL_TIMEOUT_SEC,
     MAX_TOOL_SUMMARY_CHARS,
+    MAX_TOOL_TIMEOUT_SEC,
     BaseTool,
     ToolResult,
+    _close_subprocess_transport,
+    _get_subprocess_semaphore,
+    get_active_tool_scope,
     run_subprocess_safe,
+    strip_ansi,
+    terminate_process_tree,
     truncate_output,
 )
 
@@ -259,9 +271,15 @@ class BinaryTool(BaseTool):
                                     resolved_out = c_pdf
                                     break
                             pd_out = resolved_out or str(r2.cmd(f"pd 64 @ {fn}") or "").strip()
-                            header = (
-                                f"[status=function_not_found requested={fn} resolved={resolved_cand or 'none'}]"
-                            )
+                            if resolved_cand:
+                                header = (
+                                    f"[status=resolved_via_fallback] "
+                                    f"[status=function_not_found requested={fn} resolved={resolved_cand}]"
+                                )
+                            else:
+                                header = (
+                                    f"[status=function_not_found requested={fn} resolved=none]"
+                                )
                             parts = [header]
                             if pd_out and not self._is_r2_lookup_failure(pd_out):
                                 parts.append(pd_out)
@@ -312,6 +330,7 @@ class BinaryTool(BaseTool):
                             c_pdg = str(r2.cmd(f"pdg @ {cand}") or "").strip()
                             if c_pdg and not self._is_pdg_plugin_unavailable(c_pdg) and not self._is_r2_lookup_failure(c_pdg):
                                 notice = (
+                                    f"[status=resolved_via_fallback] "
                                     f"[status=function_not_found requested={fn} resolved={cand} -> r2ghidra pdg succeeded]"
                                 )
                                 parts = [notice, c_pdg]
@@ -322,11 +341,13 @@ class BinaryTool(BaseTool):
                     # Level 3: fallback to radare2 pdf / pd 64 disassembly (requested symbol -> entry candidates)
                     pdf_out = ""
                     resolved_sym = fn
+                    resolved_via_fallback = False
                     for cand in [fn, *candidates]:
                         c_pdf = str(r2.cmd(f"pdf @ {cand}") or "").strip()
                         if c_pdf and not self._is_r2_lookup_failure(c_pdf):
                             pdf_out = c_pdf
                             resolved_sym = cand
+                            resolved_via_fallback = True
                             break
                     if not pdf_out:
                         for cand in [fn, *candidates[:3]]:
@@ -334,16 +355,23 @@ class BinaryTool(BaseTool):
                             if c_pd and not self._is_r2_lookup_failure(c_pd):
                                 pdf_out = c_pd
                                 resolved_sym = cand
+                                resolved_via_fallback = cand != fn
                                 break
 
                     if plugin_missing:
+                        fb_prefix = (
+                            "[status=resolved_via_fallback] "
+                            if (resolved_via_fallback and resolved_sym != fn)
+                            else ""
+                        )
                         notice = (
-                            f"[status=plugin_unavailable] [r2ghidra pdg unavailable -> graceful fallback to radare2 pdf disassembly (symbol={resolved_sym})]"
+                            f"{fb_prefix}[status=plugin_unavailable] [r2ghidra pdg unavailable -> graceful fallback to radare2 pdf disassembly (symbol={resolved_sym})]"
                         )
                     else:
                         detail_s = f" ({pdg_out[:100]})" if pdg_out else ""
+                        fb_prefix = "[status=resolved_via_fallback] " if resolved_via_fallback else ""
                         notice = (
-                            f"[status=function_not_found requested={fn} resolved={resolved_sym} -> r2ghidra plugin is available; fallback to radare2 disassembly]{detail_s}"
+                            f"{fb_prefix}[status=function_not_found requested={fn} resolved={resolved_sym} -> r2ghidra plugin is available; fallback to radare2 disassembly]{detail_s}"
                         )
                     parts = [notice]
                     if pdf_out:
@@ -491,6 +519,194 @@ class BinaryTool(BaseTool):
             error="tool_not_found:radare2",
         )
 
+    async def _run_filtered_strings_cli(
+        self,
+        exe: str,
+        path: Path,
+        *,
+        min_str_len: int,
+        filter_pattern: str,
+        timeout_sec: float,
+        log_dir: Path | None,
+    ) -> ToolResult:
+        """Stream full `strings` CLI output and filter matching lines before truncation."""
+        timeout = max(0.1, min(float(timeout_sec), MAX_TOOL_TIMEOUT_SEC))
+        merged_env = {k: v for k, v in os.environ.items() if k not in _SENSITIVE_ENV_KEYS}
+        spawn_kwargs: dict[str, Any] = {
+            "stdin": asyncio.subprocess.DEVNULL,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+            "env": merged_env,
+        }
+        if sys.platform == "win32":
+            spawn_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            spawn_kwargs["start_new_session"] = True
+
+        scope_key = get_active_tool_scope()
+        sem = _get_subprocess_semaphore()
+        matched_lines: list[str] = []
+        err_chunks: list[bytes] = []
+        cap_state: dict[str, Any] = {"matched_bytes": 0, "err_bytes": 0, "capped": False}
+        cap_event = asyncio.Event()
+        max_line_buf = 2 * 1024 * 1024
+        overlap_bytes = max(256, len(filter_pattern.encode("utf-8", errors="ignore")) * 4)
+
+        def _check_and_record_line(raw_line: bytes) -> None:
+            if cap_state["capped"]:
+                return
+            line = strip_ansi(raw_line.decode("utf-8", errors="replace")).rstrip("\r")
+            if filter_pattern in line:
+                line_bytes = len(line) + 1
+                rem = _MAX_SUBPROCESS_CAPTURE_BYTES - int(cap_state["matched_bytes"])
+                if rem <= 0:
+                    cap_state["capped"] = True
+                    cap_event.set()
+                    return
+                if line_bytes > rem:
+                    matched_lines.append(line[:rem])
+                    cap_state["matched_bytes"] = _MAX_SUBPROCESS_CAPTURE_BYTES
+                    cap_state["capped"] = True
+                    cap_event.set()
+                    return
+                matched_lines.append(line)
+                cap_state["matched_bytes"] = int(cap_state["matched_bytes"]) + line_bytes
+
+        async def _drain_filtered_stdout(stream: asyncio.StreamReader | None) -> None:
+            if stream is None:
+                return
+            buf = b""
+            while True:
+                chunk = await stream.read(65536)
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    raw_line, buf = buf.split(b"\n", 1)
+                    _check_and_record_line(raw_line)
+                    if cap_state["capped"]:
+                        return
+                if len(buf) > max_line_buf:
+                    _check_and_record_line(buf)
+                    if cap_state["capped"]:
+                        return
+                    keep = min(len(buf), overlap_bytes)
+                    buf = buf[-keep:]
+            if buf and not cap_state["capped"]:
+                _check_and_record_line(buf)
+
+        async def _drain_stderr(stream: asyncio.StreamReader | None) -> None:
+            if stream is None:
+                return
+            max_err_bytes = 64 * 1024
+            while True:
+                chunk = await stream.read(65536)
+                if not chunk:
+                    break
+                rem = max_err_bytes - int(cap_state["err_bytes"])
+                if rem > 0:
+                    err_chunks.append(chunk[:rem])
+                    cap_state["err_bytes"] = int(cap_state["err_bytes"]) + min(len(chunk), rem)
+
+        async with sem:
+            proc = await asyncio.create_subprocess_exec(
+                exe, "-n", str(min_str_len), str(path), **spawn_kwargs
+            )
+            _ACTIVE_PROCS_BY_SCOPE.setdefault(scope_key, set()).add(proc)
+            stdout_task = asyncio.create_task(_drain_filtered_stdout(proc.stdout))
+            stderr_task = asyncio.create_task(_drain_stderr(proc.stderr))
+            wait_task = asyncio.create_task(proc.wait())
+
+            async def _collect_with_cap() -> None:
+                all_done = asyncio.gather(stdout_task, stderr_task, wait_task)
+                cap_task = asyncio.create_task(cap_event.wait())
+                try:
+                    await asyncio.wait(
+                        [all_done, cap_task], return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if cap_event.is_set():
+                        await terminate_process_tree(proc)
+                        for t in (stdout_task, stderr_task, wait_task):
+                            if not t.done():
+                                t.cancel()
+                        await asyncio.gather(stdout_task, stderr_task, wait_task, return_exceptions=True)
+                    else:
+                        if not cap_task.done():
+                            cap_task.cancel()
+                            await asyncio.gather(cap_task, return_exceptions=True)
+                        await all_done
+                except BaseException:
+                    if not cap_task.done():
+                        cap_task.cancel()
+                    if not all_done.done():
+                        all_done.cancel()
+                    await asyncio.gather(all_done, cap_task, return_exceptions=True)
+                    raise
+
+            try:
+                await asyncio.wait_for(_collect_with_cap(), timeout=timeout)
+            except asyncio.TimeoutError:
+                await terminate_process_tree(proc)
+                for t in (stdout_task, stderr_task, wait_task):
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(stdout_task, stderr_task, wait_task, return_exceptions=True)
+                return ToolResult(
+                    ok=False,
+                    summary=f"Command timed out after {timeout:.1f}s and process group was terminated.",
+                    error="timeout",
+                )
+            except BaseException:
+                if proc.returncode is None:
+                    await terminate_process_tree(proc)
+                for t in (stdout_task, stderr_task, wait_task):
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(stdout_task, stderr_task, wait_task, return_exceptions=True)
+                raise
+            finally:
+                _close_subprocess_transport(proc)
+                procs = _ACTIVE_PROCS_BY_SCOPE.get(scope_key)
+                if procs is not None:
+                    procs.discard(proc)
+                    if not procs:
+                        _ACTIVE_PROCS_BY_SCOPE.pop(scope_key, None)
+
+        if proc.returncode != 0 and not cap_state["capped"]:
+            stderr_text = strip_ansi(b"".join(err_chunks).decode("utf-8", errors="replace")).strip()
+            raw_err = f"exit_code={proc.returncode}"
+            if stderr_text:
+                raw_err += f"\n[stderr]\n{stderr_text}"
+            summary, truncated, full_log = truncate_output(
+                raw_err,
+                max_chars=MAX_TOOL_SUMMARY_CHARS,
+                log_dir=log_dir,
+                tool_name=self.name,
+            )
+            return ToolResult(
+                ok=False,
+                summary=summary,
+                full_log_path=full_log,
+                truncated=truncated,
+                error=f"exit_code={proc.returncode}",
+            )
+
+        raw_filtered = "\n".join(matched_lines) if matched_lines else "(no matching strings)"
+        if cap_state["capped"]:
+            raw_filtered += "\n... [FILTERED_MATCHES_CAPPED]"
+        summary, truncated, full_log = truncate_output(
+            raw_filtered,
+            max_chars=MAX_TOOL_SUMMARY_CHARS,
+            log_dir=log_dir,
+            tool_name=self.name,
+        )
+        return ToolResult(
+            ok=True,
+            summary=summary,
+            full_log_path=full_log,
+            truncated=truncated,
+        )
+
     async def execute(self, *, log_dir: Path | None = None, **kwargs: Any) -> ToolResult:
         action = str(kwargs.get("action", "")).strip()
         raw_path = str(kwargs.get("binary_path", "")).strip()
@@ -501,9 +717,26 @@ class BinaryTool(BaseTool):
         if not path.is_file():
             return ToolResult(ok=False, summary=f"Binary file not found: {path}", error="file_not_found")
 
-        timeout_sec = float(kwargs.get("timeout_sec", DEFAULT_TOOL_TIMEOUT_SEC))
-        min_str_len = max(2, int(kwargs.get("min_str_len", 4)))
-        filter_pattern = str(kwargs.get("filter_pattern", ""))
+        raw_timeout = kwargs.get("timeout_sec", DEFAULT_TOOL_TIMEOUT_SEC)
+        if raw_timeout is None:
+            raw_timeout = DEFAULT_TOOL_TIMEOUT_SEC
+        try:
+            timeout_sec = float(raw_timeout)
+            if math.isnan(timeout_sec):
+                raise ValueError("timeout_sec cannot be NaN")
+        except (ValueError, TypeError) as exc:
+            raw_val = repr(raw_timeout)
+            if len(raw_val) > 120:
+                raw_val = raw_val[:117] + "..."
+            return ToolResult(
+                ok=False,
+                summary=f"Invalid timeout_sec={raw_val}: {exc}",
+                error="invalid_timeout",
+            )
+        raw_min_len = kwargs.get("min_str_len")
+        min_str_len = max(2, int(4 if raw_min_len is None else raw_min_len))
+        raw_filter = kwargs.get("filter_pattern")
+        filter_pattern = "" if raw_filter is None else str(raw_filter)
         extra_args = [str(a) for a in (kwargs.get("extra_args") or [])]
 
         if action in ("disasm_func", "decompile_func"):
@@ -546,28 +779,22 @@ class BinaryTool(BaseTool):
         if action == "strings":
             exe = shutil.which("strings")
             if exe:
-                res = await run_subprocess_safe(
+                if filter_pattern:
+                    return await self._run_filtered_strings_cli(
+                        exe,
+                        path,
+                        min_str_len=min_str_len,
+                        filter_pattern=filter_pattern,
+                        timeout_sec=timeout_sec,
+                        log_dir=log_dir,
+                    )
+                return await run_subprocess_safe(
                     [exe, "-n", str(min_str_len), str(path)],
                     shell=False,
                     timeout_sec=timeout_sec,
                     log_dir=log_dir,
                     tool_name=self.name,
                 )
-                if filter_pattern and res.ok:
-                    filtered = [ln for ln in res.summary.splitlines() if filter_pattern in ln]
-                    summary, truncated, full_log = truncate_output(
-                        "\n".join(filtered) if filtered else "(no matching strings)",
-                        max_chars=MAX_TOOL_SUMMARY_CHARS,
-                        log_dir=log_dir,
-                        tool_name=self.name,
-                    )
-                    return ToolResult(
-                        ok=True,
-                        summary=summary,
-                        full_log_path=res.full_log_path or full_log,
-                        truncated=truncated,
-                    )
-                return res
             raw_strings = _python_fallback_strings(path, min_str_len, filter_pattern)
             summary, truncated, full_log = truncate_output(
                 raw_strings,

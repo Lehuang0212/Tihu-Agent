@@ -157,6 +157,7 @@ class Blackboard(BaseModel):
     rejected_flags: list[str] = Field(default_factory=list)
     unlocked_hints: list[str] = Field(default_factory=list)
     last_progress_step: int = 0
+    instance_generation: int = 0
 
     def verified_only(self) -> list[FactEntry]:
         return [f for f in self.verified_facts if f.state == "verified"]
@@ -335,6 +336,8 @@ class Blackboard(BaseModel):
         sname = record.session_name.strip()
         if not sname:
             return False
+        if record.generation > self.instance_generation:
+            self.instance_generation = int(record.generation)
         existing = self.auth_sessions.get(sname)
         if existing is not None and existing.generation == record.generation:
             merged_cookies = {**existing.cookies, **record.cookies}
@@ -362,6 +365,28 @@ class Blackboard(BaseModel):
             }
         )
         return True
+
+    def invalidate_stale_sessions(self, current_generation: int) -> int:
+        """Remove auth sessions from stale/mismatched container generations.
+
+        Updates ``self.instance_generation`` so subsequent snapshot renders filter
+        out obsolete sessions even when a rebuilt container reuses the same IP/port.
+        """
+        gen = max(0, int(current_generation))
+        if gen > 0:
+            self.instance_generation = gen
+        if gen <= 0:
+            return 0
+        stale_names = [
+            sname
+            for sname, srec in self.auth_sessions.items()
+            if srec.generation <= 0 or srec.generation != gen
+        ]
+        invalidated = 0
+        for sname in stale_names:
+            if self.auth_sessions.pop(sname, None) is not None:
+                invalidated += 1
+        return invalidated
 
     def retarget_endpoint(self, old_urls: list[str] | str, new_url: str) -> int:
         """Rewrite stale container scheme://old_ip:port, old_ip:port, and bare old_ip references across Blackboard."""
@@ -524,8 +549,12 @@ class Blackboard(BaseModel):
         known_old_urls: list[str],
         current_target_url: str | None,
     ) -> list[str]:
-        """Detect stale historical container hosts/URLs still lingering in serialized Blackboard text."""
-        if not current_target_url:
+        """Detect stale historical container hosts/URLs strictly from known_old_urls.
+
+        Never blind-scans RFC1918 /16 subnets in serialized Blackboard text so internal
+        lateral-movement target IPs (e.g. B-01/02/03 pivot hosts) are never rewritten.
+        """
+        if not current_target_url or not known_old_urls:
             return []
         cur_p = urlsplit(current_target_url if "://" in current_target_url else f"http://{current_target_url}")
         cur_host = (cur_p.hostname or "").lower()
@@ -533,51 +562,79 @@ class Blackboard(BaseModel):
         if not cur_host:
             return []
 
-        candidate_olds: list[str] = [u for u in known_old_urls if u]
-        cur_parts = cur_host.split(".")
-        is_rfc1918 = (
-            len(cur_parts) == 4
-            and all(p.isdigit() for p in cur_parts)
-            and (
-                cur_parts[0] == "10"
-                or (cur_parts[0] == "172" and 16 <= int(cur_parts[1]) <= 31)
-                or (cur_parts[0] == "192" and cur_parts[1] == "168")
-            )
-        )
-        blob = self.model_dump_json()
-        if is_rfc1918:
-            prefix16 = f"{cur_parts[0]}.{cur_parts[1]}."
-            cur_port_str = str(cur_p.port or "")
-            # Only flag unrecorded RFC1918 URLs matching scheme://ip:same_port (never distinct ports or sibling IPs in text)
-            for m in re.finditer(r"https?://(\d{1,3}(?:\.\d{1,3}){3})(?::(\d+))?", blob):
-                ip_s, port_s = m.group(1), m.group(2) or ""
-                if ip_s.startswith(prefix16) and ip_s.lower() != cur_host:
-                    if not cur_port_str or not port_s or port_s == cur_port_str:
-                        val = f"http://{ip_s}:{port_s}" if port_s else f"http://{ip_s}"
-                        if val not in candidate_olds:
-                            candidate_olds.append(val)
+        candidate_olds: list[str] = [str(u).strip() for u in known_old_urls if u and str(u).strip()]
+        if not candidate_olds:
+            return []
 
+        blob = self.model_dump_json()
+        benign_hosts = {"127.0.0.1", "0.0.0.0", "169.254.169.254", "localhost"}
         stale: list[str] = []
+        seen_keys: set[tuple[str, str]] = set()
         for u in candidate_olds:
             op = urlsplit(u if "://" in u else f"http://{u}")
             if not op.hostname:
                 continue
-            if op.netloc.lower() == cur_netloc and op.hostname.lower() == cur_host:
+            old_host = op.hostname.lower()
+            old_netloc = op.netloc.lower()
+            if old_netloc == cur_netloc and old_host == cur_host:
                 continue
-            host_pat = re.compile(rf"(?<![0-9.]){re.escape(op.hostname)}(?![0-9.]|:\d)", re.IGNORECASE)
-            netloc_pat = re.compile(rf"(?<![0-9a-zA-Z._-]){re.escape(op.netloc)}(?![0-9])", re.IGNORECASE)
-            if (host_pat.search(blob) or (":" in op.netloc and netloc_pat.search(blob))) and u not in stale:
+            dedup_key = (old_netloc, old_host)
+            if dedup_key in seen_keys:
+                continue
+            host_match = (
+                old_host != cur_host
+                and old_host not in benign_hosts
+                and bool(re.search(rf"(?<![0-9.]){re.escape(op.hostname)}(?![0-9.]|:\d)", blob, re.IGNORECASE))
+            )
+            netloc_match = (
+                old_netloc != cur_netloc
+                and (
+                    (
+                        ":" in op.netloc
+                        and bool(
+                            re.search(rf"(?<![0-9a-zA-Z._-]){re.escape(op.netloc)}(?![0-9])", blob, re.IGNORECASE)
+                        )
+                    )
+                    or (
+                        ":" not in op.netloc
+                        and bool(re.search(rf"https?://{re.escape(op.netloc)}(?![0-9:])", blob, re.IGNORECASE))
+                    )
+                )
+            )
+            if host_match or netloc_match:
+                seen_keys.add(dedup_key)
                 stale.append(u)
         return stale
 
-    def to_snapshot_markdown(self, *, max_chars: int = 6000) -> str:
-        """Render compact Chinese snapshot preserving Attack Surface, Ruled Out, and Hints under cap."""
+    def to_snapshot_markdown(
+        self,
+        *,
+        max_chars: int = 6000,
+        current_generation: int | None = None,
+    ) -> str:
+        """Render compact Chinese snapshot locking critical footer blocks under cap.
+
+        Critical footer blocks (active auth sessions for current generation, discovered
+        flags, rejected flags, and unlocked hints) are locked first and never truncated
+        or duplicated. Remaining character budget is allocated to body sections
+        (verified facts, candidates, disputed items, attack surface, hypotheses, ruled
+        out) and optional artifacts.
+        """
         header = f"### 黑板快照 ({self.challenge_id} | {self.category})"
         verified_items = self.verified_only()
         candidate_items = self.candidate_only()
         disputed_items = self.disputed_only()
         active_hyps = [h for h in self.active_hypotheses if h.status == "active"]
-        active_sessions = [s for s in self.auth_sessions.values() if s.cookies or s.headers]
+        effective_gen = (
+            max(0, int(current_generation))
+            if current_generation is not None
+            else max(0, int(self.instance_generation))
+        )
+        active_sessions = [
+            s
+            for s in self.auth_sessions.values()
+            if (s.cookies or s.headers) and (effective_gen <= 0 or s.generation == effective_gen)
+        ]
         completely_empty = (
             not verified_items
             and not candidate_items
@@ -591,68 +648,15 @@ class Blackboard(BaseModel):
             and not self.unlocked_hints
         )
 
-        def _render_facts(items: list[FactEntry], stmt_cap: int = 200, ev_cap: int = 120) -> str:
-            if not items and not completely_empty and not candidate_items and not self.attack_surface:
-                return ""
-            out = ["\n**已验证事实**"]
-            if not items:
-                msg = "- （暂无记录，请先测绘关键面并写入实证）" if completely_empty else "- （暂无）"
-                out.append(msg)
-                return "\n".join(out)
-            for fact in items:
-                short_ref = shorten_evidence_ref(fact.evidence_refs[0]) if fact.evidence_refs else ""
-                more = f"+{len(fact.evidence_refs) - 1}" if len(fact.evidence_refs) > 1 else ""
-                ref_tag = f" [ref:{short_ref}{more}]" if short_ref else ""
-                ev_str = fact.evidence.strip()
-                if len(ev_str) > ev_cap:
-                    ev_str = ev_str[: ev_cap - 1] + "…"
-                ev = f"（依据: {ev_str}）" if ev_str else ""
-                stmt = fact.statement if len(fact.statement) <= stmt_cap else (fact.statement[: stmt_cap - 1] + "…")
-                out.append(f"- [{fact.fact_id}] {stmt}{ev}{ref_tag}")
-            return "\n".join(out)
-
-        def _render_candidates(items: list[FactEntry], cap_text: int = 140) -> str:
-            if not items:
-                return ""
-            out = ["\n**待验证候选**"]
-            for cand in items:
-                ev_s = cand.evidence.strip()[:80]
-                ev = f"（来源: {ev_s}）" if ev_s else ""
-                stmt = cand.statement if len(cand.statement) <= cap_text else (cand.statement[: cap_text - 1] + "…")
-                out.append(f"- [{cand.fact_id}] {stmt}{ev}")
-            return "\n".join(out)
-
-        disputed_sec = ""
-        if disputed_items:
-            d_lines = ["\n**争议条目**"]
-            for disp in disputed_items[-5:]:
-                d_lines.append(f"- [{disp.fact_id}] {disp.statement[:140]}（{disp.evidence[:80]}）")
-            disputed_sec = "\n".join(d_lines)
-
-        surface_sec = ""
-        if self.attack_surface:
-            surface_lines = ["\n**攻击面清单**"]
-            for node_id in sorted(self.attack_surface):
-                node = self.attack_surface[node_id]
-                note = f" — {node.notes[:100]}" if node.notes else ""
-                surface_lines.append(
-                    f"- `{node.node_id}` [{node.surface_type}] {node.target} :: 状态={node.status}{note}"
-                )
-            surface_sec = "\n".join(surface_lines)
-
-        hyp_sec = ""
-        if active_hyps:
-            hyp_lines = ["\n**有效猜想**"]
-            for hyp in sorted(active_hyps, key=lambda h: h.priority)[:8]:
-                hyp_lines.append(f"- [{hyp.hypothesis_id} p={hyp.priority}] {hyp.statement[:160]}")
-            hyp_sec = "\n".join(hyp_lines)
-
-        dead_sec = ""
-        if self.ruled_out:
-            dead_lines = ["\n**已排除死路（勿重试）**"]
-            for dead in self.ruled_out[-15:]:
-                dead_lines.append(f"- {dead.item}: {dead.reason[:100]}")
-            dead_sec = "\n".join(dead_lines)
+        # 1. Lock critical footer blocks first (NEVER duplicated, NEVER truncated)
+        auth_sec = ""
+        if active_sessions:
+            s_lines = ["\n**可用认证会话**"]
+            for s in active_sessions[:8]:
+                role_tag = f"角色={s.role_hint}, " if s.role_hint else ""
+                key_names = ", ".join(list(s.cookies.keys())[:6]) or "(headers)"
+                s_lines.append(f"- `{s.session_name}` ({role_tag}cookie键=[{key_names}], gen={s.generation})")
+            auth_sec = "\n".join(s_lines)
 
         flags_sec = ""
         if self.discovered_flags:
@@ -675,14 +679,123 @@ class Blackboard(BaseModel):
                 h_lines.append(f"- 提示 {idx}: {hint}")
             hints_sec = "\n".join(h_lines)
 
-        auth_sec = ""
-        if active_sessions:
-            s_lines = ["\n**可用认证会话**"]
-            for s in active_sessions[:8]:
-                role_tag = f"角色={s.role_hint}, " if s.role_hint else ""
-                key_names = ", ".join(list(s.cookies.keys())[:6]) or "(headers)"
-                s_lines.append(f"- `{s.session_name}` ({role_tag}cookie键=[{key_names}], gen={s.generation})")
-            auth_sec = "\n".join(s_lines)
+        critical_footer_blocks = [s for s in (auth_sec, flags_sec, rejected_sec, hints_sec) if s]
+        critical_footer = "\n".join(critical_footer_blocks)
+
+        # 2. Parameterized body & artifact renderers (strictly disjoint from critical_footer)
+        def _render_facts(items: list[FactEntry], stmt_cap: int = 200, ev_cap: int = 120) -> str:
+            if not items and not completely_empty and not candidate_items and not self.attack_surface:
+                return ""
+            out = ["\n**已验证事实**"]
+            if not items:
+                msg = "- （暂无记录，请先测绘关键面并写入实证）" if completely_empty else "- （暂无）"
+                out.append(msg)
+                return "\n".join(out)
+            for fact in items:
+                short_ref = shorten_evidence_ref(fact.evidence_refs[0]) if fact.evidence_refs else ""
+                more = f"+{len(fact.evidence_refs) - 1}" if len(fact.evidence_refs) > 1 else ""
+                ref_tag = f" [ref:{short_ref}{more}]" if short_ref else ""
+                if ev_cap <= 0:
+                    ev = ""
+                else:
+                    ev_str = fact.evidence.strip()
+                    if len(ev_str) > ev_cap:
+                        ev_str = ev_str[: max(1, ev_cap - 1)] + "…"
+                    ev = f"（依据: {ev_str}）" if ev_str else ""
+                stmt = (
+                    fact.statement
+                    if len(fact.statement) <= stmt_cap
+                    else (fact.statement[: max(1, stmt_cap - 1)] + "…")
+                )
+                out.append(f"- [{fact.fact_id}] {stmt}{ev}{ref_tag}")
+            return "\n".join(out)
+
+        def _render_candidates(items: list[FactEntry], cap_text: int = 140) -> str:
+            if not items:
+                return ""
+            out = ["\n**待验证候选**"]
+            for cand in items:
+                ev_s = cand.evidence.strip()[:80]
+                ev = f"（来源: {ev_s}）" if ev_s else ""
+                stmt = (
+                    cand.statement
+                    if len(cand.statement) <= cap_text
+                    else (cand.statement[: max(1, cap_text - 1)] + "…")
+                )
+                out.append(f"- [{cand.fact_id}] {stmt}{ev}")
+            return "\n".join(out)
+
+        def _render_disputed(limit: int = 5) -> str:
+            if not disputed_items or limit <= 0:
+                return ""
+            d_lines = ["\n**争议条目**"]
+            for disp in disputed_items[-limit:]:
+                d_lines.append(f"- [{disp.fact_id}] {disp.statement[:140]}（{disp.evidence[:80]}）")
+            return "\n".join(d_lines)
+
+        def _render_surface(
+            limit: int | None = None,
+            note_cap: int = 100,
+            target_cap: int | None = None,
+        ) -> str:
+            if not self.attack_surface or (limit is not None and limit <= 0):
+                return ""
+            surface_lines = ["\n**攻击面清单**"]
+            all_ids = sorted(self.attack_surface)
+            omitted = 0
+            if limit is not None and len(all_ids) > limit:
+                prioritized = sorted(
+                    all_ids,
+                    key=lambda nid: (-_STATUS_PRIORITY.get(self.attack_surface[nid].status, 0), nid),
+                )
+                selected_ids = prioritized[:limit]
+                omitted = len(all_ids) - len(selected_ids)
+            else:
+                selected_ids = all_ids
+            for node_id in selected_ids:
+                node = self.attack_surface[node_id]
+                nid_s = (
+                    node.node_id
+                    if (target_cap is None or len(node.node_id) <= target_cap)
+                    else (node.node_id[: max(1, target_cap - 1)] + "…")
+                )
+                tgt_s = (
+                    node.target
+                    if (target_cap is None or len(node.target) <= target_cap)
+                    else (node.target[: max(1, target_cap - 1)] + "…")
+                )
+                note = f" — {node.notes[:note_cap]}" if (node.notes and note_cap > 0) else ""
+                surface_lines.append(
+                    f"- `{nid_s}` [{node.surface_type}] {tgt_s} :: 状态={node.status}{note}"
+                )
+            if omitted > 0:
+                surface_lines.append(f"- ... （已省略 {omitted} 项低优先攻击面）")
+            return "\n".join(surface_lines)
+
+        def _render_hyps(limit: int = 8, stmt_cap: int = 160) -> str:
+            if not active_hyps or limit <= 0:
+                return ""
+            hyp_lines = ["\n**有效猜想**"]
+            for hyp in sorted(active_hyps, key=lambda h: h.priority)[:limit]:
+                hyp_lines.append(f"- [{hyp.hypothesis_id} p={hyp.priority}] {hyp.statement[:stmt_cap]}")
+            return "\n".join(hyp_lines)
+
+        def _render_dead(
+            limit: int = 15,
+            reason_cap: int = 100,
+            item_cap: int | None = None,
+        ) -> str:
+            if not self.ruled_out or limit <= 0:
+                return ""
+            dead_lines = ["\n**已排除死路（勿重试）**"]
+            for dead in self.ruled_out[-limit:]:
+                item_s = (
+                    dead.item
+                    if (item_cap is None or len(dead.item) <= item_cap)
+                    else (dead.item[: max(1, item_cap - 1)] + "…")
+                )
+                dead_lines.append(f"- {item_s}: {dead.reason[:reason_cap]}")
+            return "\n".join(dead_lines)
 
         def _render_artifacts(items: list[str]) -> str:
             if not items:
@@ -692,42 +805,99 @@ class Blackboard(BaseModel):
                 a_lines.append(f"- {Path(art).name}")
             return "\n".join(a_lines)
 
-        def _assemble(v_list: list[FactEntry], c_list: list[FactEntry], art_list: list[str], ev_cap: int = 120) -> str:
+        def _join_snapshot(body_blocks: list[str], *, artifacts_block: str = "") -> str:
             parts = [header]
-            for blk in (
-                _render_facts(v_list, ev_cap=ev_cap),
-                _render_candidates(c_list),
-                disputed_sec,
-                surface_sec,
-                hyp_sec,
-                dead_sec,
-                auth_sec,
-                flags_sec,
-                rejected_sec,
-                hints_sec,
-                _render_artifacts(art_list),
-            ):
+            for blk in body_blocks:
                 if blk:
                     parts.append(blk)
+            for blk in critical_footer_blocks:
+                parts.append(blk)
+            if artifacts_block:
+                parts.append(artifacts_block)
             return "\n".join(parts)
 
-        rendered = _assemble(verified_items[-15:], candidate_items[-8:], self.discovered_artifacts[-8:])
+        full_body = [
+            _render_facts(verified_items[-15:], stmt_cap=200, ev_cap=120),
+            _render_candidates(candidate_items[-8:]),
+            _render_disputed(5),
+            _render_surface(limit=None, note_cap=100),
+            _render_hyps(8, stmt_cap=160),
+            _render_dead(15, reason_cap=100),
+        ]
+        rendered = _join_snapshot(full_body, artifacts_block=_render_artifacts(self.discovered_artifacts[-8:]))
         if len(rendered) <= max_chars:
             return rendered
 
-        # Step 1 trim: drop verbose artifacts first (never touch Attack Surface, Ruled Out, or Hints)
-        rendered = _assemble(verified_items[-12:], candidate_items[-5:], [])
-        if len(rendered) <= max_chars:
-            return rendered
-
-        # Step 2 trim: tighten earlier facts while keeping high-priority footer blocks intact
-        for keep_v in (8, 5, 3):
-            rendered = _assemble(verified_items[-keep_v:], candidate_items[-3:], [], ev_cap=60)
+        # Progressive trim ladder: drop artifacts first, then tighten candidates / surface / facts / hyps / dead.
+        # Critical footer blocks (auth_sec / flags_sec / rejected_sec / hints_sec) remain locked & intact.
+        trim_profiles: list[tuple[int, int, int, int, int, int, int, int, int, int, int | None, int | None]] = [
+            (12, 5, 5, 25, 8, 15, 200, 120, 100, 100, None, None),
+            (8, 3, 3, 20, 6, 12, 180, 60, 80, 90, 160, 140),
+            (5, 2, 2, 12, 4, 10, 140, 50, 60, 80, 140, 120),
+            (3, 0, 0, 8, 2, 8, 120, 40, 50, 70, 120, 100),
+            (3, 0, 0, 4, 0, 5, 100, 30, 40, 60, 100, 80),
+            (2, 0, 0, 3, 0, 3, 80, 24, 30, 50, 80, 70),
+            (1, 0, 0, 2, 0, 2, 60, 0, 24, 40, 60, 60),
+        ]
+        for (
+            keep_v,
+            keep_c,
+            keep_disp,
+            keep_surf,
+            keep_hyp,
+            keep_dead,
+            stmt_cap,
+            ev_cap,
+            note_cap,
+            reason_cap,
+            target_cap,
+            item_cap,
+        ) in trim_profiles:
+            body_blocks = [
+                _render_facts(verified_items[-keep_v:] if keep_v > 0 else [], stmt_cap=stmt_cap, ev_cap=ev_cap),
+                _render_candidates(candidate_items[-keep_c:] if keep_c > 0 else []),
+                _render_disputed(keep_disp),
+                _render_surface(limit=keep_surf, note_cap=note_cap, target_cap=target_cap),
+                _render_hyps(keep_hyp, stmt_cap=min(140, stmt_cap)),
+                _render_dead(keep_dead, reason_cap=reason_cap, item_cap=item_cap),
+            ]
+            rendered = _join_snapshot(body_blocks)
             if len(rendered) <= max_chars:
                 return rendered
 
-        # Last-resort guard: keep Attack Surface + Ruled Out + Flags + Hints intact cleanly
-        footer = "\n".join([s for s in (surface_sec, auth_sec, dead_sec, flags_sec, rejected_sec, hints_sec) if s])
-        head_budget = max(400, max_chars - len(footer) - 60)
-        head = _assemble(verified_items[-3:], [], [], ev_cap=40)[:head_budget]
-        return f"{head}\n... [早期记录已精简]\n{footer}"[:max_chars]
+        # Final residual-budget guard: header + critical_footer are strictly locked & never truncated or duplicated.
+        locked_only = _join_snapshot([])
+        if len(locked_only) >= max_chars:
+            return locked_only
+
+        marker = "\n... [早期记录已精简]"
+        body_budget = max_chars - len(locked_only) - len(marker) - 1
+        if body_budget <= 0:
+            if len(locked_only) + len(marker) <= max_chars:
+                return f"{header}{marker}\n{critical_footer}" if critical_footer else f"{header}{marker}"
+            return locked_only
+
+        compact_body_blocks = [
+            b
+            for b in (
+                _render_facts(verified_items[-1:], stmt_cap=60, ev_cap=0) if verified_items else "",
+                _render_surface(limit=2, note_cap=24, target_cap=60),
+                _render_dead(limit=2, reason_cap=40, item_cap=60),
+            )
+            if b
+        ]
+        compact_body = "\n".join(compact_body_blocks)
+        if not compact_body:
+            return locked_only
+        if len(compact_body) > body_budget:
+            sliced = compact_body[:body_budget]
+            if "\n" in sliced:
+                trimmed = sliced.rsplit("\n", 1)[0].rstrip()
+                if trimmed:
+                    sliced = trimmed
+            compact_body = sliced.rstrip()
+        if not compact_body or "- " not in compact_body:
+            return f"{header}{marker}\n{critical_footer}" if critical_footer else f"{header}{marker}"
+        if critical_footer:
+            return f"{header}\n{compact_body}{marker}\n{critical_footer}"
+        return f"{header}\n{compact_body}{marker}"

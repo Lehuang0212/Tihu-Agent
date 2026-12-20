@@ -12,6 +12,8 @@
 
 **端口/协议先核实（防错端口假地址误导）**：target_url 拿到先 `curl -sk -m 5` 探协议（http→https 自动跳？非 HTTP 返回乱码/无 HTTP 头即换 `python_exec` 裸 socket 按非 HTTP 协议核查，详见 web_frameworks_and_parsers「非 HTTP 协议与端口核实」节——Telnet IAC 协商/JDWP handshake/RPC 定长包头各有指纹）；description 里的端口与实例实际端口可能不一致，以连接实测为准。**异常 500/软 404 基线**：AI 编排引擎等动态应用对无/乱参数常见 500 或同长度软 404——先打 3~5 个确定不存在的路径建基线（状态码+长度+特征词），后续探测只看与基线的**差异**，与基线相同一律视为噪声不跟进。
 
+**现代服务分诊树（先核实服务再选路）**：ComfyUI :8188（`GET /system_stats` 定版本 → 高危：未鉴权 `/api/customnode`、workflow 字段注入）｜Gradio :7860（`GET /config` 泄内部 API/queue → `api/file?file=` 越权读）｜Dify/Next.js :3000（`/console/api/` 越权 + Next.js middleware 绕过头 `x-middleware-subrequest`）｜图数据库 :8080（`/gremlin` 未授权遍历/写）｜运维调度台 :10086 + SSH :22（非 HTTP 先握手）｜中台 :8443（Tomcat manager）/ :5005（JDWP）。每项先确认精确版本/真实开放端口/可控入口，再按 `search_docs(query="cve_advisories <服务名>")` 匹配排障路线。
+
 **开源战术迁移**：403/406 现场绕过 24 变体（`%2e//`、尾斜杠、`X-Original-URL`/`X-Forwarded-For: 127.0.0.1`/`X-Custom-IP-Authorization`、`TRACE`/`Content-Length:0` POST、`$2..;/`）逐条 curl 测并记录命中变体——细则查 `search_docs(query="cve_advisories WAF 403 绕过 载荷研究")`。
 
 **按需查手册**：拿到新指纹后最多精准查 1~2 次，严禁每步盲目 `search_docs`；发现具体组件版本号 → `search_docs(query="...", mode="advisory")`，异常报错/未知文件或加密特征 → `mode="technique"`，常用语法/提权手法 → `mode="payload"`。`search_docs(query="web_patterns ...")`、`search_docs(query="xss_ssti_deser ...")`、`search_docs(query="web_frameworks_and_parsers ...")`；遇 CSP 绕过/Bot 交互、NoSQL 注入、请求走私、时间盲注、ysoserial 反序列化、模板沙箱逃逸等冷门项，用英文关键词（`csp bypass`、`nosql injection`、`request smuggling`、`ysoserial`、`indirect prompt injection`、`xss bot`）直查 KB 固定标题章节。
