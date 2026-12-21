@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Callable
 
 from tihu_agent.tools.base import (
     DEFAULT_TOOL_TIMEOUT_SEC,
@@ -243,6 +243,38 @@ class BashTool(BaseTool):
 
     def __init__(self, default_cwd: Path | None = None) -> None:
         self.default_cwd = default_cwd
+        self._cwd_getter: Callable[[], Any] | None = None
+
+    def bind_cwd_getter(self, getter: Callable[[], Any] | None) -> None:
+        """Bind a per-challenge CWD getter (Path/absolute dir string, bare challenge id, or None).
+
+        Bare challenge id -> ``<anchor>/workspace_data/challenges/<safe_cid>``;
+        unbound = legacy default_cwd behaviour unchanged.
+        """
+        self._cwd_getter = getter
+
+    def _resolve_effective_cwd(self, raw_cwd: Any) -> tuple[Path | None, bool]:
+        """Return (effective_cwd, challenge_derived). Explicit cwd param always wins."""
+        if raw_cwd is not None and str(raw_cwd).strip():
+            return Path(str(raw_cwd)), False
+        if self._cwd_getter is not None:
+            try:
+                value = self._cwd_getter()
+            except Exception:
+                value = None
+            if value is not None:
+                text = str(value).strip()
+                if text:
+                    if isinstance(value, Path) or "/" in text or "\\" in text or ":" in text[:3]:
+                        return Path(text), True
+                    from tihu_agent.tools.python_tool import safe_challenge_dirname
+
+                    anchor = Path(self.default_cwd) if self.default_cwd else Path.cwd()
+                    return (
+                        anchor / "workspace_data" / "challenges" / safe_challenge_dirname(text),
+                        True,
+                    )
+        return self.default_cwd, False
 
     async def execute(self, *, log_dir: Path | None = None, **kwargs: Any) -> ToolResult:
         command = str(kwargs.get("command", "")).strip()
@@ -272,7 +304,12 @@ class BashTool(BaseTool):
                 error="invalid_timeout",
             )
         raw_cwd = kwargs.get("cwd")
-        cwd = raw_cwd or self.default_cwd
+        cwd, challenge_derived = self._resolve_effective_cwd(raw_cwd)
+        if challenge_derived and cwd is not None:
+            try:
+                cwd.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
         if raw_cwd is not None and str(raw_cwd).strip():
             if is_blocked_harness_path(str(raw_cwd), base_dir=self.default_cwd, allow_tool_log_file=False):
                 return build_harness_introspection_blocked_result()

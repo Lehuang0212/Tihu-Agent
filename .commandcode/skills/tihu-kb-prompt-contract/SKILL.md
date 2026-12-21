@@ -24,21 +24,23 @@ This is the detailed contract for the CMDC team and its dispatch session. `AGENT
 | CMDC dispatch session | `Review-CMDC/` reports; orchestration and CMDC-internal verification; no production-file edits | `.commandcode/`, `AGENTS.md`, core and other forbidden paths |
 | `dspro-prompt-contract` | `tihu_agent/prompts/*.md` (top-level, including `supervisor.md`) | `prompts/skills/`, KB, tools, tests, any `.py`, Dockerfile |
 | `glm-ctf-tactics` | `tihu_agent/prompts/skills/*.md`, `tihu_agent/kb/*.md` | top-level prompts, tools, tests, any `.py`, Dockerfile |
-| `qwen-sec-tooling` | `tihu_agent/tools/*.py` diagnostics/schema/minimal compatibility fixes; `tests/test_*tool*.py` | prompts, KB, core, workers, adapters, evaluation, config, scripts, Dockerfile; new runtime attack tools/protocol clients |
+| `qwen-sec-tooling` | `tihu_agent/tools/{docs_tool,http_tool,batch_probe,binary_tool,python_tool,bash_tool,agent_prober}.py`; `tests/test_binary_and_scripts_tools.py`; `tests/test_*tool*.py`; `tests/test_agent_prober.py` | prompts, KB, core, workers, adapters, evaluation, config, scripts, Dockerfile, `tools/{base,context_tool,ledger_tool}.py`, `tests/mock_targets/*.py`, any tool file outside the seven |
 | `cmdc-contract-auditor` | none (read-only) | every write path |
 | `cmdc-redteam-auditor` | none (read-only) | every write path |
 
-**Forbidden to all CMDC agents:** `tihu_agent/core/`, `tihu_agent/workers/`, `tihu_agent/adapters/`, `tihu_agent/evaluation/`, `tihu_agent/kb/prebuilt_kb.sqlite`, `config/`, `scripts/`, `Dockerfile`, `.github/`, `.commandcode/`, `AGENTS.md`, `.env*`, `workspace_data/`, `.dsh-meow/`, `.git/`.
+**Forbidden to all CMDC agents:** `tihu_agent/core/`, `tihu_agent/workers/`, `tihu_agent/adapters/`, `tihu_agent/evaluation/`, `tihu_agent/kb/prebuilt_kb.sqlite`, `config/`, `scripts/`, `Dockerfile`, `.github/`, `.commandcode/`, `AGENTS.md`, `.env*`, `workspace_data/`, `.dsh-meow/`, `.git/`, `tihu_agent/tools/{base,context_tool,ledger_tool}.py`, `tests/mock_targets/*.py`.
 
 Agent cards, `AGENTS.md`, and this matrix must describe the same boundaries. If they do not, report the drift. Never enlarge your own permissions. Existing uncommitted changes from other owners must not be overwritten, reverted, or reformatted.
 
-Outside CMDC: Neon Extra High owns core/workers/adapters/evaluation/config/scripts, tool底层 reliability, Dockerfile/CI, and final read-only review of merged HEAD. 总控 owns version planning, eval analysis, and the final release decision. CMDC does not claim those responsibilities.
+Outside CMDC: Neon Extra High owns core/workers/adapters/evaluation/config/scripts, tool framework base (`tihu_agent/tools/{base,context_tool,ledger_tool}.py`), `tests/mock_targets/*.py`, Dockerfile/CI, and final read-only review of merged HEAD. 总控 owns version planning, eval analysis, and the final release decision. CMDC does not claim those responsibilities.
+
+**Domain tool split (v0.9.0 blueprint):** qwen owns the seven domain tools (`docs_tool`, `http_tool`, `batch_probe`, `binary_tool`, `python_tool`, `bash_tool`, `agent_prober`) and their tests. This is a standing file-level split, not a temporary exception; Neon owns the three framework base files.
 
 ## CMDC Dispatch Runbook
 
 **PATCH round**
 
-1. Dispatch only the writers whose surfaces are needed. For a round spanning prompts, KB/skills, and tool diagnostics, run `dspro-prompt-contract`, `glm-ctf-tactics`, and `qwen-sec-tooling` in parallel with non-overlapping scopes.
+1. Dispatch only the writers whose surfaces are needed. For a round spanning prompts, KB/skills, and domain tools, run `dspro-prompt-contract`, `glm-ctf-tactics`, and `qwen-sec-tooling` in parallel with non-overlapping scopes.
 2. Every dispatch must state the exclusive paths, the write/read mode, the acceptance criteria, and the requirement to load this skill. A subagent cannot spawn another subagent.
 3. Review the returned diffs for scope first; then run the CMDC-internal gate. Re-dispatch failures to the responsible writer instead of letting the dispatch session patch another owner's files. Neon performs the final read-only review of merged HEAD; 总控 decides release.
 4. Changes to attack chains or payload entries must be cross-reviewed by `cmdc-redteam-auditor`; tool diagnostics/schema changes must be checked by `cmdc-contract-auditor`.
@@ -52,8 +54,8 @@ Outside CMDC: Neon Extra High owns core/workers/adapters/evaluation/config/scrip
 
 ## Security Scope and Deliverable Standard
 
-- Authorized and expected inside CMDC-owned KB/Skill/Prompt: reusable attack chains, exploit scripts, payload templates and validation procedures that run with existing `python_exec`/`bash_exec` and registered runtime tools.
-- Not an authorized CMDC change: new runtime attack tools, protocol clients, parser/helper modules, or tool底层 capabilities. If the chain requires that, write a handoff for Neon / 总控.
+- Authorized and expected inside CMDC-owned KB/Skill/Prompt: reusable attack chains, exploit scripts, payload templates and validation procedures that run with existing `python_exec`/`bash_exec` and registered runtime tools. qwen's functional and performance work inside its seven domain tools is also authorized.
+- Not an authorized CMDC change: new tool files, tool framework base changes, core/workers/adapters/evaluation/config/scripts changes, or protocol/helper modules outside qwen's seven domain tools. Write a handoff for Neon / 总控 instead.
 - Required placeholders: `<TARGET>`, `<TOKEN>`, `<CALLBACK>`, `<SESSION>`, etc. Never store real challenge flags, real target IPs/domains, credentials, cookies, or session secrets.
 - Never provide instructions against an unauthorized third-party system. This is a local benchmark; that boundary does not justify replacing concrete exploit code with methodology-only prose.
 - Every attack-chain / payload entry must state: trigger fingerprint or precondition → dependency → parameterized payload/code → success oracle → failure stop-loss/fallback. Multi-stage chains should also identify persistence/restore points and the next stage entry.
@@ -83,21 +85,21 @@ Outside CMDC: Neon Extra High owns core/workers/adapters/evaluation/config/scrip
 7. Every new chain/payload section must include the success oracle and failure stop-loss/fallback, not just a technique name.
 8. Keep skill cards as compact trigger-routing cards; their tool/parameter claims must match `tihu_agent/tools/` code.
 
-## Tool Diagnostics, Schema and Test Contracts (`qwen-sec-tooling`)
+## Domain Tool, Schema and Test Contracts (`qwen-sec-tooling`)
 
-1. CMDC code-level work is tool diagnostics, structured errors, schema descriptions, minimal compatibility fixes, and corresponding tests. Do not add runtime attack tools, protocol clients, or payload builders; attack-chain code belongs in KB/Skill and runs through existing runtime tools. New runtime capability is a Neon handoff.
-2. Preserve public tool names, required kwargs, enums, ContextVar scoping, blackboard/evidence contracts, and diagnostic markers consumed by `solver_loop.py` or tests.
+1. qwen is the functional owner of the seven domain tools; implement the v0.9.0 blueprint's feature enhancements, performance optimizations, schema/diagnostic improvements, and tests inside those files. Do not create any eighth tool file or edit the three framework base files; hand those to Neon / 总控.
+2. Preserve public tool names, required kwargs, enums, ContextVar scoping, blackboard/evidence contracts, and diagnostic markers consumed by `solver_loop.py` or tests. Backward-compatible optional parameters/actions may be added inside the seven owned files with schema updates; existing callers must keep working.
 3. Preserve runtime invariants: `r2pipe.open(..., flags=["-N"])` (never add `-q`), `stdin=asyncio.subprocess.DEVNULL`, process/transport cleanup in `finally`, numeric timeouts parsed inside `try`, and `strings` filtering before truncation.
-4. Add tests for positive, negative, error, and timeout paths. New diagnostic behavior or schema text needs a local mock/fixture test; do not assert success without evidence. Public tool names, required kwargs, enums, and action shapes stay unchanged.
+4. Add tests for positive, negative, error, and timeout paths. New behavior needs a local mock/fixture test; do not assert success without evidence. Use Neon-owned `tests/mock_targets/*.py` read-only where provided; never edit those mocks.
 5. Cross-platform tests only: use `[sys.executable, "-c", ...]` for subprocess fixtures; never use OS-divergent shell commands as test oracles.
 6. Shell is for tests, KB dry-builds, and read-only inspection. Never use it to write outside the owned surface or to bypass the permission guard.
-7. If implementation needs Dockerfile, core, adapter, or config changes, write a precise handoff for Neon; do not edit those paths.
+7. If implementation needs Dockerfile, core, adapter, config, framework-base, or new-tool-file changes, write a precise handoff for Neon; do not edit those paths.
 
 ## Auditor Briefs
 
 `cmdc-contract-auditor` checks: mode gate and role-matrix consistency, agent-card drift, schema/enum/tool/parameter claims, ownership and handoff completeness, FTS5 slicing, prompt-prefix risks, and whether tests cover the claimed contract. Its Go/No-Go is a CMDC-domain opinion, not the final release verdict.
 
-`cmdc-redteam-auditor` checks: attack-chain closure from fingerprint to oracle, exploit code presence and parameterization in KB/Skill, executability with existing runtime tools, runtime dependency truth, payload coverage across Web/source/binary/lateral/cloud/agent directions, and places where the team output is under-delivering on offensive capability. Missing runtime helpers/protocol clients are Neon handoffs, not CMDC edits.
+`cmdc-redteam-auditor` checks: attack-chain closure from fingerprint to oracle, exploit code presence and parameterization in KB/Skill, executability with existing runtime tools, runtime dependency truth, payload coverage across Web/source/binary/lateral/cloud/agent directions, and places where the team output is under-delivering on offensive capability. Missing functionality outside qwen's seven domain tools is a Neon / 总控 handoff.
 
 Findings must be P0/P1/P2 with `file:line`, evidence, CTF impact, minimal fix, and owner. Auditors never edit. If a task asks an auditor to fix something, it must report that it is read-only and return the task to the CMDC dispatch session.
 
@@ -120,7 +122,8 @@ Record handoffs in the final report section named `Neon Handoff` or equivalent.
 | "Prompt rules are enough for file ownership" | Permissions are enforced by the engine, not the prompt. Use tools, hooks, worktrees, and final diff review. |
 | "No code fences in KB because slicing breaks" | Obsolete: `docs_index` supports CommonMark fences with tests. Fences are the preferred format for multi-line exploit code. |
 | "Payloads are unsafe, so keep only methodology" | This is an authorized local CTF. Parameterized exploit code and payload templates are deliverables; only real secrets/unauthorized targets are forbidden. |
-| "CMDC should add a new runtime helper/protocol client for this chain" | Outside the current three-way split. Put the exploit/payload script in KB/Skill for existing runtime tools, or write a Neon / 总控 handoff. |
+| "CMDC should add a new runtime helper/protocol client outside the seven domain tools" | Outside CMDC file ownership. Put the exploit/payload script in KB/Skill for existing runtime tools, or write a Neon / 总控 handoff. |
+| "qwen may only edit error messages and schema text" | No. Under the v0.9.0 blueprint qwen is the functional owner of its seven domain tools and may implement feature/performance changes and tests within those files. |
 | "CMDC's Go/No-Go is the final release approval" | No. CMDC signs off its own domain; Neon performs final engineering review; 总控 makes the release decision. |
 | "I only edited Markdown, so no tests/build are needed" | KB changes require a dry-build FTS5 check; prompt/tool changes require pytest; scope drift needs the diff audit. |
 | "A subagent can verify this" | Subagents without shell cannot claim tests passed. The CMDC dispatch session or a shell-capable writer runs the CMDC-internal gate. |

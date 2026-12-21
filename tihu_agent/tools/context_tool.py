@@ -34,15 +34,67 @@ def _extract_challenge_id(scope_key: str) -> str:
     return _sanitize_component(base)
 
 
+def _msg_char_len(msg: dict[str, Any]) -> int:
+    try:
+        return len(json.dumps(msg, ensure_ascii=False))
+    except TypeError:
+        return len(str(msg))
+
+
 def estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
     """Conservatively estimate token count for an OpenAI-style message list."""
-    total_chars = 0
-    for msg in messages:
-        try:
-            total_chars += len(json.dumps(msg, ensure_ascii=False))
-        except TypeError:
-            total_chars += len(str(msg))
+    total_chars = sum(_msg_char_len(msg) for msg in messages)
     return max(1, total_chars // 3)
+
+
+def ends_with_complete_turn(messages: list[dict[str, Any]]) -> bool:
+    """Return True iff `messages` ends on a closed turn boundary without dangling tool_calls or orphan tool messages."""
+    if not messages:
+        return False
+    last_role = messages[-1].get("role")
+    if last_role not in ("user", "assistant", "tool"):
+        return False
+
+    idx = len(messages) - 1
+    while idx >= 0 and messages[idx].get("role") == "user":
+        idx -= 1
+    if idx < 0:
+        return True
+
+    tail_msg = messages[idx]
+    tail_role = tail_msg.get("role")
+    if tail_role == "system":
+        return True
+    if tail_role == "assistant":
+        return not bool(tail_msg.get("tool_calls"))
+    if tail_role == "tool":
+        answered_ids: set[str] = set()
+        tool_count = 0
+        while idx >= 0 and messages[idx].get("role") == "tool":
+            tid = str(messages[idx].get("tool_call_id") or "").strip()
+            if tid:
+                answered_ids.add(tid)
+            tool_count += 1
+            idx -= 1
+        if idx < 0:
+            return False
+        owner = messages[idx]
+        if owner.get("role") != "assistant":
+            return False
+        raw_tcs = owner.get("tool_calls")
+        if not isinstance(raw_tcs, list) or not raw_tcs:
+            return False
+        expected_ids = {
+            str(tc.get("id") or "").strip()
+            for tc in raw_tcs
+            if isinstance(tc, dict) and str(tc.get("id") or "").strip()
+        }
+        if expected_ids and not expected_ids.issubset(answered_ids):
+            return False
+        if tool_count < len(raw_tcs):
+            return False
+        return True
+    return False
 
 
 def _split_into_turns(tail: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
@@ -139,13 +191,15 @@ def archive_overflow_messages(
     target_keep = base_keep
     min_keep_floor = max(1, min(base_keep, int(min_keep_turns)))
     if low_watermark_tokens is not None and low_watermark_tokens > 0:
-        half_keep = max(min_keep_floor, len(turns) // 2)
-        if len(turns) > half_keep and target_keep > half_keep:
-            target_keep = half_keep
+        start_keep = len(turns) - max(1, len(turns) // 4)
+        target_keep = max(min_keep_floor, min(len(turns) - 1, max(base_keep, start_keep)))
+        prefix_chars = sum(_msg_char_len(m) for m in prefix)
+        turn_chars = [sum(_msg_char_len(m) for m in g) for g in turns]
+        kept_chars = sum(turn_chars[len(turns) - target_keep :])
         while target_keep > min_keep_floor:
-            cand_keep_msgs = [m for g in turns[len(turns) - target_keep :] for m in g]
-            if estimate_messages_tokens([*prefix, *cand_keep_msgs]) <= low_watermark_tokens:
+            if max(1, (prefix_chars + kept_chars) // 3) <= low_watermark_tokens:
                 break
+            kept_chars -= turn_chars[len(turns) - target_keep]
             target_keep -= 1
     elif has_prior_index:
         cand_keep_msgs = [m for g in turns[len(turns) - target_keep :] for m in g]

@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from tihu_agent.adapters.base import ChallengeSpec
 from tihu_agent.core.blackboard import Blackboard
+from tihu_agent.evaluation.docs_index import is_doc_compatible_with_category
 
 if TYPE_CHECKING:
     from tihu_agent.core.budget import BudgetTracker
@@ -277,7 +278,7 @@ class ExperienceCard(BaseModel):
     verification_method: str = ""
     boundary_pattern: str = ""
     outcome: str = ""
-    corpus_version: str = "v0.8.2"
+    corpus_version: str = "v0.9.0"
     applicable_versions: list[str] = Field(default_factory=lambda: ["*"])
     expires_at: datetime | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
@@ -964,8 +965,9 @@ class EvolutionMemory:
         corpus_version: str | None = "*",
         runtime_signals: str | None = None,
         now: datetime | None = None,
+        exclude_challenge_id: str | None = None,
     ) -> list[ExperienceCard]:
-        """Retrieve Top-K relevant, non-expired, version-compatible experience cards."""
+        """Retrieve Top-K relevant, non-expired, domain- & version-compatible experience cards."""
         cards = self.load_all()
         if not cards:
             return []
@@ -976,10 +978,14 @@ class EvolutionMemory:
         if not query_tokens:
             return []
         curr_time = now or datetime.now(timezone.utc)
+        excl_low = str(exclude_challenge_id or challenge.challenge_id or "").strip().lower()
         scored: list[tuple[float, ExperienceCard]] = []
         for card in cards:
-            if card.challenge_id == challenge.challenge_id:
+            if excl_low and card.challenge_id.strip().lower() == excl_low:
                 continue
+            if challenge.category and card.domain:
+                if not is_doc_compatible_with_category(f"exp:{card.domain}", challenge.category):
+                    continue
             if card.expires_at is not None and card.expires_at <= curr_time:
                 continue
             if (

@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from tihu_agent.adapters.base import SubmitResult
 
 TargetStatus = Literal["untested", "probing", "exploited", "dead"]
-HypothesisStatus = Literal["active", "confirmed", "rejected"]
+HypothesisStatus = Literal["active", "confirmed", "rejected", "stale"]
 ClaimState = Literal["candidate", "verified", "disputed"]
 
 _STATUS_PRIORITY: dict[TargetStatus, int] = {
@@ -113,6 +113,7 @@ class HypothesisEntry(BaseModel):
     priority: int = 1
     status: HypothesisStatus = "active"
     related_target: str | None = None
+    stale_reason: str = ""
 
 
 class RuledOutEntry(BaseModel):
@@ -310,6 +311,42 @@ class Blackboard(BaseModel):
                 statement=normalized,
                 priority=priority,
                 related_target=related_target,
+            )
+        )
+        return True
+
+    def mark_hypothesis_stale(
+        self,
+        item: str,
+        *,
+        reason: str = "",
+        step: int = 0,
+    ) -> bool:
+        """Mark an existing hypothesis stale or record a bounded [STALE] path hint."""
+        normalized = str(item or "").strip()
+        if not normalized:
+            return False
+        norm_low = normalized.lower()
+        clean_reason = str(reason or "").strip()[:200]
+        for hyp in self.active_hypotheses:
+            if (
+                hyp.hypothesis_id.lower() == norm_low
+                or hyp.statement.strip().lower() == norm_low
+                or (len(norm_low) >= 6 and norm_low in hyp.statement.strip().lower())
+            ):
+                changed = hyp.status != "stale" or (clean_reason and hyp.stale_reason != clean_reason)
+                hyp.status = "stale"
+                if clean_reason:
+                    hyp.stale_reason = clean_reason
+                return bool(changed)
+        hid = f"H{len(self.active_hypotheses) + 1}"
+        self.active_hypotheses.append(
+            HypothesisEntry(
+                hypothesis_id=hid,
+                statement=normalized[:200],
+                priority=9,
+                status="stale",
+                stale_reason=clean_reason,
             )
         )
         return True
@@ -737,6 +774,7 @@ class Blackboard(BaseModel):
         candidate_items = self.candidate_only()
         disputed_items = self.disputed_only()
         active_hyps = [h for h in self.active_hypotheses if h.status == "active"]
+        stale_hyps = [h for h in self.active_hypotheses if h.status == "stale"]
         effective_gen = (
             max(0, int(current_generation))
             if current_generation is not None
@@ -753,6 +791,7 @@ class Blackboard(BaseModel):
             and not disputed_items
             and not self.attack_surface
             and not active_hyps
+            and not stale_hyps
             and not self.ruled_out
             and not active_sessions
             and not self.discovered_flags
@@ -891,11 +930,17 @@ class Blackboard(BaseModel):
             return "\n".join(surface_lines)
 
         def _render_hyps(limit: int = 8, stmt_cap: int = 160) -> str:
-            if not active_hyps or limit <= 0:
+            if (not active_hyps and not stale_hyps) or limit <= 0:
                 return ""
             hyp_lines = ["\n**有效猜想**"]
+            rendered_cnt = 0
             for hyp in sorted(active_hyps, key=lambda h: h.priority)[:limit]:
                 hyp_lines.append(f"- [{hyp.hypothesis_id} p={hyp.priority}] {hyp.statement[:stmt_cap]}")
+                rendered_cnt += 1
+            stale_slots = max(0, limit - rendered_cnt) if rendered_cnt > 0 else min(limit, 4)
+            for shyp in stale_hyps[-stale_slots:] if stale_slots > 0 else []:
+                reason_tag = f" ({shyp.stale_reason[:80]})" if shyp.stale_reason else ""
+                hyp_lines.append(f"- [STALE] [{shyp.hypothesis_id}] {shyp.statement[:stmt_cap]}{reason_tag}")
             return "\n".join(hyp_lines)
 
         def _render_dead(

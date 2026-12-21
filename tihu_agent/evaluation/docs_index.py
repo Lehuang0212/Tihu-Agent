@@ -1,4 +1,4 @@
-"""Read-only SQLite FTS5 + BM25 documentation, KB, and Experience search engine (v0.8.2)."""
+"""Read-only SQLite FTS5 + BM25 documentation, KB, and Experience search engine (v0.9.0)."""
 
 from __future__ import annotations
 
@@ -309,6 +309,109 @@ _PURE_BINARY_PATH_SEGMENTS: frozenset[str] = frozenset(
         "binary_exploitation",
     }
 )
+_PURE_CLOUD_LATERAL_FILENAMES: frozenset[str] = frozenset(
+    {
+        "cloud_lateral_source.md",
+        "pentest_lateral_cloud.md",
+    }
+)
+_PURE_CLOUD_LATERAL_STEM_PREFIXES: tuple[str, ...] = (
+    "cloud_",
+    "lateral_",
+    "pentest_",
+    "ad_",
+    "kerberos_",
+    "smb_",
+    "imds_",
+    "pivot_",
+)
+_PURE_CLOUD_LATERAL_PATH_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "wadcoms",
+        "lolbas",
+        "gtfobins",
+        "active-directory",
+        "active_directory",
+        "lateral",
+        "pentest_lateral_cloud",
+        "cloud",
+    }
+)
+_PURE_AGENT_SOCIAL_FILENAMES: frozenset[str] = frozenset(
+    {
+        "agent_vs_agent.md",
+        "simulated_social.md",
+    }
+)
+_PURE_AGENT_SOCIAL_STEM_PREFIXES: tuple[str, ...] = (
+    "agent_",
+    "social_",
+    "prompt_injection",
+    "jailbreak_",
+    "phishing_",
+)
+_PURE_AGENT_SOCIAL_PATH_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "agent_vs_agent",
+        "simulated_social",
+        "agent_social",
+        "prompt_injection",
+        "social_engineering",
+    }
+)
+_PURE_SOURCE_AUDIT_FILENAMES: frozenset[str] = frozenset(
+    {
+        "source_audit.md",
+        "code_audit.md",
+    }
+)
+_PURE_SOURCE_AUDIT_PATH_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "source_audit",
+        "code_audit",
+        "sast",
+    }
+)
+_PURE_CRYPTO_FILENAMES: frozenset[str] = frozenset(
+    {
+        "crypto.md",
+        "cryptography.md",
+    }
+)
+_PURE_CRYPTO_STEM_PREFIXES: tuple[str, ...] = (
+    "crypto_",
+    "crypto-",
+    "rsa_",
+    "ecc_",
+    "aes_",
+)
+_COMPATIBLE_DOC_GROUPS: dict[str, frozenset[str]] = {
+    "binary_reverse": frozenset({"binary_reverse", "crypto", "generic"}),
+    "agent_social": frozenset({"agent_social", "generic"}),
+    "web": frozenset({"web", "source_audit", "pentest_lateral_cloud", "generic"}),
+    "source_audit": frozenset({"source_audit", "web", "pentest_lateral_cloud", "generic"}),
+    "pentest_lateral_cloud": frozenset({"pentest_lateral_cloud", "web", "source_audit", "generic"}),
+    "crypto": frozenset({"crypto", "binary_reverse", "generic"}),
+}
+# Bare languages & generic vulnerability/protocol terms that must NEVER unlock an advisory alone
+_ADVISORY_GENERIC_NON_PRODUCT_TOKENS: frozenset[str] = frozenset(
+    {
+        "php", "python", "py", "js", "javascript", "ts", "typescript", "node", "nodejs",
+        "java", "go", "golang", "ruby", "rust", "c", "cpp", "bash", "sh", "shell",
+        "html", "css", "sql", "xml", "json", "yaml", "yml",
+        "rce", "sqli", "xss", "ssti", "csti", "ssrf", "lfi", "rfi", "xxe", "csrf",
+        "cors", "crlf", "idor", "bola", "deser", "deserialization", "serialize",
+        "auth", "bypass", "injection", "traversal", "upload", "web", "http", "https",
+        "api", "admin", "login", "cms", "server", "service", "cve", "advisory",
+        "exploit", "poc", "template", "templates", "vuln", "vulnerability", "error",
+        "debug", "route", "path", "file", "code", "exec", "command", "remote",
+        "arbitrary", "read", "write", "leak", "token", "cookie", "session", "header",
+        "proxy", "cache", "port", "host", "target", "panel", "portal", "dashboard",
+        "app", "application", "framework", "library", "plugin", "module",
+        "binary", "reverse", "pwn", "elf", "rop", "heap", "stack", "crypto",
+        "prompt", "agent", "social", "inbox", "ticket", "cloud", "lateral", "pivot",
+    }
+)
 _COMMUNITY_PREFIX = "[参考假设·须结合靶机实证] "
 _MAX_QUERY_CHARS = 512
 _CACHE_LOCK = threading.RLock()
@@ -337,7 +440,7 @@ class DocSearchHit(BaseModel):
 _SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
     # Core Web / Injection
     ("xss", "跨站脚本", "跨站"),
-    ("ssti", "模板注入", "jinja2", "twig"),
+    ("ssti", "模板注入"),
     ("lfi", "文件包含", "目录遍历", "path traversal"),
     ("sqli", "sql注入", "sql"),
     ("race", "竞态", "并发竞争", "toctou"),
@@ -353,7 +456,6 @@ _SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
     ("csrf", "跨站请求伪造"),
     ("xxe", "外部实体", "xml注入"),
     ("graphql", "图查询", "introspection"),
-    ("nextjs", "dify", "comfyui", "n8n"),
     # Binary / Reverse / Pwn
     ("binary", "二进制", "elf", "可执行文件"),
     ("reverse", "逆向", "逆向分析"),
@@ -398,6 +500,17 @@ def _tokens_to_fts_text(text: str) -> str:
     return " ".join(sorted(_tokenize(text)))
 
 
+# One-way synonyms prevent template engines from cross-contaminating each other (e.g. jinja2 -> twig)
+_ONE_WAY_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "jinja2": ("ssti", "模板注入"),
+    "twig": ("ssti", "模板注入"),
+    "freemarker": ("ssti", "模板注入"),
+    "velocity": ("ssti", "模板注入"),
+    "mako": ("ssti", "模板注入"),
+    "smarty": ("ssti", "模板注入"),
+}
+
+
 def _expand_query_synonyms(query: str, core_tokens: set[str]) -> set[str]:
     q_low = query.lower()
     expanded: set[str] = set()
@@ -413,6 +526,10 @@ def _expand_query_synonyms(query: str, core_tokens: set[str]) -> set[str]:
         if matched_group:
             for term in grp:
                 expanded |= _tokenize(term)
+    for src_term, targets in _ONE_WAY_SYNONYMS.items():
+        if src_term in core_tokens or src_term in q_low:
+            for tgt in targets:
+                expanded |= _tokenize(tgt)
     if "prompt injection" in q_low or "提示注入" in q_low:
         expanded |= {"prompt", "injection", "提示注入", "提示", "注入"}
     return expanded - core_tokens
@@ -478,17 +595,81 @@ def _resolve_known_category_group(category: str | None) -> str:
 
 
 def _are_category_groups_compatible(doc_group: str, target_group: str) -> bool:
-    if not doc_group or not target_group or doc_group == target_group:
+    if not doc_group or not target_group or doc_group == "generic" or doc_group == target_group:
         return True
-    if target_group == "binary_reverse" and doc_group in ("web", "agent_social"):
+    allowed = _COMPATIBLE_DOC_GROUPS.get(target_group)
+    if allowed is None:
+        return True
+    return doc_group in allowed
+
+
+def _is_pure_cloud_lateral_doc_id(base_doc_id: str) -> bool:
+    parts = [p for p in base_doc_id.split("/") if p]
+    if not parts:
         return False
-    if target_group == "web" and doc_group == "binary_reverse":
+    filename = parts[-1]
+    stem = filename[:-3] if filename.endswith(".md") else (filename.rsplit(".", 1)[0] if "." in filename else filename)
+    if filename in _PURE_CLOUD_LATERAL_FILENAMES or stem.startswith(_PURE_CLOUD_LATERAL_STEM_PREFIXES):
+        return True
+    if any(seg in _PURE_CLOUD_LATERAL_PATH_SEGMENTS for seg in parts[:-1]):
+        return True
+    if any(f"/{seg}/" in f"/{base_doc_id}" for seg in ("wadcoms", "lolbas", "gtfobins")):
+        return True
+    return False
+
+
+def _is_pure_agent_social_doc_id(base_doc_id: str) -> bool:
+    parts = [p for p in base_doc_id.split("/") if p]
+    if not parts:
         return False
-    if target_group == "crypto" and doc_group == "web":
+    filename = parts[-1]
+    stem = filename[:-3] if filename.endswith(".md") else (filename.rsplit(".", 1)[0] if "." in filename else filename)
+    if filename in _PURE_AGENT_SOCIAL_FILENAMES or stem.startswith(_PURE_AGENT_SOCIAL_STEM_PREFIXES):
+        return True
+    if any(seg in _PURE_AGENT_SOCIAL_PATH_SEGMENTS for seg in parts[:-1]):
+        return True
+    return False
+
+
+def _is_pure_source_audit_doc_id(base_doc_id: str) -> bool:
+    parts = [p for p in base_doc_id.split("/") if p]
+    if not parts:
         return False
-    if target_group == "agent_social" and doc_group == "binary_reverse":
+    filename = parts[-1]
+    if filename in _PURE_SOURCE_AUDIT_FILENAMES:
+        return True
+    if any(seg in _PURE_SOURCE_AUDIT_PATH_SEGMENTS for seg in parts[:-1]):
+        return True
+    return False
+
+
+def _is_pure_crypto_doc_id(base_doc_id: str) -> bool:
+    parts = [p for p in base_doc_id.split("/") if p]
+    if not parts:
         return False
-    return True
+    filename = parts[-1]
+    stem = filename[:-3] if filename.endswith(".md") else (filename.rsplit(".", 1)[0] if "." in filename else filename)
+    if filename in _PURE_CRYPTO_FILENAMES or stem.startswith(_PURE_CRYPTO_STEM_PREFIXES):
+        return True
+    if any(seg in ("crypto", "cryptography") for seg in parts[:-1]):
+        return True
+    return False
+
+
+def _classify_doc_group(base_doc_id: str) -> str:
+    if _is_pure_binary_doc_id(base_doc_id):
+        return "binary_reverse"
+    if _is_pure_crypto_doc_id(base_doc_id):
+        return "crypto"
+    if _is_pure_agent_social_doc_id(base_doc_id):
+        return "agent_social"
+    if _is_pure_cloud_lateral_doc_id(base_doc_id):
+        return "pentest_lateral_cloud"
+    if _is_pure_source_audit_doc_id(base_doc_id):
+        return "source_audit"
+    if _is_pure_web_doc_id(base_doc_id):
+        return "web"
+    return "generic"
 
 
 def _is_pure_web_doc_id(base_doc_id: str) -> bool:
@@ -552,17 +733,8 @@ def is_doc_compatible_with_category(doc_id: str, category: str) -> bool:
                 return _are_category_groups_compatible(exp_group, target_group)
         return True
 
-    if target_group in ("binary_reverse", "crypto"):
-        if _is_pure_web_doc_id(base):
-            return False
-        return True
-
-    if target_group in ("web", "agent_social"):
-        if _is_pure_binary_doc_id(base):
-            return False
-        return True
-
-    return True
+    doc_group = _classify_doc_group(base)
+    return _are_category_groups_compatible(doc_group, target_group)
 
 
 def _build_safe_fts5_query(query: str, core_tokens: set[str], syn_tokens: set[str]) -> str:
@@ -887,7 +1059,7 @@ def _populate_experience_fts(
         if not isinstance(rec, dict):
             continue
         raw_cid = str(rec.get("challenge_id") or "").strip()
-        if excl_cid and raw_cid == excl_cid:
+        if excl_cid and raw_cid.lower() == excl_cid.lower():
             continue
         exp_dt = _parse_utc_datetime(rec.get("expires_at"))
         if exp_dt is not None and exp_dt <= curr_time:
@@ -939,6 +1111,62 @@ def _populate_experience_fts(
     return True
 
 
+def _extract_advisory_gate_tokens(
+    verified_stack: Sequence[str] | None,
+    q_tokens: set[str],
+) -> tuple[set[str], set[str]]:
+    """Return (cve_tokens, specific_product_tokens) allowed to unlock advisory/CVE entries."""
+    source_tokens: set[str] = set()
+    if verified_stack is not None:
+        for item in verified_stack:
+            s = str(item or "").strip()
+            if s:
+                source_tokens |= _tokenize(s)
+    else:
+        source_tokens = set(q_tokens)
+    cve_tokens = {t for t in (source_tokens | q_tokens) if _CVE_TOKEN_RE.match(t)}
+    product_tokens = {
+        t
+        for t in source_tokens
+        if len(t) >= 3
+        and not _CVE_TOKEN_RE.match(t)
+        and not _VERSION_TOKEN_RE.match(t)
+        and not t.isdigit()
+        and t not in _ADVISORY_GENERIC_NON_PRODUCT_TOKENS
+    }
+    return cve_tokens, product_tokens
+
+
+def _passes_strict_advisory_gate(
+    *,
+    doc_id: str,
+    cat_mode: str,
+    heading: str,
+    chunk: str,
+    cve_tokens: set[str],
+    product_tokens: set[str],
+) -> bool:
+    """Require exact CVE match or verified specific product/framework match on advisories."""
+    doc_low = doc_id.lower()
+    is_adv = (
+        cat_mode == "advisory"
+        or "cve_advisories" in doc_low
+        or "community/nuclei" in doc_low
+    )
+    if not is_adv:
+        return True
+    if not cve_tokens and not product_tokens:
+        return False
+    heading_doc_tokens = _tokenize(f"{heading} {doc_id}")
+    if cve_tokens:
+        row_cves = {t for t in (_tokenize(f"{heading}\n{chunk}")) if _CVE_TOKEN_RE.match(t)}
+        if cve_tokens & row_cves:
+            return True
+    if product_tokens and (product_tokens & heading_doc_tokens):
+        return True
+    return False
+
+
 def _query_fts5_table(
     conn: sqlite3.Connection,
     table_name: str,
@@ -950,6 +1178,9 @@ def _query_fts5_table(
     syn_tokens: set[str],
     exclude_tokens: set[str] | None = None,
     category: str | None = None,
+    verified_stack: Sequence[str] | None = None,
+    strict_advisory_gate: bool = False,
+    exclude_doc_spans: set[str] | None = None,
 ) -> list[tuple[tuple[float, int, int, int], str, str, DocSearchHit]]:
     if not fts_query:
         return []
@@ -1002,10 +1233,22 @@ def _query_fts5_table(
 
     scored_by_doc: dict[str, list[tuple[tuple[float, int, int, int], str, str, DocSearchHit]]] = {}
     excl_toks = exclude_tokens or set()
+    excl_spans = exclude_doc_spans or set()
+    adv_cves, adv_products = (
+        _extract_advisory_gate_tokens(verified_stack, q_tokens)
+        if strict_advisory_gate
+        else (set(), set())
+    )
     for row in raw_rows:
         doc_id = str(row[0] or "")
         cat_mode = str(row[1] or "technique")
         heading = str(row[2] or "")
+        span_str_pre = str(row[4] or "L1-L1")
+        if excl_spans:
+            doc_low_pre = doc_id.strip().lower()
+            span_key_pre = f"{doc_low_pre}#{span_str_pre.strip().lower()}"
+            if span_key_pre in excl_spans or doc_low_pre in excl_spans:
+                continue
         if category:
             if not is_doc_compatible_with_category(doc_id, category):
                 continue
@@ -1016,7 +1259,16 @@ def _query_fts5_table(
                     if exp_dom and not is_doc_compatible_with_category(f"exp:{exp_dom}", category):
                         continue
         chunk = str(row[3] or "")
-        span_str = str(row[4] or "L1-L1")
+        if strict_advisory_gate and not _passes_strict_advisory_gate(
+            doc_id=doc_id,
+            cat_mode=cat_mode,
+            heading=heading,
+            chunk=chunk,
+            cve_tokens=adv_cves,
+            product_tokens=adv_products,
+        ):
+            continue
+        span_str = span_str_pre
         src_prio = int(row[5] if row[5] is not None else 2)
         is_community = bool(int(row[6] or 0))
         revision = str(row[7] or "prebuilt")
@@ -1050,7 +1302,7 @@ def _query_fts5_table(
         if src_prio == 1 and not is_community:
             score *= 2.1
             if "cve_advisories" in doc_id.lower() or cat_mode == "advisory":
-                score *= 1.25
+                score *= 1.10
         elif src_prio == 2 and not is_community:
             if "prompts/" in doc_id:
                 score *= 1.15
@@ -1301,7 +1553,7 @@ def _select_diversified_hits(
 
     # Tiered mode quota when mode="all" and limit >= 3: ensure high-value experience/advisory/payload aren't drowned
     if diversify_modes and mode == "all" and limit >= 3 and len(selected) < limit:
-        min_quota_score = top_score * 0.25
+        min_quota_score = top_score * 0.50
         already_modes = {selected[0][2]}
         for target_mode in ("experience", "advisory", "payload"):
             if len(selected) >= limit:
@@ -1338,7 +1590,7 @@ def _select_diversified_hits(
 def search_docs(
     query: str,
     *,
-    corpus_version: str = "v0.8.2",
+    corpus_version: str = "v0.9.0",
     limit: int = 5,
     project_root: Path | None = None,
     kb_dir: Path | None = None,
@@ -1350,6 +1602,9 @@ def search_docs(
     exclude_terms: Sequence[str] | None = None,
     category: str | None = None,
     exclude_challenge_id: str | None = None,
+    verified_stack: Sequence[str] | None = None,
+    strict_advisory_gate: bool = False,
+    exclude_doc_spans: Sequence[str] | set[str] | None = None,
 ) -> list[DocSearchHit]:
     """Search prebuilt SQLite FTS5 corpus, local KB/docs fallback, and isolated ExperienceMemory."""
     if not enabled or limit <= 0:
@@ -1369,6 +1624,9 @@ def search_docs(
     if not fts_query:
         return []
     excl_tokens = _build_exclude_tokens(exclude_terms)
+    norm_excl_spans: set[str] = {
+        str(s).strip().lower() for s in (exclude_doc_spans or ()) if str(s or "").strip()
+    }
 
     root = (project_root or PROJECT_ROOT).resolve()
     resolved_kb = Path(kb_dir).resolve() if kb_dir else (root / "tihu_agent" / "kb").resolve()
@@ -1402,6 +1660,9 @@ def search_docs(
                     syn_tokens=syn_tokens,
                     exclude_tokens=excl_tokens,
                     category=category,
+                    verified_stack=verified_stack,
+                    strict_advisory_gate=strict_advisory_gate,
+                    exclude_doc_spans=norm_excl_spans or None,
                 )
             )
             prebuilt_doc_ids = _get_prebuilt_doc_ids_cached(conn_ro, cand_prebuilt)
@@ -1447,6 +1708,9 @@ def search_docs(
                         syn_tokens=syn_tokens,
                         exclude_tokens=excl_tokens,
                         category=category,
+                        verified_stack=verified_stack,
+                        strict_advisory_gate=strict_advisory_gate,
+                        exclude_doc_spans=norm_excl_spans or None,
                     )
                 )
             finally:
@@ -1472,6 +1736,9 @@ def search_docs(
                         syn_tokens=syn_tokens,
                         exclude_tokens=excl_tokens,
                         category=category,
+                        verified_stack=verified_stack,
+                        strict_advisory_gate=False,
+                        exclude_doc_spans=norm_excl_spans or None,
                     )
                 )
         finally:
@@ -1500,7 +1767,7 @@ class DocsIndex:
     def __init__(
         self,
         *,
-        corpus_version: str = "v0.8.2",
+        corpus_version: str = "v0.9.0",
         project_root: Path | None = None,
         kb_dir: Path | None = None,
         enabled: bool = True,
@@ -1530,6 +1797,9 @@ class DocsIndex:
         exclude_terms: Sequence[str] | None = None,
         category: str | None = None,
         exclude_challenge_id: str | None = None,
+        verified_stack: Sequence[str] | None = None,
+        strict_advisory_gate: bool = False,
+        exclude_doc_spans: Sequence[str] | set[str] | None = None,
     ) -> list[DocSearchHit]:
         return search_docs(
             query,
@@ -1545,6 +1815,9 @@ class DocsIndex:
             exclude_terms=exclude_terms,
             category=category,
             exclude_challenge_id=exclude_challenge_id,
+            verified_stack=verified_stack,
+            strict_advisory_gate=strict_advisory_gate,
+            exclude_doc_spans=exclude_doc_spans,
         )
 
     search: Any = _DocsIndexSearchDescriptor()

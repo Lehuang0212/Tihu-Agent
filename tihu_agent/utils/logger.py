@@ -58,9 +58,16 @@ class TraceLogger:
                 summary_bits.append(f"chal={challenge_id}")
             if tier:
                 summary_bits.append(f"tier={tier}")
-            if usage:
+            if usage and any(
+                k in usage for k in ("prompt_tokens", "cached_tokens", "completion_tokens")
+            ):
+                def _fmt_tok(key: str) -> str:
+                    if key not in usage or usage[key] is None:
+                        return "?"
+                    return str(usage[key])
+
                 summary_bits.append(
-                    f"tokens(in={usage.get('prompt_tokens', 0)},cache={usage.get('cached_tokens', 0)},out={usage.get('completion_tokens', 0)})"
+                    f"tokens(in={_fmt_tok('prompt_tokens')},cache={_fmt_tok('cached_tokens')},out={_fmt_tok('completion_tokens')})"
                 )
             if data and event_type in (
                 "startup",

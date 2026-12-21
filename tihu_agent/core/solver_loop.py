@@ -27,6 +27,7 @@ from tihu_agent.core.blackboard import (
 )
 import tihu_agent.core.budget as _budget_mod
 from tihu_agent.core.budget import BudgetTracker, HintChestPolicy, SchedulePhase
+from tihu_agent.core.category_router import classify_challenge_stage0, probe_and_classify_stage0
 from tihu_agent.core.evidence_store import EvidenceStore
 from tihu_agent.core.evolution import EvolutionMemory
 from tihu_agent.core.handoff import ChapHandoffManager
@@ -37,7 +38,9 @@ from tihu_agent.core.llm_router import (
     ModelTier,
     _extract_json_dict,
     build_epoch_initial_messages,
+    build_usage_log_payload,
 )
+from tihu_agent.core.target_health import get_target_health_monitor
 import tihu_agent.core.pre_recon as _pre_recon_mod
 from tihu_agent.core.pre_recon import (
     is_placeholder_flag_string,
@@ -348,6 +351,7 @@ class ChallengeCheckpoint(BaseModel):
     first_unreachable_step: int = -1
     last_unreachable_step: int = -1
     pending_injected_messages: list[str] = Field(default_factory=list)
+    effective_category: str = ""
     container_started_mono: float | None = Field(default=None, exclude=True)
 
 
@@ -416,6 +420,7 @@ class _SolverRuntimeContext:
         logger: TraceLogger | None = None,
         *,
         challenge_id: str = "",
+        category: str = "",
         blackboard: Blackboard | None = None,
         current_step: int = 0,
         effective_step_limit: int | None = None,
@@ -425,6 +430,7 @@ class _SolverRuntimeContext:
         self.adapter = adapter
         self.logger = logger
         self.challenge_id: str = challenge_id
+        self.category: str = category
         self.blackboard: Blackboard | None = blackboard
         self.current_step: int = current_step
         self.effective_step_limit: int | None = effective_step_limit
@@ -835,6 +841,14 @@ class SolverLoop:
         def _get_active_challenge_id() -> str:
             return (_ACTIVE_SOLVER_CTX.get() or self._ctx).challenge_id
 
+        def _get_active_category() -> str:
+            act = _ACTIVE_SOLVER_CTX.get() or self._ctx
+            if act.category:
+                return act.category
+            if act.blackboard is not None and act.blackboard.category:
+                return str(act.blackboard.category)
+            return ""
+
         def _get_active_step_limit() -> int | None:
             return (_ACTIVE_SOLVER_CTX.get() or self._ctx).effective_step_limit
 
@@ -846,17 +860,62 @@ class SolverLoop:
                 return self.settings.ensure_challenge_workspace(act.challenge_id)
             return None
 
+        def _get_active_cwd() -> Path | None:
+            sdir = _get_active_scripts_dir()
+            if sdir is not None:
+                return sdir.parent
+            return None
+
         def _get_active_blackboard() -> Blackboard | None:
             return (_ACTIVE_SOLVER_CTX.get() or self._ctx).blackboard
+
+        class _ScopedTargetHealthProxy:
+            """ContextVar-scoped facade forwarding tool health signals to the active challenge's TargetHealthMonitor."""
+
+            def _monitor(self) -> Any:
+                cid = _get_active_challenge_id() or "__global__"
+                return get_target_health_monitor(cid)
+
+            def record_outcome(
+                self,
+                *,
+                ok: bool,
+                status_code: int | None = None,
+                error: str | None = None,
+            ) -> Any:
+                return self._monitor().record_outcome(ok=ok, status_code=status_code, error=error)
+
+            def is_degraded(self) -> bool:
+                return bool(self._monitor().is_degraded())
+
+            def backoff_sec(self) -> float:
+                return float(self._monitor().backoff_sec())
+
+            def allowed_subagent_concurrency(self, default_max: int = 1) -> int:
+                return int(self._monitor().allowed_subagent_concurrency(default_max))
+
+            def failure_rate(self) -> float:
+                return float(self._monitor().failure_rate())
+
+            def snapshot(self) -> dict[str, Any]:
+                return dict(self._monitor().snapshot())
+
+        self.target_health_proxy = _ScopedTargetHealthProxy()
 
         self.registry = ToolRegistry()
         for tool in tools:
             if hasattr(tool, "bind_challenge_getter") and callable(getattr(tool, "bind_challenge_getter")):
                 tool.bind_challenge_getter(_get_active_challenge_id)
+            if hasattr(tool, "bind_category_getter") and callable(getattr(tool, "bind_category_getter")):
+                tool.bind_category_getter(_get_active_category)
             if hasattr(tool, "bind_step_limit_getter") and callable(getattr(tool, "bind_step_limit_getter")):
                 tool.bind_step_limit_getter(_get_active_step_limit)
             if hasattr(tool, "bind_scripts_dir_getter") and callable(getattr(tool, "bind_scripts_dir_getter")):
                 tool.bind_scripts_dir_getter(_get_active_scripts_dir)
+            if hasattr(tool, "bind_cwd_getter") and callable(getattr(tool, "bind_cwd_getter")):
+                tool.bind_cwd_getter(_get_active_cwd)
+            if hasattr(tool, "bind_target_health") and callable(getattr(tool, "bind_target_health")):
+                tool.bind_target_health(self.target_health_proxy)
             if hasattr(tool, "bind_blackboard_getter") and callable(getattr(tool, "bind_blackboard_getter")):
                 tool.bind_blackboard_getter(_get_active_blackboard)
             if hasattr(tool, "bind_evidence_store") and callable(getattr(tool, "bind_evidence_store")):
@@ -902,6 +961,16 @@ class SolverLoop:
             logger=logger,
             prompt_fence_nonce=self.prompt_fence_nonce,
         )
+        for wt_name in self.intent_worker.registry.list_names():
+            wt_obj = self.intent_worker.registry.get(wt_name)
+            if hasattr(wt_obj, "bind_challenge_getter") and callable(getattr(wt_obj, "bind_challenge_getter")):
+                wt_obj.bind_challenge_getter(_get_active_challenge_id)
+            if hasattr(wt_obj, "bind_category_getter") and callable(getattr(wt_obj, "bind_category_getter")):
+                wt_obj.bind_category_getter(_get_active_category)
+            if hasattr(wt_obj, "bind_cwd_getter") and callable(getattr(wt_obj, "bind_cwd_getter")):
+                wt_obj.bind_cwd_getter(_get_active_cwd)
+            if hasattr(wt_obj, "bind_target_health") and callable(getattr(wt_obj, "bind_target_health")):
+                wt_obj.bind_target_health(self.target_health_proxy)
 
     @staticmethod
     def _extract_runtime_signals(blackboard: Blackboard) -> str:
@@ -1020,6 +1089,70 @@ class SolverLoop:
             "模板",
             "统一",
             "基线",
+            # v0.9.0 P1-1: Expanded HTTP/tool/log boilerplate stopwords
+            "content",
+            "type",
+            "length",
+            "server",
+            "date",
+            "cache",
+            "control",
+            "connection",
+            "keep",
+            "alive",
+            "encoding",
+            "charset",
+            "utf",
+            "text",
+            "html",
+            "plain",
+            "application",
+            "json",
+            "header",
+            "headers",
+            "body",
+            "status",
+            "code",
+            "http",
+            "https",
+            "url",
+            "uri",
+            "path",
+            "method",
+            "request",
+            "response",
+            "error",
+            "message",
+            "data",
+            "result",
+            "summary",
+            "output",
+            "stdout",
+            "stderr",
+            "exit",
+            "timeout",
+            "none",
+            "true",
+            "false",
+            "null",
+            "unknown",
+            "default",
+            "value",
+            "name",
+            "item",
+            "list",
+            "dict",
+            "info",
+            "debug",
+            "warn",
+            "warning",
+            "step",
+            "round",
+            "slice",
+            "tool",
+            "call",
+            "calls",
+            "http_route",
         }
     )
     _RAG_IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b")
@@ -1165,6 +1298,62 @@ class SolverLoop:
                 break
         return query, exclude_terms
 
+    @classmethod
+    def extract_verified_stack_fingerprints(
+        cls,
+        challenge: ChallengeSpec,
+        state: ChallengeCheckpoint,
+        recent_outputs: list[str] | None = None,
+    ) -> list[str]:
+        """Extract concrete product/framework/CVE/stack tokens for strict advisory gating."""
+        sources: list[str] = []
+        if challenge.title:
+            sources.append(challenge.title)
+        if challenge.description:
+            sources.append(challenge.description.strip()[:500])
+        for tag in challenge.tags[:6]:
+            if tag and tag.lower() != "unknown":
+                sources.append(str(tag))
+        for f in state.blackboard.verified_only()[-12:]:
+            if f.statement:
+                sources.append(f.statement[:200])
+            if f.evidence:
+                sources.append(f.evidence[:160])
+        for node in list(state.blackboard.attack_surface.values())[:12]:
+            if node.status != "dead":
+                sources.append(f"{node.target} {node.notes[:120]}")
+        for snippet in (recent_outputs or [])[-6:]:
+            if snippet and not cls._is_docs_noise_snippet(snippet):
+                sources.append(snippet[:320])
+
+        fp_tokens: list[str] = []
+        seen: set[str] = set()
+        header_val_re = re.compile(
+            r"(?i)\b(?:server|x-powered-by|x-generator|x-framework|x-aspnet-version|via)\s*:\s*([^\r\n;]{2,64})"
+        )
+        for blob in sources:
+            sanitized = re.sub(r"https?://[^/\s]+", " ", blob)
+            sanitized = cls._RAG_IP_RE.sub(" ", sanitized)
+            sanitized = cls._RAG_HEX_RE.sub(" ", sanitized)
+            # Prioritize explicit header product signatures first
+            for hm in header_val_re.finditer(sanitized):
+                for sub in re.findall(r"[A-Za-z][A-Za-z0-9_.-]{1,28}", hm.group(1)):
+                    tok = sub.strip("._-").lower()
+                    if len(tok) >= 2 and tok not in cls._RAG_STOPWORDS and tok not in seen:
+                        seen.add(tok)
+                        fp_tokens.append(tok)
+            for m in cls._RAG_TOKEN_RE.findall(sanitized):
+                tok = m.strip("._-").lower()
+                if len(tok) < 2 or tok in cls._RAG_STOPWORDS or tok in seen:
+                    continue
+                if re.fullmatch(r"\d+", tok):
+                    continue
+                seen.add(tok)
+                fp_tokens.append(tok)
+                if len(fp_tokens) >= 32:
+                    return fp_tokens
+        return fp_tokens
+
     async def _run_auto_rag(
         self,
         *,
@@ -1197,6 +1386,9 @@ class SolverLoop:
         already_keys = set(state.injected_rag_doc_ids)
         already_bare = {k for k in already_keys if "#" not in k}
         fetch_limit = min(16, max_hits + len(already_keys) + 4)
+        verified_stack = self.extract_verified_stack_fingerprints(
+            challenge, state, recent_outputs=recent_outputs
+        )
 
         search_kwargs: dict[str, Any] = {
             "corpus_version": self.settings.corpus_version,
@@ -1214,6 +1406,12 @@ class SolverLoop:
                 search_kwargs["category"] = challenge.category
             if "exclude_challenge_id" in sig_params and challenge.challenge_id:
                 search_kwargs["exclude_challenge_id"] = challenge.challenge_id
+            if "verified_stack" in sig_params:
+                search_kwargs["verified_stack"] = verified_stack or None
+            if "strict_advisory_gate" in sig_params:
+                search_kwargs["strict_advisory_gate"] = True
+            if "exclude_doc_spans" in sig_params and already_keys:
+                search_kwargs["exclude_doc_spans"] = sorted(already_keys)
         except Exception:
             pass
 
@@ -1466,6 +1664,285 @@ class SolverLoop:
             return [existing_messages[0], existing_messages[1], *fresh_messages[2:]]
         return fresh_messages
 
+    _VALID_CATEGORIES: frozenset[str] = frozenset(
+        (
+            "web",
+            "source_audit",
+            "binary_reverse",
+            "pentest_lateral_cloud",
+            "agent_vs_agent",
+            "simulated_social",
+            "crypto",
+            "unknown",
+        )
+    )
+
+    @staticmethod
+    def _extract_runtime_ports_for_router(
+        challenge: ChallengeSpec,
+        state: ChallengeCheckpoint,
+        instance: ChallengeInstance | None = None,
+    ) -> set[int]:
+        ports: set[int] = set()
+        urls = [
+            getattr(instance, "target_url", None) if instance is not None else None,
+            state.instance_target_url,
+            challenge.target_url,
+        ]
+        for u in urls:
+            if not u:
+                continue
+            m = re.search(r":(\d{1,5})(?:/|$)", str(u))
+            if m:
+                try:
+                    p = int(m.group(1))
+                    if 1 <= p <= 65535:
+                        ports.add(p)
+                except ValueError:
+                    pass
+        conn_sources = [
+            getattr(instance, "connection_info", None) if instance is not None else None,
+            state.instance_connection_info,
+            challenge.metadata.get("connection_info") if isinstance(challenge.metadata, dict) else None,
+        ]
+        for src in conn_sources:
+            if not isinstance(src, dict):
+                continue
+            for key in ("port", "ssh_port", "service_port"):
+                val = src.get(key)
+                if isinstance(val, int) and 1 <= val <= 65535:
+                    ports.add(val)
+            raw_ports = src.get("ports")
+            if isinstance(raw_ports, (list, tuple)):
+                for item in raw_ports:
+                    if isinstance(item, int) and 1 <= item <= 65535:
+                        ports.add(item)
+                    elif isinstance(item, str) and item.strip().isdigit():
+                        pv = int(item.strip())
+                        if 1 <= pv <= 65535:
+                            ports.add(pv)
+        return ports
+
+    async def _sync_effective_category(
+        self,
+        *,
+        challenge: ChallengeSpec,
+        state: ChallengeCheckpoint,
+        instance: ChallengeInstance | None = None,
+        on_category_refined: Callable[[str, str], None] | None = None,
+    ) -> ChallengeSpec:
+        """Single-source effective category sync before freezing messages[:2] and loading skills."""
+        prev_cat = str(challenge.category or "unknown").strip().lower()
+        eff_cat = prev_cat if prev_cat in self._VALID_CATEGORIES else "unknown"
+        source = "catalog"
+
+        get_eff_fn = getattr(self.adapter, "get_effective_category", None)
+        if callable(get_eff_fn):
+            try:
+                adapter_cat = str(get_eff_fn(challenge.challenge_id) or "").strip().lower()
+                if adapter_cat in self._VALID_CATEGORIES and adapter_cat != "unknown":
+                    eff_cat = adapter_cat
+                    source = "adapter_runtime"
+            except Exception:
+                pass
+
+        if source == "catalog" and instance is not None and isinstance(getattr(instance, "metadata", None), dict):
+            for mkey in ("inferred_category", "category"):
+                mcat = str(instance.metadata.get(mkey) or "").strip().lower()
+                if mcat in self._VALID_CATEGORIES and mcat != "unknown":
+                    eff_cat = mcat
+                    source = f"instance_metadata:{mkey}"
+                    break
+
+        if eff_cat == "unknown" and state.effective_category in self._VALID_CATEGORIES and state.effective_category != "unknown":
+            eff_cat = state.effective_category
+            source = "checkpoint"
+
+        if eff_cat == "unknown":
+            runtime_ports = self._extract_runtime_ports_for_router(challenge, state, instance)
+            probe_url = (
+                (getattr(instance, "target_url", None) if instance is not None else None)
+                or state.instance_target_url
+                or challenge.target_url
+            )
+            probe_chal = challenge.model_copy(update={"target_url": probe_url}) if probe_url != challenge.target_url else challenge
+            stage0_cat = "unknown"
+            stage0_reason = ""
+            try:
+                if probe_url:
+                    http_tool = self.registry.get("http_client")
+                    transport = getattr(http_tool, "_transport", None)
+                    stage0_cat, stage0_reason = await probe_and_classify_stage0(
+                        challenge=probe_chal,
+                        target_url=probe_url,
+                        connection_info=state.instance_connection_info or None,
+                        transport=transport,
+                        timeout_sec=3.0,
+                    )
+                else:
+                    stage0_cat, stage0_reason = classify_challenge_stage0(
+                        challenge=probe_chal,
+                        connection_info=state.instance_connection_info or None,
+                        ports=sorted(runtime_ports),
+                    )
+            except Exception:
+                stage0_cat, stage0_reason = classify_challenge_stage0(
+                    challenge=probe_chal,
+                    connection_info=state.instance_connection_info or None,
+                    ports=sorted(runtime_ports),
+                )
+            if stage0_cat in self._VALID_CATEGORIES and stage0_cat != "unknown":
+                eff_cat = stage0_cat
+                source = f"stage0:{stage0_reason}"
+
+        if eff_cat != challenge.category:
+            challenge = challenge.model_copy(update={"category": eff_cat})  # type: ignore[arg-type]
+        state.effective_category = eff_cat
+        state.blackboard.category = eff_cat
+        self._ctx.category = eff_cat
+        if on_category_refined is not None and eff_cat and eff_cat != "unknown":
+            try:
+                on_category_refined(challenge.challenge_id, eff_cat)
+            except Exception:
+                pass
+        if eff_cat != prev_cat:
+            self.logger.log_event(
+                "effective_category_synced",
+                challenge_id=challenge.challenge_id,
+                data={"old_category": prev_cat, "new_category": eff_cat, "source": source},
+            )
+        return challenge
+
+    def _apply_stall_coach_payload(
+        self,
+        *,
+        raw_guidance: str,
+        state: ChallengeCheckpoint,
+        recent_outputs: list[str] | None = None,
+    ) -> tuple[str, bool, str, dict[str, Any]]:
+        """Parse structured Stall Coach JSON (with seamless plain-text fallback) and mark evidence-backed STALE paths."""
+        clean_raw = (raw_guidance or "").strip()
+        if not clean_raw:
+            return "", False, "", {"structured": False, "stale_marked": 0, "next_added": 0}
+        parsed = _extract_json_dict(clean_raw)
+        coach_keys = (
+            "stale_paths",
+            "anti_overgeneralization_note",
+            "next_hypotheses",
+            "escalate_pro_takeover",
+            "escalation_reason",
+        )
+        if not isinstance(parsed, dict) or not any(k in parsed for k in coach_keys):
+            return clean_raw[:1200], False, "", {"structured": False, "stale_marked": 0, "next_added": 0}
+
+        evidence_corpus_parts: list[str] = []
+        for f in state.blackboard.verified_only():
+            evidence_corpus_parts.append(f.statement)
+            if f.evidence:
+                evidence_corpus_parts.append(f.evidence)
+        for node in state.blackboard.attack_surface.values():
+            evidence_corpus_parts.append(f"{node.node_id} {node.target} {node.notes}")
+        for dead in state.blackboard.ruled_out:
+            evidence_corpus_parts.append(f"{dead.item} {dead.reason}")
+        for snip in (recent_outputs or [])[-8:]:
+            if snip:
+                evidence_corpus_parts.append(snip[:300])
+        evidence_corpus = "\n".join(evidence_corpus_parts).lower()
+
+        stale_marked = 0
+        stale_notes: list[str] = []
+        raw_stale = parsed.get("stale_paths")
+        if isinstance(raw_stale, list):
+            for entry in raw_stale[:8]:
+                if isinstance(entry, dict):
+                    hid_ref = str(entry.get("hypothesis_id") or entry.get("id") or "").strip()
+                    path_ref = str(entry.get("path") or entry.get("statement") or "").strip()
+                    reason = str(entry.get("reason") or "连续无进展，已由督导标记过时").strip()
+                    ev_str = str(entry.get("evidence") or "").strip()
+                elif isinstance(entry, str):
+                    hid_ref = entry.strip()
+                    path_ref = entry.strip()
+                    reason = "连续无进展，已由督导标记过时"
+                    ev_str = ""
+                else:
+                    continue
+
+                matched_hyp = None
+                for h in state.blackboard.active_hypotheses:
+                    if h.status != "active":
+                        continue
+                    if hid_ref and h.hypothesis_id.lower() == hid_ref.lower():
+                        matched_hyp = h
+                        break
+                    if path_ref and (path_ref.lower() in h.statement.lower() or h.statement.lower() in path_ref.lower()):
+                        matched_hyp = h
+                        break
+                if matched_hyp is None:
+                    continue
+
+                # Strict evidence gate: require explicit observed evidence or corpus overlap before marking STALE
+                ev_ok = False
+                if ev_str and (ev_str.lower() in evidence_corpus or len(ev_str) >= 6):
+                    ev_ok = True
+                elif evidence_corpus:
+                    tokens = [t for t in re.findall(r"[A-Za-z0-9_./-]{4,}", f"{path_ref} {matched_hyp.statement}") if len(t) >= 4]
+                    if any(tok.lower() in evidence_corpus for tok in tokens[:8]):
+                        ev_ok = True
+                if not ev_ok:
+                    continue
+
+                if state.blackboard.mark_hypothesis_stale(
+                    matched_hyp.hypothesis_id,
+                    reason=f"{reason}" + (f" ({ev_str[:80]})" if ev_str else ""),
+                    step=state.global_step,
+                ):
+                    stale_marked += 1
+                    stale_notes.append(f"{matched_hyp.hypothesis_id}: {reason[:80]}")
+
+        next_added = 0
+        next_lines: list[str] = []
+        raw_next = parsed.get("next_hypotheses")
+        if isinstance(raw_next, list):
+            for item in raw_next[:5]:
+                if isinstance(item, dict):
+                    stmt = str(item.get("statement") or item.get("hypothesis") or "").strip()
+                    plan = str(item.get("action_plan") or item.get("next_action") or "").strip()
+                elif isinstance(item, str):
+                    stmt = item.strip()
+                    plan = ""
+                else:
+                    continue
+                if stmt:
+                    added = state.blackboard.add_hypothesis(
+                        stmt[:240],
+                        related_target=(plan[:240] or None),
+                    )
+                    if added:
+                        hid_new = state.blackboard.active_hypotheses[-1].hypothesis_id
+                        next_added += 1
+                        next_lines.append(f"- [{hid_new}] {stmt[:140]}" + (f" -> {plan[:120]}" if plan else ""))
+
+        anti_note = str(parsed.get("anti_overgeneralization_note") or "").strip()
+        escalate_pro = bool(parsed.get("escalate_pro_takeover", False))
+        esc_reason = str(parsed.get("escalation_reason") or "").strip()
+
+        parts: list[str] = []
+        if anti_note:
+            parts.append(f"- 反过拟合提醒: {anti_note[:300]}")
+        if stale_notes:
+            parts.append("- 已标 STALE 路径: " + "; ".join(stale_notes[:4]))
+        if next_lines:
+            parts.append("- 推荐新假设:\n" + "\n".join(next_lines[:4]))
+        if escalate_pro:
+            parts.append(f"- 升级建议: 触发有界 Pro Takeover ({esc_reason[:160] or '停滞破局'})")
+        formatted = "\n".join(parts).strip() or clean_raw[:1200]
+        return (
+            formatted[:1200],
+            escalate_pro,
+            esc_reason[:200],
+            {"structured": True, "stale_marked": stale_marked, "next_added": next_added},
+        )
+
     def _build_fresh_epoch_messages(
         self,
         challenge: ChallengeSpec,
@@ -1595,6 +2072,7 @@ class SolverLoop:
         has_uncovered_coverage: Callable[[], bool] | None = None,
         schedule_mode: Literal["multi_slot_coverage", "single_challenge_stream"] | None = None,
         on_lifecycle_event: Callable[[str, bool], None] | None = None,
+        on_category_refined: Callable[[str, str], None] | None = None,
     ) -> SolveOutcome:
         """Run or resume solving a single challenge via Cairn DAG or legacy ReAct."""
         loaded: ChallengeCheckpoint | None = self.checkpoints.load_challenge_state(
@@ -1673,8 +2151,10 @@ class SolverLoop:
             )
 
         started_now = False
+        started_instance: ChallengeInstance | None = None
         if not state.instance_started:
             instance: ChallengeInstance = await self.adapter.start_challenge(challenge.challenge_id)
+            started_instance = instance
             started_now = True
             if on_lifecycle_event is not None:
                 on_lifecycle_event("started_confirmed", True)
@@ -1752,6 +2232,14 @@ class SolverLoop:
                 except Exception:
                     pass
 
+        # P1-2: Single-source effective category sync (before freezing messages[:2] & loading skills)
+        challenge = await self._sync_effective_category(
+            challenge=challenge,
+            state=state,
+            instance=started_instance,
+            on_category_refined=on_category_refined,
+        )
+
         scope_str = f"{challenge.challenge_id}::gen={state.instance_generation}"
         scope_key = f"{self.budget.run_clock.run_id}:{challenge.challenge_id}:g{state.instance_generation}"
         scripts_dir_active = self.settings.ensure_challenge_workspace(challenge.challenge_id)
@@ -1763,6 +2251,7 @@ class SolverLoop:
             self.adapter,
             logger=self.logger,
             challenge_id=challenge.challenge_id,
+            category=str(challenge.category or ""),
             blackboard=state.blackboard,
             effective_step_limit=eff_step_limit,
             scripts_dir=scripts_dir_active,
@@ -2756,7 +3245,7 @@ class SolverLoop:
                 challenge_id=challenge.challenge_id,
                 model=resp.model,
                 tier=used_tier,
-                usage={"cost_usd": call_cost if resp.usage_known else None},
+                usage=build_usage_log_payload(resp, call_cost),
                 data={
                     "grace_round": state.budget_grace_wrapup_used,
                     "grace_cap": grace_cap,
@@ -3105,7 +3594,7 @@ class SolverLoop:
                         challenge_id=challenge.challenge_id,
                         model=wrap_resp.model,
                         tier=tier,
-                        usage={"cost_usd": w_cost if wrap_resp.usage_known else None},
+                        usage=build_usage_log_payload(wrap_resp, w_cost),
                         data={"global_step": state.global_step, "tools": [tc.name for tc in wrap_resp.tool_calls]},
                     )
                     ctx.blackboard_progressed = False
@@ -3523,12 +4012,15 @@ class SolverLoop:
         challenge = self._bind_tools_in_scope(challenge, state)
         scripts_dir_path = self.settings.ensure_challenge_workspace(challenge.challenge_id)
         ctx.challenge_id = challenge.challenge_id
+        ctx.category = str(challenge.category or "")
         ctx.blackboard = state.blackboard
         ctx.scripts_dir = scripts_dir_path
         ctx.solved_result = None
         self._ctx.challenge_id = challenge.challenge_id
+        self._ctx.category = str(challenge.category or "")
         self._ctx.blackboard = state.blackboard
         self._ctx.scripts_dir = scripts_dir_path
+        target_health = get_target_health_monitor(challenge.challenge_id)
 
         steps_executed = 0
         tool_calls_in_slice = 0
@@ -3901,7 +4393,10 @@ class SolverLoop:
                 state.pro_takeover_used == 0
                 or (state.global_step - state.pro_takeover_last_step) >= pro_cooldown_steps
             )
-            pro_points_ok = challenge.points >= int(self.settings.budget.pro_takeover_min_points)
+            pro_points_ok = (
+                effective_schedule_mode == "single_challenge_stream"
+                or challenge.points >= int(self.settings.budget.pro_takeover_min_points)
+            )
             if not (state.pro_takeover_used < eff_takeover_max and pro_cooldown_ok and pro_points_ok):
                 return None, False
 
@@ -4468,13 +4963,19 @@ class SolverLoop:
                     state.first_unreachable_step = -1
                     state.last_unreachable_step = -1
                     consecutive_conn_errors = 0
+                    target_health.record_outcome(status_code=200, ok=True)
                 elif reach_status == "unreachable":
                     consecutive_conn_errors += 1
+                    target_health.record_outcome(error=str(result.error or result.summary[:80]), ok=False)
                     if state.target_ever_reachable:
                         state.consecutive_target_unreachable += 1
                         if state.first_unreachable_step < 0:
                             state.first_unreachable_step = state.global_step
                         state.last_unreachable_step = state.global_step
+                elif tc.name in ("http_client", "batch_probe", "browser_inspect", "agent_prober"):
+                    st_m = re.search(r"\bHTTP\s+(\d{3})\b|\bstatus[=:\s]+(\d{3})\b", result.summary or "", re.IGNORECASE)
+                    st_code = int(st_m.group(1) or st_m.group(2)) if st_m else None
+                    target_health.record_outcome(status_code=st_code, error=result.error, ok=result.ok)
                 # P0-3 / P0-6: Exclude meta/control tools from recent_tool_outputs
                 if tc.name not in _RECENT_OUTPUT_EXCLUDED_TOOLS and result.summary:
                     recent_tool_outputs.append(result.summary[:400])
@@ -4507,6 +5008,11 @@ class SolverLoop:
                         f"| 剩余时间: {rem_sec_c}s | 已验证Facts: {len(state.blackboard.verified_only())} "
                         f"| 已得Flag: {correct_flags_disp}/{total_flags_disp}]"
                     )
+                    if target_health.is_degraded():
+                        content += (
+                            f"\n[TargetHealth: degraded | backoff={target_health.backoff_sec():.1f}s "
+                            f"| subagent_conc={target_health.allowed_subagent_concurrency()}]"
+                        )
                     if injected_msg:
                         content += f"\n[Human Guidance]: {injected_msg}"
                 state.messages.append({"role": "tool", "tool_call_id": tc.id, "content": content})
@@ -4614,7 +5120,19 @@ class SolverLoop:
                 recent_tool_calls.clear()
 
             sup_thresh = max(3, int(self.settings.budget.continuous_stagnant_supervisor_steps))
-            sup_max = max(0, int(self.settings.budget.continuous_max_supervisor_reviews))
+            if effective_schedule_mode == "single_challenge_stream":
+                sup_max = max(
+                    0,
+                    int(
+                        getattr(
+                            self.settings.budget,
+                            "continuous_max_supervisor_reviews_stream",
+                            4,
+                        )
+                    ),
+                )
+            else:
+                sup_max = max(0, int(self.settings.budget.continuous_max_supervisor_reviews))
 
             # If a full stagnant interval elapsed after a prior supervisor when sup_thresh < grace_steps, settle prior review
             if pending_supervisor_eval and stagnant_steps_in_slice >= sup_thresh:
@@ -4720,18 +5238,26 @@ class SolverLoop:
                         temperature=0.2,
                         record_payload=False,
                     )
-                    guidance = (sup_resp.content or "").strip()[:1200]
+                    raw_guidance = (sup_resp.content or "").strip()
+                    guidance, coach_escalate_pro, coach_esc_reason, coach_meta = self._apply_stall_coach_payload(
+                        raw_guidance=raw_guidance,
+                        state=state,
+                        recent_outputs=recent_tool_outputs,
+                    )
                     self.logger.log_event(
                         "continuous_supervisor_review",
                         challenge_id=challenge.challenge_id,
                         model=sup_resp.model,
                         tier=actual_sup_tier,
-                        usage={"cost_usd": sup_cost if sup_resp.usage_known else None},
+                        usage=build_usage_log_payload(sup_resp, sup_cost),
                         data={
                             "review_index": next_review_idx,
                             "global_step": state.global_step,
                             "guidance_preview": guidance[:160],
                             "valid_guidance": bool(guidance),
+                            "structured_coach": bool(coach_meta.get("structured")),
+                            "stale_marked": int(coach_meta.get("stale_marked", 0)),
+                            "escalate_pro_takeover": bool(coach_escalate_pro),
                         },
                     )
                     if guidance:
@@ -4750,6 +5276,15 @@ class SolverLoop:
                                 "content": f"[状态督导破局指令 #{supervisor_reviews_this_slice}]\n{guidance}",
                             }
                         )
+                        if coach_escalate_pro:
+                            tk_outcome_sc, tk_prog_sc = await _try_continuous_pro_takeover(
+                                f"supervisor_escalation:{(coach_esc_reason or 'stall_coach')[:80]}"
+                            )
+                            if tk_outcome_sc is not None:
+                                return tk_outcome_sc
+                            if tk_prog_sc:
+                                self._save_checkpoint(state)
+                                continue
                     else:
                         supervisor_consecutive_failures += 1
                 except asyncio.CancelledError:
@@ -4791,6 +5326,7 @@ class SolverLoop:
         effective_schedule_mode = schedule_mode or self.settings.budget.schedule_mode
         challenge = self._bind_tools_in_scope(challenge, state)
         ctx.challenge_id = challenge.challenge_id
+        ctx.category = str(challenge.category or "")
         ctx.blackboard = state.blackboard
         ctx.solved_result = None
         self._ctx.challenge_id = challenge.challenge_id
@@ -5523,6 +6059,7 @@ class SolverLoop:
                     and state.global_step >= self.settings.budget.pro_takeover_min_global_step
                 )
                 or macro_stage in ("revisit", "closing")
+                or (effective_schedule_mode == "single_challenge_stream" and state.cairn_round >= 2)
                 or (is_small_suite and (state.stagnant_rounds >= 2 or force_pro_takeover_next))
                 or initial_force_pro_takeover
             )
@@ -5557,8 +6094,14 @@ class SolverLoop:
                 and (
                     (
                         state.cairn_round >= 2
-                        and macro_stage in ("revisit", "closing")
-                        and challenge.points >= self.settings.budget.pro_takeover_min_points
+                        and (
+                            macro_stage in ("revisit", "closing")
+                            or effective_schedule_mode == "single_challenge_stream"
+                        )
+                        and (
+                            effective_schedule_mode == "single_challenge_stream"
+                            or challenge.points >= self.settings.budget.pro_takeover_min_points
+                        )
                         and len(state.blackboard.verified_only()) > 0
                         and state.stagnant_rounds >= self.settings.budget.pro_takeover_stagnant_trigger
                     )
@@ -6298,6 +6841,7 @@ class SolverLoop:
             )
 
         ctx.challenge_id = challenge.challenge_id
+        ctx.category = str(challenge.category or "")
         ctx.blackboard = state.blackboard
         ctx.solved_result = None
         self._ctx.challenge_id = challenge.challenge_id

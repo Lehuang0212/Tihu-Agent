@@ -150,6 +150,70 @@ class BatchProbeTool(BaseTool):
         self._transport = transport
         self._http_tool = http_tool
         self._scoped_base_urls: dict[str, str] = {}
+        # Optional TargetHealthMonitor binding (duck typing; unset = behaviour unchanged).
+        self._target_health: Any = None
+        self._throttle_until: float = 0.0
+        self._next_fuzz_concurrency: int | None = None
+
+    def bind_target_health(self, monitor: Any | None) -> None:
+        """Optionally mount a TargetHealthMonitor-like object (hasattr duck typing)."""
+        self._target_health = monitor
+
+    def _record_target_health(
+        self,
+        *,
+        ok: bool,
+        status_code: int | None = None,
+        error: str | None = None,
+    ) -> None:
+        """Record probe outcome into the mounted monitor; silently skip when unsupported."""
+        monitor = getattr(self, "_target_health", None)
+        if monitor is None:
+            return
+        record = getattr(monitor, "record_outcome", None)
+        if not callable(record):
+            return
+        try:
+            record(ok=ok, status_code=status_code, error=error)
+        except Exception:
+            pass
+
+    def _is_target_degraded(self) -> bool:
+        monitor = getattr(self, "_target_health", None)
+        degraded = getattr(monitor, "is_degraded", None)
+        if callable(degraded):
+            try:
+                return bool(degraded())
+            except Exception:
+                return False
+        return False
+
+    def _suggested_backoff_sec(self) -> float:
+        monitor = getattr(self, "_target_health", None)
+        backoff = getattr(monitor, "backoff_sec", None)
+        value = 0.0
+        if callable(backoff):
+            try:
+                value = float(backoff())
+            except Exception:
+                value = 0.0
+        if value <= 0:
+            value = 8.0
+        return max(8.0, min(10.0, value))
+
+    @staticmethod
+    def _is_transient_probe_failure(record: dict[str, Any]) -> bool:
+        status = int(record.get("status") or 0)
+        if status in (502, 503, 504, 429):
+            return True
+        err = str(record.get("error") or "").strip()
+        if not err:
+            return False
+        low = err.lower()
+        return any(
+            m in low
+            for m in ("connecterror", "connecttimeout", "readtimeout", "timeoutexception", "timeout", "protocolerror")
+        )
 
     def set_default_base_url(self, base_url: str | None, scope: str | None = None) -> None:
         target = scope or get_active_tool_scope()
@@ -269,6 +333,17 @@ class BatchProbeTool(BaseTool):
             )
 
         burst = max(2, min(int(kwargs.get("burst") or 15), _MAX_PAYLOADS))
+        if self._is_target_degraded():
+            # Overload gate: zero HTTP while the target health monitor is degraded.
+            return ToolResult(
+                ok=False,
+                summary=(
+                    "[status=target_throttled] [诊断] 目标健康监控处于 degraded（近窗 5xx/429/网络错误占比过高），"
+                    "race_burst 已直接拒绝并发冲击（本次 0 个 HTTP 请求）。"
+                    "请先退避 8-10 秒并用 http_client 单请求确认服务恢复（HTTP 200）后再重试竞态。"
+                ),
+                error="target_throttled",
+            )
         return await self._run_race(
             url=url,
             method=method,
@@ -305,9 +380,22 @@ class BatchProbeTool(BaseTool):
         total_timeout: float,
         log_dir: Path | None,
     ) -> ToolResult:
-        sem = asyncio.Semaphore(concurrency)
         records: list[dict[str, Any]] = []
         t0 = time.monotonic()
+
+        # Overload self-protection (independent of any mounted monitor):
+        # after an abort we back off before issuing any further HTTP and keep concurrency at 1.
+        now_mono = time.monotonic()
+        if now_mono < self._throttle_until:
+            await asyncio.sleep(min(self._throttle_until - now_mono, 10.0))
+        if self._next_fuzz_concurrency is not None:
+            concurrency = min(concurrency, self._next_fuzz_concurrency)
+        if self._is_target_degraded():
+            concurrency = 1  # degraded target: never fan out
+        sem = asyncio.Semaphore(max(1, concurrency))
+        consecutive_failures = 0
+        aborted_overload = False
+        abort_state = {"on": False}
 
         async def _probe_one(client: httpx.AsyncClient, idx: int, payload: str) -> dict[str, Any]:
             if "{FUZZ}" in url:
@@ -360,6 +448,19 @@ class BatchProbeTool(BaseTool):
                 req_kwargs["content"] = req_data if isinstance(req_data, (str, bytes)) else str(req_data)
 
             async with sem:
+                if abort_state["on"]:
+                    return {
+                        "idx": idx,
+                        "payload": payload,
+                        "status": 0,
+                        "length": 0,
+                        "location": "",
+                        "hint": "skipped_throttled",
+                        "snippet": "(skipped: target throttled)",
+                        "body_full": "",
+                        "flags": [],
+                        "error": "SkippedTargetThrottled",
+                    }
                 try:
                     resp = await client.request(method, req_url, **req_kwargs)
                     body_txt = resp.content[:131072].decode(resp.encoding or "utf-8", errors="replace")
@@ -405,7 +506,21 @@ class BatchProbeTool(BaseTool):
             tasks = [asyncio.create_task(_probe_one(client, i, p)) for i, p in enumerate(payloads)]
             try:
                 for fut in asyncio.as_completed(tasks, timeout=total_timeout):
-                    records.append(await fut)
+                    rec = await fut
+                    if rec.get("error") != "SkippedTargetThrottled":
+                        records.append(rec)
+                        transient = self._is_transient_probe_failure(rec)
+                        self._record_target_health(
+                            ok=not transient,
+                            status_code=int(rec.get("status") or 0) or None,
+                            error=str(rec.get("error") or "") or None,
+                        )
+                        consecutive_failures = consecutive_failures + 1 if transient else 0
+                        if consecutive_failures >= 4:
+                            # >=4 consecutive 502/503/504/429/ConnectError/Timeout: stop fanning out.
+                            aborted_overload = True
+                            abort_state["on"] = True
+                            break
             except asyncio.TimeoutError:
                 timed_out = True
             finally:
@@ -420,6 +535,13 @@ class BatchProbeTool(BaseTool):
                 summary=f"batch_probe fuzz_payloads timed out after {total_timeout:.1f}s (partial: 0/{len(payloads)}).",
                 error="timeout",
             )
+
+        if aborted_overload:
+            backoff_sec = self._suggested_backoff_sec()
+            self._throttle_until = time.monotonic() + backoff_sec
+            self._next_fuzz_concurrency = 1
+        else:
+            self._throttle_until = 0.0
 
         records.sort(key=lambda r: int(r["idx"]))
         elapsed = round(time.monotonic() - t0, 3)
@@ -481,6 +603,33 @@ class BatchProbeTool(BaseTool):
             summary_lines.append(
                 f"[诊断] {len(err_records)}/{len(records)} 个请求网络级失败（{err_records[0]['error']}）："
                 "若为 ConnectionRefused/ConnectError，先 nmap -sV -Pn 确认端口再重试。"
+            )
+        if aborted_overload:
+            summary_lines.append(
+                f"[status=target_throttled] [诊断] 连续 ≥4 次 502/503/504/429/ConnectError/Timeout（目标过载/重启中），"
+                f"已提前中止剩余载荷（完成 {len(records)}/{len(payloads)}）并将并发降为 1；"
+                f"退避约 {backoff_sec:.0f}s（502 重启退避 8-10 秒）后再用 http_client 单请求确认服务恢复，勿继续打满。"
+            )
+        # Repeated identical client-error responses: stop blind fuzzing, do deterministic recon first.
+        max_repeat_client_err = 0
+        repeat_client_err_status = 0
+        run_status = 0
+        run_len = 0
+        for r in records:
+            st = int(r["status"])
+            if st in (400, 403, 415, 422) and st == run_status:
+                run_len += 1
+            else:
+                run_status = st if st in (400, 403, 415, 422) else 0
+                run_len = 1 if st in (400, 403, 415, 422) else 0
+            if run_len > max_repeat_client_err:
+                max_repeat_client_err = run_len
+                repeat_client_err_status = st
+        if max_repeat_client_err >= 2:
+            summary_lines.append(
+                f"[诊断] 连续 {max_repeat_client_err} 次相同 HTTP {repeat_client_err_status}：暂停盲目 Fuzz，"
+                "先查前端 JS 与 OpenAPI 文档（/openapi.json、/swagger.json、/api-docs）或服务内置诊断端点，"
+                "确认参数名/Content-Type/鉴权格式后再继续；502 重启退避 8-10 秒。"
             )
         dominant = sorted_clusters[0] if sorted_clusters else None
         if dominant and len(dominant[1]) >= max(3, int(len(records) * 0.6)):
@@ -589,7 +738,14 @@ class BatchProbeTool(BaseTool):
             tasks = [asyncio.create_task(_fire(client, i)) for i in range(burst)]
             try:
                 for fut in asyncio.as_completed(tasks, timeout=total_timeout):
-                    results.append(await fut)
+                    rec = await fut
+                    results.append(rec)
+                    transient = self._is_transient_probe_failure(rec)
+                    self._record_target_health(
+                        ok=not transient,
+                        status_code=int(rec.get("status") or 0) or None,
+                        error=str(rec.get("error") or "") or None,
+                    )
             except asyncio.TimeoutError:
                 timed_out = True
             finally:

@@ -105,6 +105,23 @@ class LLMResponse(BaseModel):
     receipts: list[UsageReceipt] = Field(default_factory=list)
 
 
+def build_usage_log_payload(resp: LLMResponse, cost_usd: float | None = None) -> dict[str, Any]:
+    """Build consistent structured usage dict for TraceLogger without fabricating 0 tokens."""
+    usage_obj = getattr(resp, "usage", None)
+    input_known = bool(getattr(resp, "input_known", getattr(resp, "usage_known", False)))
+    output_known = bool(getattr(resp, "output_known", getattr(resp, "usage_known", False)))
+    cache_known = bool(getattr(resp, "cache_known", False))
+    usage_known = bool(getattr(resp, "usage_known", input_known and output_known))
+    return {
+        "prompt_tokens": usage_obj.prompt_tokens if (usage_obj is not None and input_known) else None,
+        "cached_tokens": usage_obj.cached_tokens if (usage_obj is not None and cache_known) else None,
+        "completion_tokens": usage_obj.completion_tokens if (usage_obj is not None and output_known) else None,
+        "usage_known": usage_known,
+        "cache_known": cache_known,
+        "cost_usd": cost_usd if usage_known else None,
+    }
+
+
 _CHINESE_LANGUAGE_DIRECTIVE = "【输出语言：精炼中文】"
 
 

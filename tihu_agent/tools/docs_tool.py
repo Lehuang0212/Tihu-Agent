@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from tihu_agent.evaluation.docs_index import PROJECT_ROOT, CategoryMode, search_docs
 from tihu_agent.tools.base import MAX_TOOL_SUMMARY_CHARS, BaseTool, ToolResult, truncate_output
@@ -45,7 +46,7 @@ class DocsSearchTool(BaseTool):
         *,
         project_root: Path | None = None,
         kb_dir: Path | None = None,
-        corpus_version: str = "v0.8.2",
+        corpus_version: str = "v0.9.0",
         enabled: bool = True,
         prebuilt_db_path: Path | None = None,
         evolution_db_dir: Path | None = None,
@@ -60,6 +61,39 @@ class DocsSearchTool(BaseTool):
         self.evolution_db_dir = Path(evolution_db_dir) if evolution_db_dir else None
         self.category = category
         self.exclude_challenge_id = exclude_challenge_id
+        # Optional runtime bindings (duck typing; unset = legacy behaviour unchanged)
+        self._challenge_getter: Callable[[], Any] | None = None
+        self._category_getter: Callable[[], Any] | None = None
+        self._search_supports: set[str] | None = None
+
+    def bind_challenge_getter(self, getter: Callable[[], Any] | None) -> None:
+        """Bind a per-challenge id getter used to auto-fill exclude_challenge_id when unset."""
+        self._challenge_getter = getter
+
+    def bind_category_getter(self, getter: Callable[[], Any] | None) -> None:
+        """Bind a per-challenge category getter used to auto-fill category when unset."""
+        self._category_getter = getter
+
+    def _search_supports_param(self, param: str) -> bool:
+        """Duck-type check whether the wrapped search_docs callable accepts `param`."""
+        if self._search_supports is None:
+            supported: set[str] = set()
+            try:
+                sig = inspect.signature(search_docs)
+                supported = {
+                    p.name
+                    for p in sig.parameters.values()
+                    if p.kind in (p.KEYWORD_ONLY, p.POSITIONAL_OR_KEYWORD)
+                }
+            except (TypeError, ValueError):
+                supported = {"category", "exclude_challenge_id"}
+            self._search_supports = supported
+        return param in self._search_supports
+
+    @staticmethod
+    def _clean_getter_value(value: Any) -> str | None:
+        text = str(value).strip() if value is not None else ""
+        return text or None
 
     async def execute(self, *, log_dir: Path | None = None, **kwargs: Any) -> ToolResult:
         query = str(kwargs.get("query", "")).strip()
@@ -78,33 +112,52 @@ class DocsSearchTool(BaseTool):
             else None
         )
         raw_category = kwargs.get("category")
+        if raw_category is None and self._category_getter is not None:
+            try:
+                raw_category = self._category_getter()
+            except Exception:
+                raw_category = None
         category = (
             str(raw_category).strip()
             if raw_category is not None and str(raw_category).strip()
             else self.category
         )
         raw_exclude_cid = kwargs.get("exclude_challenge_id")
+        if raw_exclude_cid is None and self._challenge_getter is not None:
+            try:
+                raw_exclude_cid = self._challenge_getter()
+            except Exception:
+                raw_exclude_cid = None
         exclude_challenge_id = (
             str(raw_exclude_cid).strip()
             if raw_exclude_cid is not None and str(raw_exclude_cid).strip()
             else self.exclude_challenge_id
         )
-        hits = await asyncio.to_thread(
-            search_docs,
-            query,
-            corpus_version=self.corpus_version,
-            limit=limit,
-            project_root=self.project_root,
-            kb_dir=self.kb_dir,
-            enabled=self.enabled,
-            mode=mode,
-            prebuilt_db_path=self.prebuilt_db_path,
-            evolution_db_dir=self.evolution_db_dir,
-            diversify_modes=True,
-            exclude_terms=exclude_terms,
-            category=category,
-            exclude_challenge_id=exclude_challenge_id,
-        )
+        search_kwargs: dict[str, Any] = {
+            "query": query,
+            "corpus_version": self.corpus_version,
+            "limit": limit,
+            "project_root": self.project_root,
+            "kb_dir": self.kb_dir,
+            "enabled": self.enabled,
+            "mode": mode,
+            "prebuilt_db_path": self.prebuilt_db_path,
+            "evolution_db_dir": self.evolution_db_dir,
+            "diversify_modes": True,
+            "exclude_terms": exclude_terms,
+            # Duck typing: silently omit params the wrapped callable does not accept.
+            **(
+                {"category": category}
+                if category is not None and self._search_supports_param("category")
+                else {}
+            ),
+            **(
+                {"exclude_challenge_id": exclude_challenge_id}
+                if exclude_challenge_id is not None and self._search_supports_param("exclude_challenge_id")
+                else {}
+            ),
+        }
+        hits = await asyncio.to_thread(search_docs, **search_kwargs)
         if not hits:
             return ToolResult(ok=True, summary=f"No KB/doc matches found for query: {query!r}")
 

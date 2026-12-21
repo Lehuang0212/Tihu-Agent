@@ -7,17 +7,27 @@ import contextvars
 import hashlib
 import json
 import re
+import secrets
 import time
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+import config.settings as _settings_mod
 from config.settings import Settings
 from tihu_agent.adapters.base import ChallengeSpec
 from tihu_agent.core.blackboard import shorten_evidence_ref
+import tihu_agent.core.budget as _budget_mod
 from tihu_agent.core.budget import BudgetTracker
-from tihu_agent.core.llm_router import _CHINESE_LANGUAGE_DIRECTIVE, LLMRouter, ModelTier, _extract_json_dict
+from tihu_agent.core.llm_router import (
+    _CHINESE_LANGUAGE_DIRECTIVE,
+    LLMRouter,
+    ModelTier,
+    _extract_json_dict,
+    build_usage_log_payload,
+)
+import tihu_agent.tools.base as _tools_base_mod
 from tihu_agent.tools.base import (
     MAX_TOOL_SUMMARY_CHARS,
     BaseTool,
@@ -29,6 +39,92 @@ from tihu_agent.tools.base import (
 )
 from tihu_agent.tools.context_tool import archive_overflow_messages
 from tihu_agent.utils.logger import TraceLogger
+
+_WORKER_SNIPPET_EXCLUDED_TOOLS: frozenset[str] = frozenset(
+    ("submit_observation", "query_ledger", "search_docs", "read_context", "update_blackboard", "submit_flag")
+)
+
+
+def _compute_multi_flag_multiplier(
+    budget_cfg: Any,
+    *,
+    total_flags: int = 1,
+    multi_flag_detected: bool = False,
+) -> float:
+    fn = getattr(_budget_mod, "compute_multi_flag_multiplier", None)
+    if callable(fn):
+        return float(
+            fn(
+                budget_cfg,
+                total_flags=total_flags,
+                multi_flag_detected=multi_flag_detected,
+            )
+        )
+    max_mult = float(getattr(budget_cfg, "multi_flag_max_multiplier", 6.0) or 6.0)
+    base_mult = float(getattr(budget_cfg, "multi_flag_step_multiplier", 3.0) or 3.0)
+    eff_total = max(1, int(total_flags or 1))
+    if eff_total > 1:
+        return float(min(max_mult, max(1.0, float(eff_total))))
+    if multi_flag_detected:
+        return float(min(max_mult, max(1.0, base_mult)))
+    return 1.0
+
+
+def _resolve_context_thresholds(settings: Settings, tier: ModelTier = "fast") -> dict[str, int]:
+    fn = getattr(_settings_mod, "resolve_context_thresholds", None)
+    if callable(fn):
+        raw = fn(settings, tier)
+        if isinstance(raw, dict):
+            return {
+                "archive_max_tokens": int(
+                    raw["archive_max_tokens"]
+                    if raw.get("archive_max_tokens") is not None
+                    else (
+                        raw["max_est_tokens"]
+                        if raw.get("max_est_tokens") is not None
+                        else getattr(settings.budget, "context_archive_max_tokens", 160000)
+                    )
+                ),
+                "low_watermark_tokens": int(
+                    raw["low_watermark_tokens"]
+                    if raw.get("low_watermark_tokens") is not None
+                    else (
+                        raw["archive_low_watermark_tokens"]
+                        if raw.get("archive_low_watermark_tokens") is not None
+                        else getattr(settings.budget, "context_archive_low_watermark_tokens", 100000)
+                    )
+                ),
+                "keep_recent_turns": int(
+                    raw["keep_recent_turns"]
+                    if raw.get("keep_recent_turns") is not None
+                    else (
+                        raw["archive_keep_recent_turns"]
+                        if raw.get("archive_keep_recent_turns") is not None
+                        else getattr(settings.budget, "context_archive_keep_recent_turns", 8)
+                    )
+                ),
+                "chap_token_threshold": int(
+                    raw["chap_token_threshold"]
+                    if raw.get("chap_token_threshold") is not None
+                    else getattr(settings.budget, "chap_token_threshold", 220000)
+                ),
+            }
+    return {
+        "archive_max_tokens": int(getattr(settings.budget, "context_archive_max_tokens", 160000) or 160000),
+        "low_watermark_tokens": int(
+            getattr(settings.budget, "context_archive_low_watermark_tokens", 100000) or 100000
+        ),
+        "keep_recent_turns": int(getattr(settings.budget, "context_archive_keep_recent_turns", 8) or 8),
+        "chap_token_threshold": int(getattr(settings.budget, "chap_token_threshold", 220000) or 220000),
+    }
+
+
+def _wrap_untrusted_tool_output(tool_name: str, text: str, *, nonce: str) -> str:
+    fn = getattr(_tools_base_mod, "wrap_untrusted_tool_output", None)
+    if callable(fn):
+        return str(fn(tool_name, text, nonce=nonce))
+    return text
+
 
 SUBAGENT_SYSTEM_PROMPT = (
     "You are a focused read-only verification and audit subagent of Tihu-Agent. "
@@ -97,6 +193,34 @@ class SubagentWorker:
             tobj = self.registry.get(tname)
             if hasattr(tobj, "bind_blackboard_getter") and callable(getattr(tobj, "bind_blackboard_getter")):
                 tobj.bind_blackboard_getter(getter)
+
+    def bind_challenge_getter(self, getter: Any) -> None:
+        """Forward active challenge_id getter to inner tools."""
+        for tname in self.registry.list_names():
+            tobj = self.registry.get(tname)
+            if hasattr(tobj, "bind_challenge_getter") and callable(getattr(tobj, "bind_challenge_getter")):
+                tobj.bind_challenge_getter(getter)
+
+    def bind_category_getter(self, getter: Any) -> None:
+        """Forward active effective category getter to inner tools."""
+        for tname in self.registry.list_names():
+            tobj = self.registry.get(tname)
+            if hasattr(tobj, "bind_category_getter") and callable(getattr(tobj, "bind_category_getter")):
+                tobj.bind_category_getter(getter)
+
+    def bind_cwd_getter(self, getter: Any) -> None:
+        """Forward per-challenge working directory getter to inner tools."""
+        for tname in self.registry.list_names():
+            tobj = self.registry.get(tname)
+            if hasattr(tobj, "bind_cwd_getter") and callable(getattr(tobj, "bind_cwd_getter")):
+                tobj.bind_cwd_getter(getter)
+
+    def bind_target_health(self, monitor: Any) -> None:
+        """Forward TargetHealthMonitor (or scoped proxy) to inner tools."""
+        for tname in self.registry.list_names():
+            tobj = self.registry.get(tname)
+            if hasattr(tobj, "bind_target_health") and callable(getattr(tobj, "bind_target_health")):
+                tobj.bind_target_health(monitor)
 
     async def run_task(
         self,
@@ -360,6 +484,10 @@ class SubagentTool(BaseTool):
 
     def bind_challenge_getter(self, getter: Any) -> None:
         self._challenge_id_getter = getter
+        self.worker.bind_challenge_getter(getter)
+
+    def bind_category_getter(self, getter: Any) -> None:
+        self.worker.bind_category_getter(getter)
 
     def bind_step_limit_getter(self, getter: Any) -> None:
         self._step_limit_getter = getter
@@ -369,6 +497,12 @@ class SubagentTool(BaseTool):
 
     def bind_blackboard_getter(self, getter: Any) -> None:
         self.worker.bind_blackboard_getter(getter)
+
+    def bind_cwd_getter(self, getter: Any) -> None:
+        self.worker.bind_cwd_getter(getter)
+
+    def bind_target_health(self, monitor: Any) -> None:
+        self.worker.bind_target_health(monitor)
 
     def bind_challenge_scope(self, challenge_id: str, generation: int = 0) -> None:
         self.worker.bind_challenge_scope(challenge_id, generation)
@@ -623,11 +757,13 @@ class IntentWorker:
         tools: list[BaseTool],
         budget: BudgetTracker | None = None,
         logger: TraceLogger | None = None,
+        prompt_fence_nonce: str | None = None,
     ) -> None:
         self.settings = settings
         self.llm_router = llm_router
         self.budget = budget or BudgetTracker()
         self.logger = logger
+        self.prompt_fence_nonce: str = (prompt_fence_nonce or "").strip() or secrets.token_hex(16)
         self.system_prompt = _load_intent_worker_system_prompt(settings.prompts_dir)
         self.registry = ToolRegistry()
         for t in tools:
@@ -862,20 +998,40 @@ class IntentWorker:
                         final_ok = False
                         break
                     step_override = step_limit_override
-                    if step_override is None and blackboard is not None and getattr(blackboard, "discovered_flags", None):
+                    if step_override is None:
                         base_steps = (
-                            self.settings.budget.continuous_challenge_max_steps
+                            int(self.settings.budget.continuous_challenge_max_steps)
                             if self.settings.budget.solver_mode == "continuous"
-                            else self.settings.budget.challenge_max_steps
+                            else int(self.settings.budget.challenge_max_steps)
                         )
-                        step_override = int(
-                            round(
-                                base_steps
-                                * self.settings.budget.multi_flag_step_multiplier
+                        bb_total = max(
+                            int(challenge.total_flags or 1),
+                            int(getattr(blackboard, "effective_total_flags", 1) or 1)
+                            if blackboard is not None
+                            else 1,
+                        )
+                        bb_correct = (
+                            int(
+                                getattr(
+                                    blackboard,
+                                    "effective_correct_flags",
+                                    len(getattr(blackboard, "discovered_flags", []) or []),
+                                )
+                                or 0
                             )
+                            if blackboard is not None
+                            else 0
                         )
-                    elif step_override is None and self.settings.budget.solver_mode == "continuous":
-                        step_override = int(self.settings.budget.continuous_challenge_max_steps)
+                        mf_detected = bb_total > 1 or bb_correct > 0
+                        mult = _compute_multi_flag_multiplier(
+                            self.settings.budget,
+                            total_flags=bb_total,
+                            multi_flag_detected=mf_detected,
+                        )
+                        if mult > 1.0:
+                            step_override = int(round(base_steps * mult))
+                        elif self.settings.budget.solver_mode == "continuous":
+                            step_override = base_steps
                     can_go, _ = self.budget.can_continue_challenge(
                         challenge.challenge_id,
                         self.settings.budget,
@@ -887,12 +1043,15 @@ class IntentWorker:
                         break
 
                     steps_used = step
+                    ctx_thr = _resolve_context_thresholds(self.settings, "fast")
                     messages[:], _arch_id = archive_overflow_messages(
                         messages,
                         logs_dir=log_dir or self.settings.logs_dir,
                         scope_key=worker_scope,
                         challenge_id=challenge.challenge_id,
-                        low_watermark_tokens=23000,
+                        max_est_tokens=ctx_thr["archive_max_tokens"],
+                        low_watermark_tokens=ctx_thr["low_watermark_tokens"],
+                        keep_recent_turns=ctx_thr["keep_recent_turns"],
                     )
                     resp = await self.llm_router.chat(
                         tier="fast",
@@ -1000,7 +1159,7 @@ class IntentWorker:
                                 real_evidence_refs.append(f"log:{res.full_log_path}")
                             elif res.ok and tc.name != "search_docs":
                                 real_evidence_refs.append(f"tool:{tc.name}:{ticket.intent_id}:s{step}")
-                            if res.summary and not is_validation_err and tc.name != "search_docs":
+                            if res.summary and not is_validation_err and tc.name not in _WORKER_SNIPPET_EXCLUDED_TOOLS:
                                 tool_snippets.append(res.summary[:1500])
                             if not is_validation_err:
                                 sig_raw = f"{tc.name}:{res.ok}:{res.error or ''}:{res.summary[:240]}"
@@ -1010,10 +1169,12 @@ class IntentWorker:
                             step_had_err = True
                             step_err_sig = f"{tc.name}:{res.error or res.summary[:80]}"
 
-                        content = res.summary
+                        content = _wrap_untrusted_tool_output(
+                            tc.name, res.summary, nonce=self.prompt_fence_nonce
+                        )
                         if is_validation_err:
                             content += "\n[参数校验提示：此错误为工具入参格式问题，请修正 URL/参数重试，不代表目标死路]"
-                        if res.full_log_path and res.full_log_path not in content:
+                        if res.full_log_path and res.full_log_path not in res.summary:
                             content += f"\n[full_log_path={res.full_log_path}]"
                         if idx == len(resp.tool_calls) - 1:
                             rem_sec_w = (
@@ -1146,6 +1307,7 @@ class IntentWorker:
                                 challenge_id=challenge.challenge_id,
                                 model=wrap_resp.model,
                                 tier="fast",
+                                usage=build_usage_log_payload(wrap_resp, w_cost),
                                 data={
                                     "intent_id": ticket.intent_id,
                                     "round": cairn_round,

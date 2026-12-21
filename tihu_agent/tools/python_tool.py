@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
+import os
+import re
 import sys
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
@@ -23,6 +27,17 @@ from tihu_agent.tools.bash_tool import (
     detect_harness_introspection,
     is_blocked_harness_path,
 )
+
+
+def safe_challenge_dirname(challenge_id: str) -> str:
+    """Sanitize a challenge id into a per-challenge directory name (mirrors Settings convention)."""
+    raw = str(challenge_id or "default").strip()
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("._-")
+    if not safe or safe in (".", ".."):
+        safe = f"challenge_{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:8]}"
+    elif safe != raw and len(safe) > 64:
+        safe = f"{safe[:48]}_{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:8]}"
+    return safe
 
 
 class PythonTool(BaseTool):
@@ -55,6 +70,80 @@ class PythonTool(BaseTool):
         self.custom_scripts_dir = custom_scripts_dir
         self._scripts_dir_getter: Callable[[], Path | None] | None = scripts_dir_getter
         self._blackboard_getter: Callable[[], Any] | None = blackboard_getter
+        self._cwd_getter: Callable[[], Any] | None = None
+        self._challenge_getter: Callable[[], Any] | None = None
+
+    def bind_cwd_getter(self, getter: Callable[[], Any] | None) -> None:
+        """Bind a per-challenge CWD getter.
+
+        The getter may return: a Path/existing directory string (used verbatim), a bare
+        challenge id string (CWD becomes ``<anchor>/workspace_data/challenges/<safe_cid>``),
+        or None (fallback to default_cwd). Unbound = legacy behaviour unchanged.
+        """
+        self._cwd_getter = getter
+
+    def bind_challenge_getter(self, getter: Callable[[], Any] | None) -> None:
+        """Bind a per-challenge id getter (auto-bound by SolverLoop) for manifest metadata."""
+        self._challenge_getter = getter
+
+    def _resolve_challenge_id(self) -> str | None:
+        if self._challenge_getter is not None:
+            try:
+                return str(self._challenge_getter()).strip() or None
+            except Exception:
+                return None
+        return None
+
+    def _resolve_effective_cwd(self, raw_cwd: Any) -> tuple[Path | None, bool]:
+        """Return (effective_cwd, challenge_derived). Explicit cwd param always wins."""
+        if raw_cwd is not None and str(raw_cwd).strip():
+            return Path(str(raw_cwd)), False
+        if self._cwd_getter is not None:
+            try:
+                value = self._cwd_getter()
+            except Exception:
+                value = None
+            if value is not None:
+                text = str(value).strip()
+                if text:
+                    if isinstance(value, Path) or "/" in text or "\\" in text or ":" in text[:3]:
+                        return Path(text), True
+                    anchor = Path(self.default_cwd) if self.default_cwd else Path.cwd()
+                    derived = anchor / "workspace_data" / "challenges" / safe_challenge_dirname(text)
+                    return derived, True
+        return self.default_cwd, False
+
+    def _resolve_manifest_dir(self, effective_cwd: Path | None, challenge_derived: bool) -> Path | None:
+        """Return the per-challenge solve_scripts directory to scan into manifest.json."""
+        scripts_dir = self._resolve_scripts_dir()
+        if scripts_dir is not None:
+            return scripts_dir if scripts_dir.name == "solve_scripts" else scripts_dir / "solve_scripts"
+        if effective_cwd is not None and challenge_derived:
+            return effective_cwd / "solve_scripts"
+        return None
+
+    @staticmethod
+    def _update_solve_scripts_manifest(manifest_dir: Path | None, challenge_id: str | None) -> None:
+        """Atomically (temp + os.replace) write solve_scripts/manifest.json for *.py / *.sh scripts."""
+        if manifest_dir is None:
+            return
+        try:
+            manifest_dir.mkdir(parents=True, exist_ok=True)
+            entries = sorted(
+                p.name
+                for p in manifest_dir.iterdir()
+                if p.is_file() and p.suffix.lower() in (".py", ".sh")
+            )
+            payload = {
+                "challenge_id": challenge_id or "",
+                "updated_utc": datetime.now(timezone.utc).isoformat(),
+                "scripts": entries,
+            }
+            tmp_path = manifest_dir / f"manifest.json.{uuid4().hex}.tmp"
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp_path, manifest_dir / "manifest.json")
+        except OSError:
+            return
 
     def bind_scripts_dir_getter(self, getter: Callable[[], Path | None] | None) -> None:
         """Bind a per-challenge solve_scripts directory getter (used by SolverLoop/SubagentWorker)."""
@@ -128,7 +217,12 @@ class PythonTool(BaseTool):
         cli_args = [str(a) for a in raw_args] if isinstance(raw_args, list) else []
         save_name = kwargs.get("save_name")
         raw_cwd = kwargs.get("cwd")
-        effective_cwd = raw_cwd or self.default_cwd
+        effective_cwd, challenge_derived = self._resolve_effective_cwd(raw_cwd)
+        if challenge_derived and effective_cwd is not None:
+            try:
+                effective_cwd.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
 
         if raw_cwd is not None and str(raw_cwd).strip():
             if is_blocked_harness_path(str(raw_cwd), base_dir=self.default_cwd, allow_tool_log_file=False):
@@ -166,14 +260,26 @@ class PythonTool(BaseTool):
                         self._record_saved_artifact(saved_path)
 
             cwd = effective_cwd or tmp_path
+            child_env: dict[str, str] = {"PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"}
+            scripts_dir = self._resolve_scripts_dir()
+            if scripts_dir is not None:
+                child_env["TIHU_SOLVE_SCRIPTS_DIR"] = str(scripts_dir)
+            target_url = os.environ.get("TIHU_TARGET_URL")
+            if target_url:
+                child_env["TIHU_TARGET_URL"] = target_url  # pass through only when already set
             result = await run_subprocess_safe(
                 [sys.executable, str(script_path), *cli_args],
                 shell=False,
                 cwd=cwd,
-                env={"PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"},
+                env=child_env,
                 timeout_sec=timeout_sec,
                 log_dir=log_dir,
                 tool_name=self.name,
+            )
+
+            self._update_solve_scripts_manifest(
+                self._resolve_manifest_dir(effective_cwd, challenge_derived),
+                self._resolve_challenge_id(),
             )
 
             suffix_parts: list[str] = []

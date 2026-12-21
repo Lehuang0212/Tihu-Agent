@@ -124,6 +124,7 @@ class BudgetConfig(BaseModel):
     continuous_max_steps_per_slice: int = 80
     continuous_stagnant_supervisor_steps: int = 10
     continuous_max_supervisor_reviews: int = 2
+    continuous_max_supervisor_reviews_stream: int = 4
     continuous_supervisor_grace_steps: int = 5
     continuous_min_steps_before_stop: int = 20
     continuous_enable_on_demand_subagent: bool = True
@@ -234,7 +235,7 @@ class Settings(BaseSettings):
     offpeak_mode: bool = False
     enable_docs_search: bool = True
     enable_advisor_review: bool = True
-    corpus_version: str = "v0.8.2"
+    corpus_version: str = "v0.9.0"
     max_concurrent_challenges: int | None = Field(
         default=None,
         validation_alias=AliasChoices("TIHU_MAX_CONCURRENT_CHALLENGES", "MAX_CONCURRENT_CHALLENGES"),

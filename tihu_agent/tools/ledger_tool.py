@@ -96,7 +96,11 @@ class LedgerQueryTool(BaseTool):
         def _match(text: str) -> bool:
             return not kw or kw in text.lower()
 
-        lines: list[str] = [f"账本查询 ({bb.challenge_id} | section={section})："]
+        lines: list[str] = [
+            f"账本查询 ({bb.challenge_id} | section={section} | "
+            f"Flags {bb.effective_correct_flags}/{bb.effective_total_flags}, "
+            f"remaining={bb.remaining_flags}, duplicates={len(bb.duplicate_flags)})："
+        ]
 
         if section in ("all", "verified_facts"):
             verified = [f for f in bb.verified_only() if _match(f.statement + " " + f.evidence)]
@@ -149,7 +153,14 @@ class LedgerQueryTool(BaseTool):
 
         if section in ("all", "flags"):
             flags = [fl for fl in bb.discovered_flags if _match(fl)]
-            lines.append(f"\n已验收 Flag（Accepted Flags, {len(flags)}）: {flags or '（无）'}")
+            dup_count = len(bb.duplicate_flags)
+            lines.append(
+                f"\n已验收 Flag（权威进度 {bb.effective_correct_flags}/{bb.effective_total_flags}，"
+                f"仍缺 {bb.remaining_flags}，重复提交 {dup_count}）: {flags or '（无）'}"
+            )
+            if dup_count > 0:
+                dup_flags = [fl for fl in bb.duplicate_flags if _match(fl)]
+                lines.append(f"- 重复提交 Flag（Duplicate Flags, {dup_count}）: {dup_flags[-10:] or '（无匹配）'}")
 
         if section in ("all", "hypotheses"):
             hyps = [h for h in bb.active_hypotheses if h.status == "active" and _match(h.statement)]

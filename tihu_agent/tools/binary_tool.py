@@ -11,6 +11,7 @@ import shutil
 import struct
 import subprocess
 import sys
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +36,38 @@ from tihu_agent.tools.base import (
 # Optional module hook (kept overridable for offline unit testing)
 r2pipe: Any = None
 _SAFE_R2_FUNC_RE = re.compile(r"^(?:0x[0-9a-fA-F]+|[a-zA-Z0-9_.:$@]{1,80})$")
+
+# LRU-16 metadata cache: afl / ie / iM / pdg_available keyed by (path|size|mtime).
+_R2_METADATA_CACHE: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
+_R2_METADATA_CACHE_MAX = 16
+# Ids of r2pipe module objects whose open()/cmd() hung once -> permanently switch to direct CLI.
+_R2PIPE_BROKEN_IDS: set[int] = set()
+
+
+def _r2_cache_get(key: str | None) -> dict[str, Any] | None:
+    if not key or key not in _R2_METADATA_CACHE:
+        return None
+    _R2_METADATA_CACHE.move_to_end(key)
+    return _R2_METADATA_CACHE[key]
+
+
+def _r2_cache_put(key: str | None, entry: dict[str, Any]) -> None:
+    if not key:
+        return
+    _R2_METADATA_CACHE[key] = entry
+    _R2_METADATA_CACHE.move_to_end(key)
+    while len(_R2_METADATA_CACHE) > _R2_METADATA_CACHE_MAX:
+        _R2_METADATA_CACHE.popitem(last=False)
+
+
+def _r2_cache_invalidate(key: str | None) -> None:
+    if key:
+        _R2_METADATA_CACHE.pop(key, None)
+
+
+def _clear_r2_metadata_cache() -> None:
+    """Test helper: reset the LRU metadata cache."""
+    _R2_METADATA_CACHE.clear()
 
 
 def _python_fallback_file_info(path: Path) -> str:
@@ -202,6 +235,86 @@ class BinaryTool(BaseTool):
                     seen.add(fname)
         return cands[:8]
 
+    @staticmethod
+    def _metadata_cache_key(path: Path) -> str | None:
+        try:
+            st = path.stat()
+            return f"{path}|{st.st_size}|{int(st.st_mtime)}"
+        except OSError:
+            return None
+
+    async def _run_r2_lightweight(
+        self,
+        *,
+        action: str,
+        path: Path,
+        fn: str,
+        big_bin: bool,
+        timeout_sec: float,
+    ) -> ToolResult | None:
+        """Known-address/symbol fast path: `e anal.timeout=15; aa(;aac); s <fn>; af; pdg|pdf`.
+
+        Returns None on any failure so the caller falls back to the full `aaa` analysis path.
+        The r2 pipe session keeps flags=["-N"] only (the duplicate-exit switch is a
+        direct-CLI-only argument; r2pipe injects its own quiet banner itself).
+        """
+        r2p = self._get_r2pipe()
+        if r2p is None:
+            return None
+        proc_holder: dict[str, Any] = {"r2": None}
+
+        def _sync_light() -> tuple[bool, str]:
+            # Note: the r2 pipe session always gets ["-N"] only; r2pipe injects `-q0` itself,
+            # and the duplicate-exit switch belongs to direct-CLI invocations only.
+            r2 = r2p.open(str(path), flags=["-N"])
+            proc_holder["r2"] = r2
+            try:
+                r2.cmd("e anal.timeout=15")
+                r2.cmd("aa;aac" if big_bin else "aa")
+                r2.cmd(f"s {fn}")
+                r2.cmd("af")
+                if action == "decompile_func":
+                    out = str(r2.cmd(f"pdg @ {fn}") or "").strip()
+                    if out and not self._is_pdg_plugin_unavailable(out) and not self._is_r2_lookup_failure(out):
+                        return True, out
+                else:
+                    out = str(r2.cmd(f"pdf @ {fn}") or "").strip()
+                    if not out or self._is_r2_lookup_failure(out):
+                        out = str(r2.cmd(f"pd 64 @ {fn}") or "").strip()
+                    if out and not self._is_r2_lookup_failure(out):
+                        return True, out
+                return False, ""
+            finally:
+                try:
+                    r2.quit()
+                except Exception:
+                    pass
+
+        def _kill_light() -> None:
+            r2_obj = proc_holder.get("r2")
+            proc = getattr(r2_obj, "process", None) if r2_obj is not None else None
+            if proc is not None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+        try:
+            ok_flag, raw_text = await asyncio.wait_for(asyncio.to_thread(_sync_light), timeout=timeout_sec)
+        except Exception:
+            _kill_light()
+            return None
+        except BaseException:
+            _kill_light()
+            raise
+        if not ok_flag:
+            return None
+        return ToolResult(
+            ok=True,
+            summary=f"[status=decompiled_ok] (lightweight known-symbol path)\n{raw_text}",
+            error=None,
+        )
+
     async def _collect_static_elf_fallback(self, path: Path, *, timeout_sec: float) -> str:
         """Best-effort static section/symbol overview via readelf/nm/objdump when r2 disassembly is empty."""
         sections: list[str] = []
@@ -240,14 +353,68 @@ class BinaryTool(BaseTool):
         effective_timeout = max(0.1, min(float(timeout_sec), float(MAX_TOOL_TIMEOUT_SEC)))
         r2p = self._get_r2pipe()
         r2_exe = shutil.which("r2") or shutil.which("radare2")
+        cache_key = self._metadata_cache_key(path)
+        meta = _r2_cache_get(cache_key)
+        fn_is_listing = fn.lower() in ("list", "afl")
+        force_cli = False
 
-        if r2p is not None:
+        if (
+            r2p is not None
+            and not fn_is_listing
+            and meta is not None
+            and meta.get("analyzed")
+            and (fn.startswith("0x") or fn in meta.get("functions", []))
+            and (action == "disasm_func" or meta.get("pdg_available") is True)
+        ):
+            # Lightweight known-address/symbol path (cache hit): only falls back to `aaa` on failure.
+            light_res = await self._run_r2_lightweight(
+                action=action,
+                path=path,
+                fn=fn,
+                big_bin=int(meta.get("size") or 0) > 2 * 1024 * 1024,
+                timeout_sec=effective_timeout,
+            )
+            if light_res is not None:
+                return light_res
+            _r2_cache_invalidate(cache_key)  # stale metadata -> full re-analysis below
+
+        if r2p is not None and id(r2p) not in _R2PIPE_BROKEN_IDS:
+            force_cli = False
             proc_holder: dict[str, Any] = {"r2": None}
 
             def _sync_worker() -> tuple[bool, str, str, bool]:
                 # Note: r2pipe.open() always injects `-q0`; passing `-q` here produces `-qq` (immediate exit)!
                 r2 = r2p.open(str(path), flags=["-N"])
                 proc_holder["r2"] = r2
+
+                def _populate_cache(pdg_ok: bool, afl_text: str, ie_text: str) -> None:
+                    """Cache afl/ie/iM/pdg_available (LRU-16) only on first full analysis per binary."""
+                    if not cache_key or meta is not None:
+                        return
+                    try:
+                        afl = afl_text or str(r2.cmd("afl") or "")
+                        ie = ie_text or str(r2.cmd("ie") or "")
+                        im = str(r2.cmd("iM") or "")
+                        functions: list[str] = []
+                        for line in afl.splitlines():
+                            parts = line.strip().split()
+                            if len(parts) >= 4:
+                                functions.append(parts[-1])
+                        _r2_cache_put(
+                            cache_key,
+                            {
+                                "analyzed": True,
+                                "afl": afl,
+                                "ie": ie,
+                                "iM": im,
+                                "pdg_available": pdg_ok,
+                                "functions": functions,
+                                "size": path.stat().st_size,
+                            },
+                        )
+                    except Exception:
+                        pass
+
                 try:
                     r2.cmd("aaa")
                     if action == "disasm_func":
@@ -277,8 +444,13 @@ class BinaryTool(BaseTool):
                                     f"[status=function_not_found requested={fn} resolved={resolved_cand}]"
                                 )
                             else:
+                                layout_tag = (
+                                    "[status=unsupported_layout] "
+                                    if not afl_out and not pd_out and not ie_out
+                                    else ""
+                                )
                                 header = (
-                                    f"[status=function_not_found requested={fn} resolved=none]"
+                                    f"{layout_tag}[status=function_not_found requested={fn} resolved=none]"
                                 )
                             parts = [header]
                             if pd_out and not self._is_r2_lookup_failure(pd_out):
@@ -288,7 +460,9 @@ class BinaryTool(BaseTool):
                             if afl_out:
                                 parts.append(f"[functions (afl)]\n{afl_out[:1200]}")
                             needs_static = not bool(pd_out and not self._is_r2_lookup_failure(pd_out))
+                            _populate_cache(False, afl_out, ie_out)
                             return True, "\n".join(parts), "", needs_static
+                        _populate_cache(False, "", "")
                         return True, out, "", False
 
                     # decompile_func
@@ -311,7 +485,9 @@ class BinaryTool(BaseTool):
                             pdg_out = sym_pdg
 
                     if pdg_out and not self._is_pdg_plugin_unavailable(pdg_out) and not self._is_r2_lookup_failure(pdg_out):
-                        return True, pdg_out, "", False
+                        _populate_cache(True, "", "")
+                        # Exact status contract: happy path must never contain function_not_found markers.
+                        return True, f"[status=decompiled_ok]\n{pdg_out}", "", False
 
                     # Strictly distinguish plugin_unavailable vs function_not_found via `pdg?`
                     plugin_missing = self._is_pdg_plugin_unavailable(pdg_out)
@@ -380,6 +556,7 @@ class BinaryTool(BaseTool):
                         parts.append("(empty disassembly output)")
                     if afl_out:
                         parts.append(f"[functions (afl)]\n{afl_out[:1000]}")
+                    _populate_cache(not plugin_missing, afl_out, ie_out)
                     return True, "\n".join(parts), "", not bool(pdf_out)
                 finally:
                     try:
@@ -406,14 +583,19 @@ class BinaryTool(BaseTool):
                 raise
             except asyncio.TimeoutError:
                 _kill_r2_proc()
-                return ToolResult(
-                    ok=False,
-                    summary=(
-                        f"radare2 {action} timed out after {effective_timeout:.1f}s.\n"
-                        "[诊断] r2 分析超时：调大 timeout_sec（上限 120s），或先用 overview/nm 摸底再对指定地址 disasm。"
-                    ),
-                    error="timeout",
-                )
+                if r2_exe:
+                    # r2pipe.open hung once -> auto-switch to direct CLI (`-q` is a CLI arg, never r2pipe).
+                    _R2PIPE_BROKEN_IDS.add(id(r2p))
+                    force_cli = True
+                else:
+                    return ToolResult(
+                        ok=False,
+                        summary=(
+                            f"radare2 {action} timed out after {effective_timeout:.1f}s.\n"
+                            "[诊断] r2 分析超时：调大 timeout_sec（上限 120s），或先用 overview/nm 摸底再对指定地址 disasm。"
+                        ),
+                        error="timeout",
+                    )
             except FileNotFoundError:
                 return ToolResult(
                     ok=False,
@@ -428,33 +610,34 @@ class BinaryTool(BaseTool):
                     error=f"r2_error:{type(exc).__name__}",
                 )
 
-            if needs_static:
-                static_info = await self._collect_static_elf_fallback(path, timeout_sec=effective_timeout)
-                if static_info:
-                    raw_text = f"{raw_text}\n\n{static_info}"
-            if "status=function_not_found" in raw_text:
-                raw_text += (
-                    "\n[hint] 符号未命中（非工具崩溃，工具自身正常返回）：可能是 stripped ELF 或 Go 二进制"
-                    "（函数名在 pclntab/.gopclntab，nm 不可见）。"
-                    "先用 disasm_func(function_name='afl') 列出 r2 识别的函数，或对已知地址 0x... 直接 disasm；"
-                    "Go 二进制可 strings 查 'go1.x' buildinfo 辅助定位。"
+            if not force_cli:
+                if needs_static:
+                    static_info = await self._collect_static_elf_fallback(path, timeout_sec=effective_timeout)
+                    if static_info:
+                        raw_text = f"{raw_text}\n\n{static_info}"
+                if "status=function_not_found" in raw_text:
+                    raw_text += (
+                        "\n[hint] 符号未命中（非工具崩溃，工具自身正常返回）：可能是 stripped ELF 或 Go 二进制"
+                        "（函数名在 pclntab/.gopclntab，nm 不可见）。"
+                        "先用 disasm_func(function_name='afl') 列出 r2 识别的函数，或对已知地址 0x... 直接 disasm；"
+                        "Go 二进制可 strings 查 'go1.x' buildinfo 辅助定位。"
+                    )
+
+                summary, truncated, full_log = truncate_output(
+                    raw_text,
+                    max_chars=MAX_TOOL_SUMMARY_CHARS,
+                    log_dir=log_dir,
+                    tool_name=self.name,
+                )
+                return ToolResult(
+                    ok=ok_flag,
+                    summary=summary,
+                    error=err_code or None,
+                    full_log_path=full_log,
+                    truncated=truncated,
                 )
 
-            summary, truncated, full_log = truncate_output(
-                raw_text,
-                max_chars=MAX_TOOL_SUMMARY_CHARS,
-                log_dir=log_dir,
-                tool_name=self.name,
-            )
-            return ToolResult(
-                ok=ok_flag,
-                summary=summary,
-                error=err_code or None,
-                full_log_path=full_log,
-                truncated=truncated,
-            )
-
-        if r2_exe:
+        if r2_exe or force_cli:
             if action == "disasm_func":
                 r2_cmd = "aaa;afl" if fn.lower() in ("list", "afl") else f"aaa;pdf @ {fn}"
                 return await run_subprocess_safe(

@@ -81,6 +81,33 @@ MAX_TOOL_SUMMARY_CHARS = 3000
 DEFAULT_TOOL_TIMEOUT_SEC = 30.0
 MAX_TOOL_TIMEOUT_SEC = 120.0
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+UNTRUSTED_TARGET_TOOLS: frozenset[str] = frozenset(
+    {
+        "http_client",
+        "batch_probe",
+        "browser_inspect",
+        "agent_prober",
+        "callback_listener",
+        "bash_exec",
+        "python_exec",
+        "binary_inspect",
+        "code_inspect",
+        "mock_probe",
+    }
+)
+_UNTRUSTED_TAG_RE = re.compile(r"(?i)<(/?untrusted_target_data\b)")
+
+
+def wrap_untrusted_tool_output(tool_name: str, text: str, *, nonce: str) -> str:
+    """Wrap external target tool output in a nonce-fenced spotlighting envelope against prompt injection."""
+    nonce_clean = str(nonce or "").strip()
+    if tool_name not in UNTRUSTED_TARGET_TOOLS or not nonce_clean:
+        return text
+    sanitized = text.replace(nonce_clean, "[REDACTED_NONCE]")
+    if len(nonce_clean) >= 8:
+        sanitized = re.sub(re.escape(nonce_clean), "[REDACTED_NONCE]", sanitized, flags=re.IGNORECASE)
+    sanitized = _UNTRUSTED_TAG_RE.sub(r"&lt;\1", sanitized)
+    return f'<untrusted_target_data tool="{tool_name}" nonce="{nonce_clean}">\n{sanitized}\n</untrusted_target_data>'
 
 
 def strip_ansi(text: str) -> str:

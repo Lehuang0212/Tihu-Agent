@@ -767,24 +767,44 @@ class TSecBenchAdapter(PlatformAdapter):
         challenge_id: str,
         runtime_payload: dict[str, Any],
     ) -> ChallengeCategory | None:
-        """Re-evaluate challenge category after start_challenge() yields real container_addr/ports."""
+        """Re-evaluate challenge category after start_challenge() yields real container_addr/ports/attachments."""
         runtime_ports = self._extract_ports_from_item(runtime_payload)
-        if not runtime_ports:
+        raw_runtime_atts = runtime_payload.get("attachments") or runtime_payload.get("files") or []
+        runtime_attachments: list[str] = []
+        if isinstance(raw_runtime_atts, (list, tuple)):
+            for att in raw_runtime_atts:
+                if isinstance(att, str) and att.strip():
+                    runtime_attachments.append(att.strip())
+                elif isinstance(att, dict):
+                    p = str(att.get("path") or att.get("url") or att.get("name") or "").strip()
+                    if p:
+                        runtime_attachments.append(p)
+        elif isinstance(raw_runtime_atts, str) and raw_runtime_atts.strip():
+            runtime_attachments.append(raw_runtime_atts.strip())
+
+        if not runtime_ports and not runtime_attachments:
             return self.get_effective_category(challenge_id)
 
         cached_raw = dict(self._challenge_raw_items.get(challenge_id) or {})
-        for stale_key in (
-            "container_addr",
-            "port",
-            "ports",
-            "ssh_port",
-            "target_url",
-            "url",
-            "address",
-            "endpoint",
-        ):
-            cached_raw.pop(stale_key, None)
+        if runtime_ports:
+            for stale_key in (
+                "container_addr",
+                "port",
+                "ports",
+                "ssh_port",
+                "target_url",
+                "url",
+                "address",
+                "endpoint",
+            ):
+                cached_raw.pop(stale_key, None)
         merged_item: dict[str, Any] = {**cached_raw, **runtime_payload}
+        if runtime_attachments:
+            merged_atts = list(dict.fromkeys([*(cached_raw.get("attachments") or []), *runtime_attachments]))
+            merged_item["attachments"] = merged_atts
+            spec_existing = self._challenge_specs.get(challenge_id)
+            if spec_existing is not None:
+                spec_existing.attachments = list(dict.fromkeys([*(spec_existing.attachments or []), *runtime_attachments]))
 
         raw_cat = merged_item.get("category")
         raw_tags = [str(t) for t in (merged_item.get("tags") or [])]
@@ -799,6 +819,30 @@ class TSecBenchAdapter(PlatformAdapter):
             title=raw_title,
             item_payload=merged_item,
         )
+        if runtime_attachments and refined in ("unknown", "web") and not (runtime_ports & {80, 443, 8000, 8080, 8443, 8888, 3000, 5000}):
+            try:
+                from tihu_agent.core.category_router import classify_challenge_stage0
+
+                spec_for_stage0 = self._challenge_specs.get(challenge_id)
+                probe_spec = (
+                    spec_for_stage0.model_copy(update={"attachments": list(dict.fromkeys([*(spec_for_stage0.attachments or []), *runtime_attachments]))})
+                    if spec_for_stage0 is not None
+                    else ChallengeSpec(
+                        challenge_id=challenge_id,
+                        title=raw_title,
+                        category=refined,
+                        description=raw_desc,
+                        attachments=runtime_attachments,
+                    )
+                )
+                stage0_cat, _stage0_reason = classify_challenge_stage0(
+                    challenge=probe_spec,
+                    ports=sorted(runtime_ports),
+                )
+                if stage0_cat != "unknown":
+                    refined = stage0_cat
+            except Exception:
+                pass
         if refined != "unknown":
             self._refined_categories[challenge_id] = refined
             spec = self._challenge_specs.get(challenge_id)
@@ -807,7 +851,7 @@ class TSecBenchAdapter(PlatformAdapter):
                 spec.category = refined
                 print(
                     f"[tsecbench_category_refined] chal={challenge_id} "
-                    f"old={old_cat} new={refined} ports={sorted(runtime_ports)}",
+                    f"old={old_cat} new={refined} ports={sorted(runtime_ports)} attachments={len(runtime_attachments)}",
                     file=sys.stderr,
                     flush=True,
                 )

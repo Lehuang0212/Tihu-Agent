@@ -91,6 +91,41 @@ class HttpTool(BaseTool):
         self._pinned_scopes: dict[str, int] = {}
         self._scope_last_used: dict[str, int] = {"__default__": 0}
         self._lru_seq: int = 0
+        # Optional TargetHealthMonitor binding (duck typing; unset = behaviour unchanged).
+        self._target_health: Any = None
+
+    def bind_target_health(self, monitor: Any | None) -> None:
+        """Optionally mount a TargetHealthMonitor-like object (hasattr duck typing)."""
+        self._target_health = monitor
+
+    def _record_target_health(
+        self,
+        *,
+        ok: bool,
+        status_code: int | None = None,
+        error: str | None = None,
+    ) -> None:
+        """Record request outcome into the mounted monitor; silently skip when unsupported."""
+        monitor = getattr(self, "_target_health", None)
+        if monitor is None:
+            return
+        record = getattr(monitor, "record_outcome", None)
+        if not callable(record):
+            return
+        try:
+            record(ok=ok, status_code=status_code, error=error)
+        except Exception:
+            pass
+
+    def is_target_degraded(self) -> bool:
+        monitor = getattr(self, "_target_health", None)
+        degraded = getattr(monitor, "is_degraded", None)
+        if callable(degraded):
+            try:
+                return bool(degraded())
+            except Exception:
+                return False
+        return False
 
     def set_default_base_url(self, base_url: str | None, scope: str | None = None) -> None:
         target = scope or self._current_scope()
@@ -338,7 +373,9 @@ class HttpTool(BaseTool):
                         total_read += len(chunk)
                 if session_name:
                     self._session_jars[session_name] = client.cookies
+            self._record_target_health(ok=int(status_code) < 400, status_code=int(status_code))
         except httpx.TimeoutException as exc:
+            self._record_target_health(ok=False, error=type(exc).__name__)
             return ToolResult(
                 ok=False,
                 summary=(
@@ -348,6 +385,7 @@ class HttpTool(BaseTool):
                 error="timeout",
             )
         except httpx.ConnectError as exc:
+            self._record_target_health(ok=False, error=type(exc).__name__)
             exc_str = str(exc)
             low = exc_str.lower() + type(exc).__name__.lower()
             if "tls" in low or "ssl" in low or "certificate" in low:
@@ -362,6 +400,7 @@ class HttpTool(BaseTool):
                 error=type(exc).__name__,
             )
         except httpx.TLSException as exc:
+            self._record_target_health(ok=False, error=type(exc).__name__)
             return ToolResult(
                 ok=False,
                 summary=(
@@ -371,6 +410,7 @@ class HttpTool(BaseTool):
                 error=type(exc).__name__,
             )
         except httpx.HTTPError as exc:
+            self._record_target_health(ok=False, error=type(exc).__name__)
             return ToolResult(
                 ok=False,
                 summary=f"HTTP {method} {url} failed: {type(exc).__name__}: {exc}",

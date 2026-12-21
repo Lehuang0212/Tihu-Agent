@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import os
 import random
@@ -954,22 +955,30 @@ class Orchestrator:
                     max_rounds = None
                 slice_limit = None
 
+            def _category_refined_cb(refined_cid: str, refined_cat: str) -> None:
+                if refined_cat and refined_cat != "unknown":
+                    self.state.challenge_categories[refined_cid] = refined_cat
+                    if refined_cid == cid:
+                        target.category = refined_cat  # type: ignore[assignment]
+
             try:
-                outcome = await self.solver.solve_challenge(
-                    target,
-                    phase=slot_phase,
-                    max_steps_this_slice=slice_limit,
-                    max_duration_sec=max_dur,
-                    macro_stage=slot_stage,
-                    max_cairn_rounds=max_rounds,
-                    continue_on_signal=self.settings.budget.coverage_continue_on_signal,
-                    is_small_suite=is_small_suite,
-                    remaining_unsolved_count=remaining_unsolved_count,
-                    has_idle_competitor=(lambda _cid=cid: _has_idle_competitor(_cid)),
-                    has_uncovered_coverage=(lambda _cid=cid: _has_uncovered_coverage_competitor(_cid)),
-                    schedule_mode=self.settings.budget.schedule_mode,
-                    on_lifecycle_event=_lifecycle_cb,
-                )
+                solve_kwargs: dict[str, Any] = {
+                    "phase": slot_phase,
+                    "max_steps_this_slice": slice_limit,
+                    "max_duration_sec": max_dur,
+                    "macro_stage": slot_stage,
+                    "max_cairn_rounds": max_rounds,
+                    "continue_on_signal": self.settings.budget.coverage_continue_on_signal,
+                    "is_small_suite": is_small_suite,
+                    "remaining_unsolved_count": remaining_unsolved_count,
+                    "has_idle_competitor": (lambda _cid=cid: _has_idle_competitor(_cid)),
+                    "has_uncovered_coverage": (lambda _cid=cid: _has_uncovered_coverage_competitor(_cid)),
+                    "schedule_mode": self.settings.budget.schedule_mode,
+                    "on_lifecycle_event": _lifecycle_cb,
+                }
+                if "on_category_refined" in inspect.signature(self.solver.solve_challenge).parameters:
+                    solve_kwargs["on_category_refined"] = _category_refined_cb
+                outcome = await self.solver.solve_challenge(target, **solve_kwargs)
             except PlatformAPIError as exc:
                 if exc.status_code == 404 and exc.code == "task_not_found":
                     async with state_lock:
@@ -1176,6 +1185,8 @@ class Orchestrator:
                     self.adapter.mark_in_flight(cid, False)  # type: ignore[attr-defined]
 
             async with state_lock:
+                if outcome.blackboard.category and outcome.blackboard.category != "unknown":
+                    self.state.challenge_categories[cid] = outcome.blackboard.category
                 self.state.slot_409_counts.pop(cid, None)
                 if outcome.status != "circuit_broken":
                     backoff_streak = 0

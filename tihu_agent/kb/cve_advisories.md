@@ -5,7 +5,7 @@
 ## WordPress 插件已知高危与验证入口（wordpress plugin backup file manager unauthorized upload）
 指纹：`/wp-content/plugins/<slug>/` 404 差异、`readme.txt` 版本、`wp-json/wp/v2/plugins`。高危插件类：备份类（UpdraftPlus <1.22.16 `?page=updraftplus&action=backup` 管理员外任意备份下载、`wp-admin/admin-post.php?page=updraftplus&action=downloadlog` 日志泄露）、文件管理类（File Manager `elFinder` 未授权命令、旧版任意文件写）。任意文件上传/未授权导出类：先 `ffuf` 枚举 `plugins/<slug>/` 下 `upload|export|ajax|admin-ajax` 端点，再用 `batch_probe fuzz_payloads` 对 `action` 参数词表打 `wp-admin/admin-ajax.php`。命中线索即 `code_inspect read_lines` 逐文件看 Flag。
 
-## WordPress 备份与文件管理插件 CVE 摘要（wordpress backup migration duplicator file manager versions）
+## WordPress 备份与文件管理插件 CVE 摘要（wordpress plugin updraftplus duplicator wp-file-manager backup-migration file manager CVE versions）
 备份类：UpdraftPlus 1.16.7（CVE-2020-11738）未授权备份下载，入口 `wp-admin/admin-post.php?page=updraftplus&action=backupnextstep` 或 `&action=downloadlog`；Duplicator 1.3.26/1.4.7 前（CVE-2022-2551/目录穿越）读 `?action=duplicator_download` 与 `/backups-dup-lite/` 目录直列；All-in-One WP Migration <7.62 导出包未授权落地 `/wp-content/ai1wm-backups/`。文件管理类：WP File Manager（mndpsingh287）<6.0（CVE-2020-25213）`/wp-content/plugins/wp-file-manager/lib/php/connector.minimal.php` 上传 shell（elFinder 命令直投）；<7.7 同路径未授权任意命令。Backup Migration 1.0.7~1.0.8（CVE-2023-6497）`/wp-content/plugins/backup-backup/includes/backup-heart.php` 未授权 RCE。核验入口：`ffuf` 打 `plugins/<slug>/readme.txt` 抓 `Stable tag:` 版本号 → 对照 `search_docs("cve_advisories <slug> <版本>")` → `batch_probe fuzz_payloads` 并发投上述端点变体。命中线索即 `code_inspect read_lines` 看备份包/上传目录收 Flag。
 
 ## Twig SSTI 版本差异与受限绕过（twig ssti version map filter sort sandbox）
@@ -29,10 +29,10 @@
 ## Node/Express 原型污染与 SSRF-模板（node express prototype pollution ssrf template ejs pug child_process deserialization）
 指纹：响应头 `X-Powered-By: Express`、报错含 `at <anonymous> (node:internal`。原型污染入口：合并/深拷贝函数吃 JSON 时投 `{"__proto__":{"polluted":"1"}}` 后再探测全局行为（污染 `__proto__.token`/`exposedHeaders` 可越权或改路由）；`child_process` 类 spawn 选项污染 `__proto__.NODE_OPTIONS=--require=/proc/self/environ` + `env` 可控时 RCE。模板引擎：EJS `?name=<%- ... %>` 或 `outputFunctionName` 污染链（Pug/Qejs 同理）；SSRF 注入模板变量时先 `callback_listener` 外带验证可控位。`python_exec` 单 socket 做污染+RCE 两步验证，命中即读环境变量找 Flag。
 
-## 现代 AI 服务与中台 CVE 分诊（comfyui 8188 gradio 7860 dify nextjs middleware hugegraph 8188 advisory）
+## 现代 AI 服务与中台 CVE 分诊（comfyui gradio dify nextjs hugegraph advisory product=comfyui,gradio,dify,nextjs,hugegraph）
 现代 AI/中台服务定版后按组件查此节：ComfyUI（8188，`/system_stats` 读 `system.comfyui_version`，未鉴权自定义节点/工作流注入是常态高频点）；Gradio（7860，`/config` 定版本，file 服务路径越权读历史 CVE 族）；Dify（3000，console API 未授权与 token 绕过，按版本对 advisory）；Next.js（middleware 鉴权绕过头 `x-middleware-subrequest`，历史批量 CVE）；HugeGraph/图数据库（8080，Gremlin 未授权 API 执行）。版本指纹与首探命令见 web_frameworks_and_parsers「现代 AI/中台服务分诊树」节；确认版本号后再 `search_docs(query="<组件+版本>", mode="advisory")`。
 
-## WAF/403/406 绕过与载荷研究路径（bypass 403 406 waf encoding chunked method switch HPP origin ip StrikeAgent BreachWeave）
+## WAF/403/406 绕过与载荷研究路径（bypass 403 406 waf encoding chunked method switch HPP origin ip StrikeAgent BreachWeave）｜技术类：非特定产品 CVE，product-independent
 场景：Web/对抗规避类，业务 API 或管理路径被 401/403/406/WAF 拦。**现场绕过 24 变体连测**（StrikeAgent bypass-403，`bash_exec` curl `-k -s -o /dev/null -iL -w "%{http_code},%{size_download}"` 逐条记状态码+长度，命中 200 且有 body 即入）：路径 `/path/.`、`//path//`、`/./path/./`、`/%2e/path`、`/path..;/`、`/path;/`、`%20`/`%09` 后缀、`?`/`#`/`.html|.json|.php` 尾缀、`/path/*`；头覆盖 `X-Original-URL`/`X-Rewrite-URL`/`X-Forwarded-For:127.0.0.1`（含 `:80` 变体）/`X-Forwarded-Host`/`X-Host`/`X-Custom-IP-Authorization:127.0.0.1`（origin IP 信任类）；方法 `Content-Length:0` POST、`TRACE`。**载荷研究路径**（BreachWeave 五步：输入点→过滤/WAF 识别→编码研究（URL/entity/Unicode/双重编码）→替代语法与大小写/空字节→确认信号），先记 candidate，`python_exec` 复现出预期信号才记 verified `fact`。**认证绕过**（RiftX）：认证面清单（登录/改密/改绑/SSO 回调匿名/低权/高权三视角）→未授权改密链（令牌可预测/跨账号、旧密码校验缺失、改密不失效旧会话）→401/403 现场 path/METHOD/头差分→PHP/JS 宽松比较（type juggling：`0e` 魔术哈希、数组绕 strcmp、隐式数字转换）。命中变体记 `fact`，批量用 `batch_probe fuzz_payloads`（raw 除外），O→H→A→R→EV 留证。
 
 ## 常见中间件未授权与弱口令速查（tomcat manager jenkins script console redis unauthorized elasticsearch mongodb rabbitmq ftp weak password）
