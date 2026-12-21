@@ -72,10 +72,7 @@ while true; do
     CHILD_PID=""
 
     if [ "${STOP_REQUESTED}" -eq 1 ]; then
-        if [ "${rc}" -ne 0 ]; then
-            exit "${rc}"
-        fi
-        exit "${STOP_SIGNAL_CODE}"
+        exit "${rc}"
     fi
 
     # Clean exit 0 must terminate immediately without restarting

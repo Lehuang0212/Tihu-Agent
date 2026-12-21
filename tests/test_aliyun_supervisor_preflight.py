@@ -202,6 +202,7 @@ class TestAliyunSupervisorAndPreflight(unittest.IsolatedAsyncioTestCase):
                     stderr=subprocess.PIPE,
                     text=True,
                 )
+                self.enterContext(proc_sig)  # Close both pipes after the SIGTERM test.
                 try:
                     assert proc_sig.stdout is not None
                     line = proc_sig.stdout.readline()

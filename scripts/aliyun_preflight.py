@@ -90,12 +90,13 @@ def run_static_checks(project_root: Path = PROJECT_ROOT) -> list[dict[str, Any]]
 
     sup_script = project_root / "scripts" / "entrypoint_supervisor.sh"
     sup_raw = sup_script.read_bytes() if sup_script.is_file() else b""
-    sup_lf_ok = bool(sup_raw) and (b"\r\n" not in sup_raw) and sup_raw.startswith(b"#!/usr/bin/env bash\n")
+    has_crlf = b"\r\n" in sup_raw
+    sup_lf_ok = bool(sup_raw) and not has_crlf and sup_raw.startswith(b"#!/usr/bin/env bash\n")
     results.append(
         _check(
             "supervisor_script_exists_and_lf",
             sup_lf_ok,
-            f"exists={sup_script.is_file()}, crlf={b'\\r\\n' in sup_raw}",
+            f"exists={sup_script.is_file()}, crlf={has_crlf}",
         )
     )
 
