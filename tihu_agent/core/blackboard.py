@@ -6,10 +6,13 @@ from datetime import datetime, timezone
 import hashlib
 from pathlib import Path
 import re
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field
+
+if TYPE_CHECKING:
+    from tihu_agent.adapters.base import SubmitResult
 
 TargetStatus = Literal["untested", "probing", "exploited", "dead"]
 HypothesisStatus = Literal["active", "confirmed", "rejected"]
@@ -155,9 +158,32 @@ class Blackboard(BaseModel):
     discovered_artifacts: list[str] = Field(default_factory=list)
     discovered_flags: list[str] = Field(default_factory=list)
     rejected_flags: list[str] = Field(default_factory=list)
+    platform_correct_flags: int = 0
+    platform_total_flags: int = 1
+    accepted_flag_indices: list[int] = Field(default_factory=list)
+    duplicate_flags: list[str] = Field(default_factory=list)
     unlocked_hints: list[str] = Field(default_factory=list)
     last_progress_step: int = 0
     instance_generation: int = 0
+
+    @property
+    def effective_total_flags(self) -> int:
+        return max(1, int(self.platform_total_flags or 1))
+
+    @property
+    def effective_correct_flags(self) -> int:
+        return min(
+            self.effective_total_flags,
+            max(
+                int(self.platform_correct_flags or 0),
+                len(self.discovered_flags),
+                len(self.accepted_flag_indices),
+            ),
+        )
+
+    @property
+    def remaining_flags(self) -> int:
+        return max(0, self.effective_total_flags - self.effective_correct_flags)
 
     def verified_only(self) -> list[FactEntry]:
         return [f for f in self.verified_facts if f.state == "verified"]
@@ -316,6 +342,92 @@ class Blackboard(BaseModel):
         self.discovered_flags.append(normalized)
         self.last_progress_step = max(self.last_progress_step, step)
         return True
+
+    def sync_platform_flag_progress(
+        self,
+        *,
+        correct_flags: int | None = None,
+        total_flags: int | None = None,
+    ) -> None:
+        """Monotonically synchronize authoritative platform flag progress."""
+        if total_flags is not None:
+            total_val = int(total_flags)
+            if total_val > 0:
+                self.platform_total_flags = max(1, int(self.platform_total_flags or 1), total_val)
+        else:
+            self.platform_total_flags = max(1, int(self.platform_total_flags or 1))
+        if correct_flags is not None:
+            correct_val = max(0, int(correct_flags))
+            self.platform_correct_flags = min(
+                self.effective_total_flags,
+                max(int(self.platform_correct_flags or 0), correct_val),
+            )
+
+    def record_flag_submission_result(
+        self,
+        flag: str,
+        res: SubmitResult,
+        *,
+        step: int = 0,
+        evidence_ref: str = "",
+        fact_prefix: str = "Accepted flag",
+    ) -> bool:
+        """Single authoritative ledger update for every flag submission result.
+
+        Returns True strictly when a genuinely new flag was accepted or authoritative
+        platform_correct_flags increased. Duplicate/409 responses never append to
+        discovered_flags and never emit verified facts (preventing false progress loops).
+        """
+        prev_platform_correct = int(self.platform_correct_flags or 0)
+        res_correct = getattr(res, "correct_flag_count", None)
+        res_total = getattr(res, "total_flag_count", None)
+        if res_correct is not None or res_total is not None:
+            self.sync_platform_flag_progress(
+                correct_flags=res_correct,
+                total_flags=res_total,
+            )
+
+        normalized = flag.strip()
+        is_new = bool(getattr(res, "is_new_flag_accepted", False))
+        if not is_new:
+            is_dup = bool(getattr(res, "is_duplicate", False)) or bool(getattr(res, "accepted", False))
+            if is_dup and normalized:
+                if normalized not in self.duplicate_flags:
+                    self.duplicate_flags.append(normalized)
+                    if len(self.duplicate_flags) > 30:
+                        self.duplicate_flags = self.duplicate_flags[-30:]
+            return False
+
+        added_flag = self.add_flag(normalized, step=step)
+        flag_idx = getattr(res, "flag_index", None)
+        if flag_idx is not None:
+            idx_int = int(flag_idx)
+            if idx_int not in self.accepted_flag_indices:
+                self.accepted_flag_indices.append(idx_int)
+
+        if res_correct is not None:
+            self.platform_correct_flags = min(
+                self.effective_total_flags,
+                max(int(self.platform_correct_flags or 0), max(0, int(res_correct))),
+            )
+        else:
+            self.platform_correct_flags = min(
+                self.effective_total_flags,
+                max(int(self.platform_correct_flags or 0), len(self.discovered_flags)),
+            )
+
+        platform_grew = int(self.platform_correct_flags or 0) > prev_platform_correct
+        if added_flag or platform_grew:
+            self.last_progress_step = max(self.last_progress_step, step)
+
+        self.add_fact(
+            f"{fact_prefix}: {normalized}",
+            evidence=str(getattr(res, "message", "") or ""),
+            evidence_refs=[evidence_ref] if evidence_ref else [],
+            step=step,
+            state="verified",
+        )
+        return bool(added_flag or platform_grew)
 
     def add_rejected_flag(self, flag: str, *, step: int = 0) -> bool:
         """Record a platform-rejected fake flag so it is never resubmitted in this challenge."""
@@ -659,8 +771,14 @@ class Blackboard(BaseModel):
             auth_sec = "\n".join(s_lines)
 
         flags_sec = ""
-        if self.discovered_flags:
-            f_lines = ["\n**已验收 Flag（勿重提）**"]
+        if self.discovered_flags or self.effective_correct_flags > 0 or self.effective_total_flags > 1:
+            f_lines = [
+                "\n**已验收 Flag（勿重提）**",
+                (
+                    f"- 已验收 Flag（权威进度 {self.effective_correct_flags}/{self.effective_total_flags}，"
+                    f"仍缺 {self.remaining_flags}，勿重提）"
+                ),
+            ]
             for fl in self.discovered_flags:
                 f_lines.append(f"- `{fl}`")
             flags_sec = "\n".join(f_lines)

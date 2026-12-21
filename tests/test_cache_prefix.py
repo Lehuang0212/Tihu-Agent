@@ -130,10 +130,11 @@ class TestCachePrefix(unittest.IsolatedAsyncioTestCase):
                 self.assertGreater(len(curr_msgs), len(prev_msgs))
                 self.assertEqual(curr_msgs[: len(prev_msgs)], prev_msgs)
 
-            # 3. Turn 3 is Epoch 2 after CHAP handoff -> messages reset to [system, new_user_with_handoff]
+            # 3. Turn 3 is Epoch 2 after CHAP handoff -> messages reset to [system, static_card, runtime_with_handoff]
             epoch2_msgs = router.sent_payloads[3]["messages"]
-            self.assertEqual(len(epoch2_msgs), 2)
-            self.assertIn("上轮交接摘要", epoch2_msgs[1]["content"])
+            self.assertEqual(len(epoch2_msgs), 3)
+            self.assertEqual(epoch2_msgs[:2], router.sent_payloads[0]["messages"][:2])
+            self.assertIn("上轮交接摘要", epoch2_msgs[2]["content"])
 
     async def test_reasoning_content_roundtrip_and_dual_model_routing(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -174,7 +175,7 @@ class TestCachePrefix(unittest.IsolatedAsyncioTestCase):
 
                 if turn_idx == 2:
                     # Turn 2 MUST receive Turn 1's exact reasoning_content in historical assistant msg
-                    hist_assistant = body["messages"][2]
+                    hist_assistant = body["messages"][3]
                     self.assertEqual(hist_assistant["role"], "assistant")
                     self.assertEqual(
                         hist_assistant.get("reasoning_content"),

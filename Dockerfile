@@ -1,7 +1,7 @@
 # Tihu-Agent Unified Competition Runtime Image
 # Meets linux/amd64, non-root user, and < 2.5GB size constraints (TSecBench & Aliyun).
 
-FROM --platform=linux/amd64 python:3.12-slim AS r2_builder
+FROM --platform=linux/amd64 python:3.12-slim-bookworm AS r2_builder
 
 ARG USE_CN_MIRROR=1
 ARG R2_VERSION=6.0.8
@@ -140,12 +140,12 @@ RUN bash -c ' \
     rm -f /tmp/usr_local_before.txt /tmp/usr_local_after.txt \
 '
 
-FROM --platform=linux/amd64 python:3.12-slim
+FROM --platform=linux/amd64 python:3.12-slim-bookworm
 
 ARG USE_CN_MIRROR=1
 ARG R2_VERSION=6.0.8
 ARG GIT_COMMIT=unknown
-ARG APP_VERSION=0.8.2
+ARG APP_VERSION=0.9.0
 
 LABEL org.opencontainers.image.revision="${GIT_COMMIT}" \
       org.opencontainers.image.version="${APP_VERSION}"
@@ -281,6 +281,7 @@ RUN if [ ! -s tihu_agent/kb/prebuilt_kb.sqlite ]; then \
     fi \
     && pip install --no-cache-dir --no-deps --no-build-isolation . \
     && useradd -m -u 10001 -s /bin/bash tihu \
+    && chmod 0755 /app/scripts/entrypoint_supervisor.sh \
     && mkdir -p /app/workspace_data/checkpoints \
                 /app/workspace_data/evolution_db/custom_scripts \
                 /app/workspace_data/logs \
@@ -325,5 +326,6 @@ RUN bash -c ' \
 
 VOLUME ["/app/workspace_data"]
 
-ENTRYPOINT ["python", "-m", "tihu_agent.main"]
+# Entrypoint supervisor dispatches to python -m tihu_agent.main (PID 1 pass-through by default).
+ENTRYPOINT ["/app/scripts/entrypoint_supervisor.sh"]
 CMD ["--mode", "daemon"]

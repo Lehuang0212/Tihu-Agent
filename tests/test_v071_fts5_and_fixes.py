@@ -252,6 +252,7 @@ class TestV071AsyncFeatures(unittest.IsolatedAsyncioTestCase):
                 str(tmp_b),
                 schedule_mode="single_challenge_stream",
                 session_hours=2.0,
+                enforce_local_session_timeout=True,
             )
             adapter_low = MockAdapter(
                 challenges=[MockChallengeRecord(spec=spec.model_copy(), flag="flag{ok}")]

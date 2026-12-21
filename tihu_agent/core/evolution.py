@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import ast
+import asyncio
 import json
+import os
 import re
+import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, ValidationError
@@ -84,6 +89,22 @@ _PLACEHOLDER_VALUES = frozenset(
 )
 _REUSABLE_SCRIPT_DIR_TOKENS = ("custom_scripts", "solve_scripts")
 _REUSABLE_SCRIPT_EXTENSIONS = (".py", ".sh")
+_EXCLUDED_SCRIPT_FILENAMES = frozenset({"manifest.json"})
+_EPHEMERAL_PORT_RE = re.compile(r"(?<![A-Za-z0-9_]):(?:[1-9]\d{3,4})\b")
+_IPV4_RE = re.compile(
+    r"\b(?:25[0-5]|2[0-4]\d|[01]?\d\d?)(?:\.(?:25[0-5]|2[0-4]\d|[01]?\d\d?)){3}\b"
+)
+_FLAG_LITERAL_RE = re.compile(r"(?i)(?:flag|ctf|xben|tsec)\{[^}\r\n]{1,200}\}")
+_HARNESS_INTROSPECTION_PATTERNS = (
+    re.compile(r"(?i)workspace_data[/\\]logs[/\\]trace_"),
+    re.compile(r"(?i)\btihu_state\.db\b"),
+    re.compile(r"(?i)\bprebuilt_kb\.sqlite\b"),
+    re.compile(r"(?i)site-packages[/\\]tihu_agent"),
+    re.compile(r"(?i)\btihu_agent[/\\](?:core|kb|prompts|tools|adapters|workers|evaluation)\b"),
+    re.compile(r"(?i)payloadsallthethings"),
+    re.compile(r"(?i)(?:^|[\s'\"/\\])\.env(?:\.local|\.prod)?(?:$|[\s'\"])"),
+)
+_MAX_PROMOTABLE_SCRIPT_BYTES = 16 * 1024
 
 
 def _is_placeholder_text(value: str | None) -> bool:
@@ -99,17 +120,113 @@ def _is_placeholder_text(value: str | None) -> bool:
 
 
 def _is_reusable_script_path(path_str: str) -> bool:
-    """Return True if path points to custom_scripts/solve_scripts or a .py/.sh script."""
+    """Return True if path points to a reusable .py/.sh script (excluding manifest.json/metadata)."""
     cleaned = str(path_str or "").strip()
     if not cleaned or _is_placeholder_text(cleaned):
         return False
     norm = cleaned.replace("\\", "/").lower()
+    basename = norm.rsplit("/", 1)[-1]
+    if not basename or basename.startswith(".") or basename in _EXCLUDED_SCRIPT_FILENAMES:
+        return False
+    if basename.endswith((".json", ".jsonl", ".log", ".txt", ".pyc", ".tmp", ".sqlite", ".db")):
+        return False
+    if basename.endswith(_REUSABLE_SCRIPT_EXTENSIONS):
+        return True
     parts = [seg for seg in norm.split("/") if seg]
     if any(seg in _REUSABLE_SCRIPT_DIR_TOKENS for seg in parts):
-        return True
-    if any(tok in norm for tok in _REUSABLE_SCRIPT_DIR_TOKENS):
-        return True
-    return norm.endswith(_REUSABLE_SCRIPT_EXTENSIONS)
+        return "." not in basename or basename.endswith(_REUSABLE_SCRIPT_EXTENSIONS)
+    return False
+
+
+def _has_harness_introspection(source: str) -> bool:
+    """Return True if script source references internal framework paths, logs, or databases."""
+    return any(pat.search(source) for pat in _HARNESS_INTROSPECTION_PATTERNS)
+
+
+def _script_is_parameterized(tree: ast.AST) -> bool:
+    """Return True if AST imports/uses argparse or accesses sys.argv."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "argparse" or alias.name.startswith("argparse."):
+                    return True
+        elif isinstance(node, ast.ImportFrom):
+            if node.module and (node.module == "argparse" or node.module.startswith("argparse.")):
+                return True
+        elif isinstance(node, ast.Attribute):
+            if (
+                node.attr == "argv"
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "sys"
+            ):
+                return True
+            if node.attr == "ArgumentParser":
+                return True
+        elif isinstance(node, ast.Name) and node.id == "ArgumentParser":
+            return True
+    return False
+
+
+def validate_generalizable_card(card: ExperienceCard) -> tuple[bool, str]:
+    """A5 Gate 1: Reject challenge-specific, leaky, placeholder, or low-signal experience cards."""
+    cid = (card.challenge_id or "").strip()
+    list_fields = {
+        "target_signatures": card.target_signatures,
+        "effective_tactics": card.effective_tactics,
+        "dead_ends": card.dead_ends,
+    }
+    scalar_fields = {
+        "signal_pattern": card.signal_pattern,
+        "verification_method": card.verification_method,
+        "boundary_pattern": card.boundary_pattern,
+    }
+
+    all_texts: list[str] = []
+    for fname, items in list_fields.items():
+        for raw_item in items:
+            item = str(raw_item or "").strip()
+            if _is_placeholder_text(item):
+                return False, f"placeholder_in_{fname}"
+            all_texts.append(item)
+    for fname, raw_val in scalar_fields.items():
+        val = str(raw_val or "").strip()
+        if val:
+            if _is_placeholder_text(val):
+                return False, f"placeholder_in_{fname}"
+            all_texts.append(val)
+
+    combined = "\n".join(all_texts)
+    if cid and len(cid) >= 3:
+        cid_pat = re.compile(rf"(?i)(?<![A-Za-z0-9_]){re.escape(cid)}(?![A-Za-z0-9_])")
+        if cid_pat.search(combined):
+            return False, "contains_challenge_id"
+    if _FLAG_LITERAL_RE.search(combined):
+        return False, "contains_flag_literal"
+    if _IPV4_RE.search(combined):
+        return False, "contains_ipv4_address"
+    if _EPHEMERAL_PORT_RE.search(combined):
+        return False, "contains_ephemeral_port"
+
+    if not card.solved and card.effective_tactics:
+        return False, "unsolved_card_must_not_contain_effective_tactics"
+
+    actionable_items = list(card.effective_tactics) + list(card.dead_ends)
+    if not actionable_items:
+        return False, "no_actionable_tactics_or_dead_ends"
+
+    info_blob = " ".join(
+        [
+            *actionable_items,
+            card.signal_pattern or "",
+            card.verification_method or "",
+            card.boundary_pattern or "",
+        ]
+    ).strip()
+    non_ws_len = len(re.sub(r"\s+", "", info_blob))
+    if non_ws_len < 12 or len(_tokenize_keywords(info_blob)) < 2:
+        return False, "low_information_density"
+
+    return True, "ok"
 
 
 def _safe_challenge_dirname(challenge_id: str) -> str:
@@ -381,7 +498,8 @@ class EvolutionMemory:
         status: str | None = None,
         reason: str | None = None,
         solve_scripts_dir: Path | None = None,
-    ) -> ExperienceCard:
+        enforce_generalizable_gate: bool = False,
+    ) -> ExperienceCard | None:
         """Distill a compact experience card when a challenge ends (solved or switched)."""
         effective_ver = (corpus_version or "*").strip() or "*"
         applicable_versions = (
@@ -448,7 +566,12 @@ class EvolutionMemory:
                 for item in sorted(sdir.iterdir()):
                     if not item.is_file():
                         continue
-                    if item.name.startswith(".") or item.suffix.lower() in (".pyc", ".tmp"):
+                    name_low = item.name.lower()
+                    if (
+                        item.name.startswith(".")
+                        or name_low in _EXCLUDED_SCRIPT_FILENAMES
+                        or item.suffix.lower() not in _REUSABLE_SCRIPT_EXTENSIONS
+                    ):
                         continue
                     item_str = str(item)
                     norm_key = item_str.replace("\\", "/").lower()
@@ -602,6 +725,11 @@ class EvolutionMemory:
                     },
                 )
 
+        if not solved:
+            # Unsolved challenges only retain dead_ends + target_signatures + boundary/signal patterns
+            effective_tactics = []
+            verification_method = ""
+
         card = ExperienceCard(
             challenge_id=challenge.challenge_id,
             domain=challenge.category,
@@ -617,9 +745,216 @@ class EvolutionMemory:
             corpus_version=effective_ver,
             applicable_versions=applicable_versions,
         )
+        sanitized_card = self._sanitize_card(card)
+        if enforce_generalizable_gate:
+            ok_gate, gate_reason = validate_generalizable_card(sanitized_card)
+            if not ok_gate:
+                if logger is not None:
+                    logger.log_event(
+                        "evolution_card_rejected_by_gate",
+                        challenge_id=challenge.challenge_id,
+                        data={"reason": gate_reason, "solved": solved},
+                    )
+                return None
         if is_budget_paused and not solved and not effective_tactics and not dead_ends and not reusable:
-            return self._sanitize_card(card)
-        return self.append_card(card)
+            return sanitized_card
+        return self.append_card(sanitized_card)
+
+    def promote_verified_scripts(
+        self,
+        *,
+        challenge_id: str,
+        solve_scripts_dir: Path,
+        solved: bool,
+        custom_scripts_dir: Path | None = None,
+        dry_run_timeout_sec: float = 5.0,
+        logger: TraceLogger | None = None,
+    ) -> list[Path]:
+        """A5 Gate 2: Validate & atomically promote parameterized Python scripts from solved challenges."""
+        if not solved:
+            return []
+        sdir = Path(solve_scripts_dir)
+        if not sdir.is_dir():
+            return []
+        dest_dir = Path(custom_scripts_dir) if custom_scripts_dir is not None else self.scripts_dir
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        promoted: list[Path] = []
+        safe_cid = _safe_challenge_dirname(challenge_id)
+
+        for item in sorted(sdir.iterdir()):
+            if not item.is_file():
+                continue
+            name_low = item.name.lower()
+            if (
+                item.name.startswith(".")
+                or name_low in _EXCLUDED_SCRIPT_FILENAMES
+                or item.suffix.lower() != ".py"
+            ):
+                continue
+            try:
+                raw_bytes = item.read_bytes()
+            except OSError:
+                continue
+            if not raw_bytes or len(raw_bytes) > _MAX_PROMOTABLE_SCRIPT_BYTES:
+                if logger is not None:
+                    logger.log_event(
+                        "script_promotion_rejected",
+                        challenge_id=challenge_id,
+                        data={"script": item.name, "reason": "size_limit", "bytes": len(raw_bytes)},
+                    )
+                continue
+            try:
+                src = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            if _has_harness_introspection(src):
+                if logger is not None:
+                    logger.log_event(
+                        "script_promotion_rejected",
+                        challenge_id=challenge_id,
+                        data={"script": item.name, "reason": "harness_introspection"},
+                    )
+                continue
+            try:
+                tree = ast.parse(src, filename=item.name)
+            except SyntaxError:
+                if logger is not None:
+                    logger.log_event(
+                        "script_promotion_rejected",
+                        challenge_id=challenge_id,
+                        data={"script": item.name, "reason": "syntax_error"},
+                    )
+                continue
+            if not _script_is_parameterized(tree):
+                if logger is not None:
+                    logger.log_event(
+                        "script_promotion_rejected",
+                        challenge_id=challenge_id,
+                        data={"script": item.name, "reason": "not_parameterized"},
+                    )
+                continue
+            try:
+                proc = subprocess.run(
+                    [sys.executable, str(item), "--help"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=max(0.5, float(dry_run_timeout_sec)),
+                    check=False,
+                )
+            except (subprocess.TimeoutExpired, OSError):
+                if logger is not None:
+                    logger.log_event(
+                        "script_promotion_rejected",
+                        challenge_id=challenge_id,
+                        data={"script": item.name, "reason": "dry_run_timeout_or_error"},
+                    )
+                continue
+            if proc.returncode != 0:
+                if logger is not None:
+                    logger.log_event(
+                        "script_promotion_rejected",
+                        challenge_id=challenge_id,
+                        data={
+                            "script": item.name,
+                            "reason": f"dry_run_exit_{proc.returncode}",
+                        },
+                    )
+                continue
+
+            dest_name = f"{safe_cid}_{item.name}"
+            dest_path = dest_dir / dest_name
+            tmp_path = dest_dir / f".{dest_name}.{uuid4().hex[:8]}.tmp"
+            try:
+                with tmp_path.open("wb") as fh:
+                    fh.write(raw_bytes)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_path, dest_path)
+                promoted.append(dest_path)
+                if logger is not None:
+                    logger.log_event(
+                        "script_promoted",
+                        challenge_id=challenge_id,
+                        data={"source": str(item), "dest": str(dest_path)},
+                    )
+            except OSError:
+                try:
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+                except OSError:
+                    pass
+                continue
+        return promoted
+
+    async def run_wait_window_evolution(
+        self,
+        *,
+        challenge: ChallengeSpec,
+        blackboard: Blackboard,
+        solved: bool,
+        solve_scripts_dir: Path | None = None,
+        corpus_version: str = "*",
+        llm_router: LLMRouter | None = None,
+        budget: BudgetTracker | None = None,
+        logger: TraceLogger | None = None,
+        max_calls: int = 2,
+        max_cost_usd: float = 0.05,
+    ) -> dict[str, Any]:
+        """Preemptible wait-window self-evolution bounded by call count & USD cap."""
+        cost_before = float(budget.total_cost_usd) if budget is not None else 0.0
+        allow_llm = (
+            llm_router is not None
+            and max_calls >= 1
+            and max_cost_usd > 0.0
+        )
+        if budget is not None and llm_router is not None:
+            router_settings = getattr(llm_router, "settings", None)
+            budget_cfg = getattr(router_settings, "budget", None) if router_settings is not None else None
+            if budget_cfg is not None:
+                ok_g, _ = budget.can_continue_global(budget_cfg)
+                if not ok_g:
+                    allow_llm = False
+                elif (budget_cfg.max_total_cost_usd - budget.total_cost_usd) <= 0.0:
+                    allow_llm = False
+
+        effective_router = llm_router if allow_llm else None
+        card = await self.distill_experience(
+            challenge=challenge,
+            blackboard=blackboard,
+            solved=solved,
+            corpus_version=corpus_version,
+            llm_router=effective_router,
+            budget=budget,
+            logger=logger,
+            solve_scripts_dir=solve_scripts_dir,
+            enforce_generalizable_gate=True,
+        )
+        # Check cancellation cleanly before Gate 2 subprocess work
+        await asyncio.sleep(0)
+        promoted: list[Path] = []
+        if solved and solve_scripts_dir is not None:
+            promoted = await asyncio.to_thread(
+                self.promote_verified_scripts,
+                challenge_id=challenge.challenge_id,
+                solve_scripts_dir=solve_scripts_dir,
+                solved=solved,
+                logger=logger,
+            )
+            if promoted and card is not None:
+                merged_paths = self._dedup_preserve(
+                    [*card.reusable_script_paths, *(str(p) for p in promoted)],
+                    drop_placeholders=True,
+                )
+                card = self.append_card(card.model_copy(update={"reusable_script_paths": merged_paths}))
+        cost_after = float(budget.total_cost_usd) if budget is not None else cost_before
+        cost_delta = max(0.0, round(cost_after - cost_before, 8))
+        return {
+            "card": card,
+            "promoted_scripts": [str(p) for p in promoted],
+            "cost_usd": cost_delta,
+            "within_cap": cost_delta <= max_cost_usd + 1e-9,
+        }
 
     def retrieve_top_k(
         self,

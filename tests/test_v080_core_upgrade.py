@@ -366,14 +366,8 @@ class TestV080CoreUpgrade(unittest.IsolatedAsyncioTestCase):
                         "id": "tc_1",
                         "type": "function",
                         "function": {
-                            "name": "update_blackboard",
-                            "arguments": json.dumps(
-                                {
-                                    "entry_type": "fact",
-                                    "content": f"Discovered real token {real_flag} and placeholder flag{{example}}",
-                                    "detail": "http_client response body",
-                                }
-                            ),
+                            "name": "mock_probe",
+                            "arguments": json.dumps({"action": "probe", "target": "A-20"}),
                         },
                     }
                     return httpx.Response(
@@ -396,7 +390,13 @@ class TestV080CoreUpgrade(unittest.IsolatedAsyncioTestCase):
                 settings=settings,
                 adapter=adapter,
                 llm_router=LLMRouter(settings, transport=httpx.MockTransport(handler)),
-                tools=[MockTool()],
+                tools=[
+                    MockTool(
+                        target_responses={
+                            "probe:A-20": f"Discovered real token {real_flag} and placeholder flag{{example}}"
+                        }
+                    )
+                ],
                 budget=BudgetTracker(),
                 evolution=EvolutionMemory(settings.evolution_db_dir),
                 checkpoints=CheckpointManager(settings.checkpoints_dir),

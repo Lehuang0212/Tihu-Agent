@@ -51,6 +51,10 @@ class MockAdapter(PlatformAdapter):
             expected = copied.all_flags()
             if expected and copied.spec.total_flags != len(expected):
                 copied.spec.total_flags = len(expected)
+            if copied.submitted_flags:
+                copied.spec.correct_flags = max(copied.spec.correct_flags, len(copied.submitted_flags))
+            elif copied.spec.solved and expected:
+                copied.spec.correct_flags = max(copied.spec.correct_flags, len(expected))
             self._challenges[copied.spec.challenge_id] = copied
         self._balance_points: int = initial_points
         self._injected_messages: deque[str] = deque()
@@ -121,7 +125,16 @@ class MockAdapter(PlatformAdapter):
         ]
 
     async def list_challenges(self) -> list[ChallengeSpec]:
-        return [rec.spec.model_copy(deep=True) for rec in self._challenges.values()]
+        specs: list[ChallengeSpec] = []
+        for rec in self._challenges.values():
+            spec_copy = rec.spec.model_copy(deep=True)
+            total_expected = len(rec.all_flags()) or max(1, spec_copy.total_flags)
+            spec_copy.correct_flags = min(
+                total_expected,
+                max(spec_copy.correct_flags, len(rec.submitted_flags)),
+            )
+            specs.append(spec_copy)
+        return specs
 
     async def start_challenge(self, challenge_id: str) -> ChallengeInstance:
         rec = self._challenges.get(challenge_id)
@@ -150,11 +163,19 @@ class MockAdapter(PlatformAdapter):
             {"challenge_id": challenge_id, "answer": normalized, "expected": expected_flags}
         )
 
+        total_count = len(expected_flags) if expected_flags else max(1, rec.spec.total_flags)
+        matched_index: int | None = expected_flags.index(normalized) if normalized in expected_flags else None
+
         if rec.spec.solved:
+            solved_count = max(len(rec.submitted_flags), rec.spec.correct_flags, total_count)
             return SubmitResult(
                 accepted=True,
                 challenge_completed=True,
                 score_delta=0.0,
+                is_duplicate=True,
+                correct_flag_count=min(total_count, solved_count),
+                total_flag_count=total_count,
+                flag_index=matched_index if matched_index is not None else 0,
                 message="Challenge already completed.",
             )
 
@@ -163,31 +184,44 @@ class MockAdapter(PlatformAdapter):
                 accepted=False,
                 challenge_completed=False,
                 score_delta=0.0,
+                is_duplicate=False,
+                correct_flag_count=len(rec.submitted_flags),
+                total_flag_count=total_count,
+                flag_index=None,
                 message="Incorrect flag.",
             )
 
         if normalized in rec.submitted_flags:
             return SubmitResult(
                 accepted=True,
-                challenge_completed=len(rec.submitted_flags) >= len(expected_flags),
+                challenge_completed=len(rec.submitted_flags) >= total_count,
                 score_delta=0.0,
+                is_duplicate=True,
+                correct_flag_count=len(rec.submitted_flags),
+                total_flag_count=total_count,
+                flag_index=matched_index,
                 message=(
-                    f"Flag already submitted ({len(rec.submitted_flags)}/{len(expected_flags)})."
+                    f"Flag already submitted ({len(rec.submitted_flags)}/{total_count})."
                 ),
             )
 
         rec.submitted_flags.append(normalized)
-        per_flag_score = round(float(rec.spec.points) / max(1, len(expected_flags)), 2)
+        rec.spec.correct_flags = min(total_count, len(rec.submitted_flags))
+        per_flag_score = round(float(rec.spec.points) / max(1, total_count), 2)
         self._balance_points += int(per_flag_score)
-        completed = len(rec.submitted_flags) >= len(expected_flags)
+        completed = len(rec.submitted_flags) >= total_count
         if completed:
             rec.spec.solved = True
         return SubmitResult(
             accepted=True,
             challenge_completed=completed,
             score_delta=per_flag_score,
+            is_duplicate=False,
+            correct_flag_count=len(rec.submitted_flags),
+            total_flag_count=total_count,
+            flag_index=matched_index,
             message=(
-                f"Flag accepted ({len(rec.submitted_flags)}/{len(expected_flags)})!"
+                f"Flag accepted ({len(rec.submitted_flags)}/{total_count})!"
                 + (" Challenge completed!" if completed else " Continue for remaining flags.")
             ),
         )

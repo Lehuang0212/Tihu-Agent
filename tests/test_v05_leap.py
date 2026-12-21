@@ -525,6 +525,7 @@ class TestV05Leap(unittest.IsolatedAsyncioTestCase):
                 msgs = body["messages"]
                 sys_txt = msgs[0]["content"]
                 user_txt = msgs[1]["content"]
+                runtime_txt = msgs[2]["content"] if len(msgs) > 2 else ""
                 tools = body.get("tools") or []
                 tool_msgs = [m for m in msgs if m.get("role") == "tool"]
 
@@ -551,7 +552,7 @@ class TestV05Leap(unittest.IsolatedAsyncioTestCase):
                             "usage": {"prompt_tokens": 100, "completion_tokens": 20},
                         },
                     )
-                if "Pro 王牌接管攻坚" in user_txt:
+                if "Pro 王牌接管攻坚" in runtime_txt:
                     self.assertEqual(body["model"], settings.llm.pro_model)
                     pro_takeover_calls += 1
                     if len(tool_msgs) == 0:

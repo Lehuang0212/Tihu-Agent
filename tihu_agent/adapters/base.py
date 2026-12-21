@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from datetime import datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -30,6 +31,7 @@ class ChallengeSpec(BaseModel):
     difficulty: ChallengeDifficulty = "medium"
     points: int = 100
     total_flags: int = 1
+    correct_flags: int = 0
     target_url: str | None = None
     attachments: list[str] = Field(default_factory=list)
     solved: bool = False
@@ -52,7 +54,21 @@ class SubmitResult(BaseModel):
     accepted: bool
     challenge_completed: bool
     score_delta: float = 0.0
+    is_duplicate: bool = False
+    correct_flag_count: int | None = None
+    total_flag_count: int | None = None
+    flag_index: int | None = None
     message: str = ""
+
+    @property
+    def is_new_flag_accepted(self) -> bool:
+        """True only when this submission newly accepted a previously uncredited flag."""
+        if not self.accepted or self.is_duplicate:
+            return False
+        msg_low = (self.message or "").lower()
+        if self.score_delta == 0.0 and ("duplicate" in msg_low or "already accepted" in msg_low):
+            return False
+        return True
 
 
 class HintInfo(BaseModel):
@@ -62,6 +78,23 @@ class HintInfo(BaseModel):
     cost_points: int
     unlocked: bool = False
     content: str | None = None
+    available: bool = True
+    tier: int = 1
+    deduction_mode: Literal["wallet", "score_penalty"] = "wallet"
+
+
+class PlatformTimeSync(BaseModel):
+    """Authoritative platform competition/challenge status snapshot for stream preemption & freeze recovery."""
+
+    server_time_utc: datetime | None = None
+    active_challenge_id: str | None = None
+    challenge_expired: bool = False
+    challenge_remaining_sec: float | None = None
+    waiting_for_next: bool = False
+    stream_finished: bool = False
+    team_score: int | None = None
+    reason: str = ""
+    raw_status: dict[str, Any] = Field(default_factory=dict)
 
 
 class PlatformAPIError(RuntimeError):
@@ -118,3 +151,25 @@ class PlatformAdapter(ABC):
     async def is_stream_finished(self) -> bool:
         """Optional hook indicating the stream competition has definitively ended."""
         return False
+
+    async def checkin(self) -> dict[str, Any]:
+        """Optional startup handshake / heartbeat with the competition platform."""
+        return {}
+
+    def supports_reset(self) -> bool:
+        """Return True if the platform supports paid/guarded target environment reset."""
+        return False
+
+    async def reset_challenge(self, challenge_id: str, *, reason: str = "") -> ChallengeInstance:
+        """Optional guarded environment reset for a stuck/broken target instance."""
+        raise NotImplementedError(f"{type(self).__name__} does not support reset_challenge().")
+
+    async def sync_platform_status(
+        self, active_challenge_id: str | None = None
+    ) -> PlatformTimeSync | None:
+        """Optional authoritative status poll for 51% early switch / expiry preemption / freeze resync."""
+        return None
+
+    async def reset_client(self) -> None:
+        """Optional hook to close and recreate pooled HTTP sockets after sandbox freeze or transport errors."""
+        return None

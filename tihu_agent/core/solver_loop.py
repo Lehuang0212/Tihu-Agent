@@ -9,12 +9,14 @@ import hashlib
 import inspect
 import json
 import re
+import secrets
 import time
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal
 
 from pydantic import BaseModel, Field
 
+import config.settings as _settings_mod
 from config.settings import Settings
 from tihu_agent.adapters.base import ChallengeInstance, ChallengeSpec, PlatformAdapter, SubmitResult
 from tihu_agent.core.blackboard import (
@@ -23,6 +25,7 @@ from tihu_agent.core.blackboard import (
     filter_stale_host_items,
     shorten_evidence_ref,
 )
+import tihu_agent.core.budget as _budget_mod
 from tihu_agent.core.budget import BudgetTracker, HintChestPolicy, SchedulePhase
 from tihu_agent.core.evidence_store import EvidenceStore
 from tihu_agent.core.evolution import EvolutionMemory
@@ -35,6 +38,7 @@ from tihu_agent.core.llm_router import (
     _extract_json_dict,
     build_epoch_initial_messages,
 )
+import tihu_agent.core.pre_recon as _pre_recon_mod
 from tihu_agent.core.pre_recon import (
     is_placeholder_flag_string,
     persist_pre_recon_log,
@@ -47,6 +51,7 @@ from tihu_agent.evaluation.review import (
     detect_repetitive_tool_loop,
     normalize_tool_call_signature,
 )
+import tihu_agent.tools.base as _tools_base_mod
 from tihu_agent.tools.base import (
     BaseTool,
     ToolRegistry,
@@ -54,11 +59,233 @@ from tihu_agent.tools.base import (
     scoped_tool_context,
     terminate_scope_subprocesses,
 )
+import tihu_agent.tools.context_tool as _context_tool_mod
 from tihu_agent.tools.context_tool import archive_overflow_messages, estimate_messages_tokens
 from tihu_agent.tools.ledger_tool import LedgerQueryTool
 from tihu_agent.utils.checkpoint import CheckpointManager
 from tihu_agent.utils.logger import TraceLogger
 from tihu_agent.workers.subagent import IntentObservation, IntentTicket, IntentWorker
+
+CloseKind = Literal["ttl_renewal", "slice_yield", "final_close", "no_tool_stop"]
+
+_RECENT_OUTPUT_EXCLUDED_TOOLS: frozenset[str] = frozenset(
+    ("search_docs", "update_blackboard", "query_ledger", "read_context", "submit_flag")
+)
+
+
+def _is_new_flag_accepted(res: SubmitResult | None) -> bool:
+    if res is None or not res.accepted:
+        return False
+    val = getattr(res, "is_new_flag_accepted", None)
+    if val is not None:
+        return bool(val)
+    if bool(getattr(res, "is_duplicate", False)):
+        return False
+    return True
+
+
+def _bb_effective_correct_flags(bb: Blackboard | None) -> int:
+    if bb is None:
+        return 0
+    if hasattr(bb, "effective_correct_flags"):
+        try:
+            return max(0, int(bb.effective_correct_flags))
+        except (TypeError, ValueError):
+            pass
+    return len(bb.discovered_flags)
+
+
+def _bb_effective_total_flags(bb: Blackboard | None, fallback_total: int = 1) -> int:
+    base = max(1, int(fallback_total or 1))
+    if bb is None:
+        return base
+    if hasattr(bb, "effective_total_flags"):
+        try:
+            return max(base, int(bb.effective_total_flags))
+        except (TypeError, ValueError):
+            pass
+    return base
+
+
+def _bb_remaining_flags(bb: Blackboard | None, fallback_total: int = 1) -> int:
+    if bb is not None and hasattr(bb, "remaining_flags"):
+        try:
+            return max(0, int(bb.remaining_flags))
+        except (TypeError, ValueError):
+            pass
+    return max(0, _bb_effective_total_flags(bb, fallback_total) - _bb_effective_correct_flags(bb))
+
+
+def _record_flag_submission(
+    bb: Blackboard | None,
+    flag: str,
+    res: SubmitResult,
+    *,
+    step: int = 0,
+    evidence_ref: str = "",
+    fact_prefix: str = "Accepted flag",
+) -> bool:
+    if bb is None:
+        return _is_new_flag_accepted(res)
+    fn = getattr(bb, "record_flag_submission_result", None)
+    if callable(fn):
+        recorded = bool(
+            fn(
+                flag,
+                res,
+                step=step,
+                evidence_ref=evidence_ref,
+                fact_prefix=fact_prefix,
+            )
+        )
+        if not res.accepted:
+            bb.add_rejected_flag(flag, step=step)
+        return recorded
+    if res.accepted:
+        if not _is_new_flag_accepted(res):
+            return False
+        added = bb.add_flag(flag, step=step)
+        bb.add_fact(
+            f"{fact_prefix}: {flag}",
+            evidence=res.message,
+            evidence_refs=[evidence_ref] if evidence_ref else [],
+            step=step,
+            state="verified",
+        )
+        return added
+    bb.add_rejected_flag(flag, step=step)
+    return False
+
+
+def _is_malformed_non_ascii_flag(answer: str) -> bool:
+    if any(ord(c) < 0x20 or ord(c) > 0x7E for c in answer):
+        return True
+    if "\\x" in answer.lower():
+        return True
+    return False
+
+
+def _validate_flag_candidate_format(
+    cand: str,
+    context_before: str = "",
+    context_after: str = "",
+) -> tuple[bool, str]:
+    fn = getattr(_pre_recon_mod, "validate_flag_candidate_format", None)
+    if callable(fn):
+        ok, reason = fn(cand, context_before=context_before, context_after=context_after)
+        return bool(ok), str(reason)
+    if not cand or _is_malformed_non_ascii_flag(cand):
+        return False, "malformed_non_ascii"
+    if is_placeholder_flag_string(cand, context_before):
+        return False, "placeholder"
+    return True, "ok"
+
+
+def _compute_multi_flag_multiplier(
+    budget_cfg: Any,
+    *,
+    total_flags: int = 1,
+    multi_flag_detected: bool = False,
+) -> float:
+    fn = getattr(_budget_mod, "compute_multi_flag_multiplier", None)
+    if callable(fn):
+        return float(
+            fn(
+                budget_cfg,
+                total_flags=total_flags,
+                multi_flag_detected=multi_flag_detected,
+            )
+        )
+    max_mult = float(getattr(budget_cfg, "multi_flag_max_multiplier", 6.0) or 6.0)
+    base_mult = float(getattr(budget_cfg, "multi_flag_step_multiplier", 3.0) or 3.0)
+    eff_total = max(1, int(total_flags or 1))
+    if eff_total > 1:
+        return float(min(max_mult, max(1.0, float(eff_total))))
+    if multi_flag_detected:
+        return float(min(max_mult, max(1.0, base_mult)))
+    return 1.0
+
+
+def _resolve_context_thresholds(settings: Settings, tier: ModelTier = "fast") -> dict[str, int]:
+    fn = getattr(_settings_mod, "resolve_context_thresholds", None)
+    if callable(fn):
+        raw = fn(settings, tier)
+        if isinstance(raw, dict):
+            return {
+                "archive_max_tokens": int(
+                    raw["archive_max_tokens"]
+                    if raw.get("archive_max_tokens") is not None
+                    else (
+                        raw["max_est_tokens"]
+                        if raw.get("max_est_tokens") is not None
+                        else getattr(settings.budget, "context_archive_max_tokens", 160000)
+                    )
+                ),
+                "low_watermark_tokens": int(
+                    raw["low_watermark_tokens"]
+                    if raw.get("low_watermark_tokens") is not None
+                    else (
+                        raw["archive_low_watermark_tokens"]
+                        if raw.get("archive_low_watermark_tokens") is not None
+                        else getattr(settings.budget, "context_archive_low_watermark_tokens", 100000)
+                    )
+                ),
+                "keep_recent_turns": int(
+                    raw["keep_recent_turns"]
+                    if raw.get("keep_recent_turns") is not None
+                    else (
+                        raw["archive_keep_recent_turns"]
+                        if raw.get("archive_keep_recent_turns") is not None
+                        else getattr(settings.budget, "context_archive_keep_recent_turns", 8)
+                    )
+                ),
+                "chap_token_threshold": int(
+                    raw["chap_token_threshold"]
+                    if raw.get("chap_token_threshold") is not None
+                    else getattr(settings.budget, "chap_token_threshold", 220000)
+                ),
+            }
+    return {
+        "archive_max_tokens": int(getattr(settings.budget, "context_archive_max_tokens", 160000) or 160000),
+        "low_watermark_tokens": int(
+            getattr(settings.budget, "context_archive_low_watermark_tokens", 100000) or 100000
+        ),
+        "keep_recent_turns": int(getattr(settings.budget, "context_archive_keep_recent_turns", 8) or 8),
+        "chap_token_threshold": int(getattr(settings.budget, "chap_token_threshold", 220000) or 220000),
+    }
+
+
+def _wrap_untrusted_tool_output(tool_name: str, text: str, *, nonce: str) -> str:
+    fn = getattr(_tools_base_mod, "wrap_untrusted_tool_output", None)
+    if callable(fn):
+        return str(fn(tool_name, text, nonce=nonce))
+    return text
+
+
+def _ends_with_complete_turn(messages: list[dict[str, Any]]) -> bool:
+    fn = getattr(_context_tool_mod, "ends_with_complete_turn", None)
+    if callable(fn):
+        return bool(fn(messages))
+    if not messages:
+        return False
+    last = messages[-1]
+    role = last.get("role")
+    if role == "assistant" and last.get("tool_calls"):
+        return False
+    if role == "tool":
+        tool_ids: set[str] = set()
+        idx = len(messages) - 1
+        while idx >= 0 and messages[idx].get("role") == "tool":
+            tid = messages[idx].get("tool_call_id")
+            if tid:
+                tool_ids.add(str(tid))
+            idx -= 1
+        if idx < 0 or messages[idx].get("role") != "assistant":
+            return False
+        tcs = messages[idx].get("tool_calls") or []
+        expected_ids = {str(tc.get("id")) for tc in tcs if isinstance(tc, dict) and tc.get("id")}
+        return bool(expected_ids) and expected_ids.issubset(tool_ids)
+    return True
 
 
 class ChallengeCheckpoint(BaseModel):
@@ -103,6 +330,8 @@ class ChallengeCheckpoint(BaseModel):
     multi_flag_detected: bool = False
     promising_bonus_granted: bool = False
     revive_pending: bool = False
+    budget_grace_wrapup_used: int = 0
+    emergency_step_bonus: int = 0
     # v0.8.2 Dual-anchor auto-RAG & tool diagnostic state
     injected_rag_doc_ids: list[str] = Field(default_factory=list)
     auto_rag_triggers: int = 0
@@ -112,6 +341,13 @@ class ChallengeCheckpoint(BaseModel):
     served_rag_doc_ids: list[str] = Field(default_factory=list)
     binary_fn_not_found_streak: int = 0
     lifted_soft404_urls: list[str] = Field(default_factory=list)
+    # v0.9.0 Sprint 2: Aliyun stream reset lock, target reachability & finals guidance
+    reset_used: bool = False
+    target_ever_reachable: bool = False
+    consecutive_target_unreachable: int = 0
+    first_unreachable_step: int = -1
+    last_unreachable_step: int = -1
+    pending_injected_messages: list[str] = Field(default_factory=list)
     container_started_mono: float | None = Field(default=None, exclude=True)
 
 
@@ -184,6 +420,7 @@ class _SolverRuntimeContext:
         current_step: int = 0,
         effective_step_limit: int | None = None,
         scripts_dir: Path | None = None,
+        max_failed_flag_submits_per_slice: int = 3,
     ) -> None:
         self.adapter = adapter
         self.logger = logger
@@ -197,6 +434,8 @@ class _SolverRuntimeContext:
         self.rule_out_recorded: bool = False
         self.multi_flag_detected: bool = False
         self.failed_flag_submits_this_turn: int = 0
+        self.failed_flag_submits_this_slice: int = 0
+        self.max_failed_flag_submits_per_slice: int = max(1, int(max_failed_flag_submits_per_slice or 3))
         self.last_flag_submit_mono: float = 0.0
 
 
@@ -237,6 +476,15 @@ class SubmitFlagTool(BaseTool):
         answer = str(kwargs.get("answer", "")).strip()
         if not answer:
             return ToolResult(ok=False, summary="Empty answer cannot be submitted.", error="empty_answer")
+        if _is_malformed_non_ascii_flag(answer):
+            return ToolResult(
+                ok=False,
+                summary=(
+                    "Refused to submit malformed flag containing non-ASCII, control characters, "
+                    "or raw '\\x' escape garbage. Verify clean printable ASCII flag text first."
+                ),
+                error="malformed_non_ascii_flag",
+            )
         if _is_placeholder_flag(answer):
             return ToolResult(
                 ok=False,
@@ -247,11 +495,26 @@ class SubmitFlagTool(BaseTool):
                 error="placeholder_flag",
             )
         if ctx.blackboard is not None and answer in ctx.blackboard.discovered_flags:
+            c_cur = _bb_effective_correct_flags(ctx.blackboard)
+            t_cur = _bb_effective_total_flags(ctx.blackboard)
+            r_cur = _bb_remaining_flags(ctx.blackboard)
             return ToolResult(
                 ok=True,
                 summary=(
                     f"Flag '{answer}' was ALREADY accepted and recorded earlier. "
+                    f"当前权威进度 {c_cur}/{t_cur} (仍缺 {r_cur})。"
                     "Do not resubmit; continue hunting remaining uncollected flags."
+                ),
+            )
+        if ctx.blackboard is not None and answer in (getattr(ctx.blackboard, "duplicate_flags", None) or []):
+            c_cur = _bb_effective_correct_flags(ctx.blackboard)
+            t_cur = _bb_effective_total_flags(ctx.blackboard)
+            r_cur = _bb_remaining_flags(ctx.blackboard)
+            return ToolResult(
+                ok=True,
+                summary=(
+                    f"[409 重复槽位·非新进度] 当前权威进度 {c_cur}/{t_cur} (仍缺 {r_cur})。"
+                    f"Flag '{answer}' 已被平台标记为重复槽位，请勿重复提交，继续寻找其余未解 Flag。"
                 ),
             )
         if ctx.blackboard is not None and ctx.blackboard.is_flag_rejected(answer):
@@ -262,6 +525,16 @@ class SubmitFlagTool(BaseTool):
                     "negative blacklist. Do not resubmit this string."
                 ),
                 error="rejected_flag_cached",
+            )
+        if ctx.failed_flag_submits_this_slice >= ctx.max_failed_flag_submits_per_slice:
+            return ToolResult(
+                ok=False,
+                summary=(
+                    f"Slice failed flag submission cap reached "
+                    f"({ctx.failed_flag_submits_this_slice}/{ctx.max_failed_flag_submits_per_slice}). "
+                    "Stop guessing flags in this slice and verify target exploitation empirically."
+                ),
+                error="submit_slice_cap_reached",
             )
         if ctx.failed_flag_submits_this_turn >= 1:
             return ToolResult(
@@ -280,12 +553,15 @@ class SubmitFlagTool(BaseTool):
         ctx.last_flag_submit_mono = time.monotonic()
 
         res = await ctx.adapter.submit_answer(ctx.challenge_id, answer)
+        new_flag_accepted = _is_new_flag_accepted(res)
         if ctx.logger is not None:
             ctx.logger.log_event(
                 "flag_submit",
                 challenge_id=ctx.challenge_id,
                 data={
                     "accepted": res.accepted,
+                    "is_duplicate": bool(getattr(res, "is_duplicate", False)),
+                    "is_new_flag_accepted": new_flag_accepted,
                     "completed": res.challenge_completed,
                     "score_delta": res.score_delta,
                     "flag_sha256_prefix": _flag_sha256_prefix(answer),
@@ -293,39 +569,55 @@ class SubmitFlagTool(BaseTool):
                     "msg": res.message[:120],
                 },
             )
+        recorded_new = _record_flag_submission(
+            ctx.blackboard,
+            answer,
+            res,
+            step=ctx.current_step,
+            evidence_ref=f"platform_submit:{ctx.challenge_id}",
+            fact_prefix="Accepted flag",
+        )
         if res.accepted:
-            added = False
-            if ctx.blackboard is not None:
-                added = ctx.blackboard.add_flag(answer, step=ctx.current_step)
-                ctx.blackboard.add_fact(
-                    f"Accepted flag: {answer}",
-                    evidence=res.message,
-                    evidence_refs=[f"platform_submit:{ctx.challenge_id}"],
-                    step=ctx.current_step,
-                    state="verified",
-                )
-                if added:
-                    ctx.blackboard_progressed = True
+            c_cur = _bb_effective_correct_flags(ctx.blackboard)
+            t_cur = _bb_effective_total_flags(ctx.blackboard)
+            r_cur = _bb_remaining_flags(ctx.blackboard)
             if not res.challenge_completed:
                 ctx.multi_flag_detected = True
             ctx.solved_result = res
+            if not new_flag_accepted:
+                return ToolResult(
+                    ok=True,
+                    summary=(
+                        f"[409 重复槽位·非新进度] 当前权威进度 {c_cur}/{t_cur} (仍缺 {r_cur})。"
+                        f" {res.message} 请勿重复提交已验收槽位，继续搜寻其余未解 Flag。"
+                    ),
+                )
+            if recorded_new:
+                ctx.blackboard_progressed = True
+            ctx.failed_flag_submits_this_slice = 0
             if res.challenge_completed:
                 return ToolResult(
                     ok=True,
                     summary=f"CHALLENGE COMPLETED! {res.message} (score_delta={res.score_delta})",
                 )
-            if not added and "Duplicate" in res.message:
+            if not recorded_new and "Duplicate" in res.message:
                 return ToolResult(
                     ok=True,
-                    summary=f"Flag already recorded earlier ({res.message}). Continue hunting remaining flags.",
+                    summary=(
+                        f"[409 重复槽位·非新进度] 当前权威进度 {c_cur}/{t_cur} (仍缺 {r_cur})。"
+                        f" ({res.message}) Continue hunting remaining flags."
+                    ),
                 )
             return ToolResult(
                 ok=True,
-                summary=f"PARTIAL FLAG ACCEPTED! {res.message} (score_delta={res.score_delta}) — continue for remaining flags.",
+                summary=(
+                    f"PARTIAL FLAG ACCEPTED! 当前权威进度 {c_cur}/{t_cur} (仍缺 {r_cur}) | "
+                    f"{res.message} (score_delta={res.score_delta}) — continue for remaining flags."
+                ),
             )
         ctx.failed_flag_submits_this_turn += 1
+        ctx.failed_flag_submits_this_slice += 1
         if ctx.blackboard is not None:
-            ctx.blackboard.add_rejected_flag(answer)
             ctx.blackboard.rule_out(
                 f"flag_candidate:{answer}",
                 reason=f"平台拒收答案: {res.message[:120]}",
@@ -514,6 +806,8 @@ class SolverLoop:
         checkpoints: CheckpointManager,
         logger: TraceLogger,
         evidence_store: EvidenceStore | None = None,
+        prompt_fence_nonce: str | None = None,
+        reset_used_challenge_ids: list[str] | None = None,
     ) -> None:
         self.settings = settings
         self.adapter = adapter
@@ -523,8 +817,19 @@ class SolverLoop:
         self.checkpoints = checkpoints
         self.logger = logger
         self.evidence_store = evidence_store
+        self.prompt_fence_nonce: str = (prompt_fence_nonce or "").strip() or secrets.token_hex(16)
+        self._orch_reset_used_ids: list[str] = (
+            reset_used_challenge_ids if reset_used_challenge_ids is not None else []
+        )
 
-        self._ctx = _SolverRuntimeContext(adapter, logger=logger)
+        max_failed_slice = max(
+            1, int(getattr(settings.budget, "max_failed_flag_submits_per_slice", 3) or 3)
+        )
+        self._ctx = _SolverRuntimeContext(
+            adapter,
+            logger=logger,
+            max_failed_flag_submits_per_slice=max_failed_slice,
+        )
         self._last_flag_submit_mono: float = 0.0
 
         def _get_active_challenge_id() -> str:
@@ -595,6 +900,7 @@ class SolverLoop:
             tools=worker_tools,
             budget=budget,
             logger=logger,
+            prompt_fence_nonce=self.prompt_fence_nonce,
         )
 
     @staticmethod
@@ -1109,6 +1415,57 @@ class SolverLoop:
                 state.binary_fn_not_found_streak = 0
         return ""
 
+    def _build_solve_scripts_summary(self, challenge_id: str) -> str:
+        scripts_dir = self.settings.ensure_challenge_workspace(challenge_id)
+        existing_scripts = sorted(p.name for p in scripts_dir.iterdir() if p.is_file())[:12]
+        scripts_desc = ", ".join(existing_scripts) if existing_scripts else "暂无"
+        return f"目录: `{scripts_dir}` | 已有脚本: {scripts_desc}"
+
+    def _call_build_epoch_initial_messages(
+        self,
+        *,
+        challenge: ChallengeSpec,
+        skill_content: str,
+        blackboard_snapshot: str,
+        experiences_md: str,
+        handoff_summary: str | None = None,
+        auto_rag_md: str = "",
+        solve_scripts_summary: str = "",
+    ) -> list[dict[str, Any]]:
+        sig_params = inspect.signature(build_epoch_initial_messages).parameters
+        kwargs: dict[str, Any] = {
+            "system_prompt": self.system_prompt,
+            "challenge": challenge,
+            "skill_content": skill_content,
+            "blackboard_snapshot": blackboard_snapshot,
+            "experiences_md": experiences_md,
+            "handoff_summary": handoff_summary,
+        }
+        if "auto_rag_md" in sig_params:
+            kwargs["auto_rag_md"] = auto_rag_md
+        elif auto_rag_md:
+            kwargs["experiences_md"] = (
+                f"{experiences_md}\n\n{auto_rag_md}" if experiences_md.strip() else auto_rag_md
+            )
+        if "solve_scripts_summary" in sig_params:
+            kwargs["solve_scripts_summary"] = solve_scripts_summary
+        if "prompt_fence_nonce" in sig_params:
+            kwargs["prompt_fence_nonce"] = self.prompt_fence_nonce
+        return build_epoch_initial_messages(**kwargs)
+
+    def _rebuild_messages_preserving_prefix(
+        self,
+        existing_messages: list[dict[str, Any]],
+        fresh_messages: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        if (
+            len(existing_messages) >= 2
+            and existing_messages[0].get("content") == self.system_prompt
+            and len(fresh_messages) >= 3
+        ):
+            return [existing_messages[0], existing_messages[1], *fresh_messages[2:]]
+        return fresh_messages
+
     def _build_fresh_epoch_messages(
         self,
         challenge: ChallengeSpec,
@@ -1117,13 +1474,13 @@ class SolverLoop:
     ) -> list[dict[str, Any]]:
         skill_content = load_skill_prompts(self.settings.prompts_dir, challenge)
         experiences_md = self._retrieve_experiences_md(challenge, blackboard)
-        return build_epoch_initial_messages(
-            system_prompt=self.system_prompt,
+        return self._call_build_epoch_initial_messages(
             challenge=challenge,
             skill_content=skill_content,
             blackboard_snapshot=blackboard.to_snapshot_markdown(),
             experiences_md=experiences_md,
             handoff_summary=handoff_summary,
+            solve_scripts_summary=self._build_solve_scripts_summary(challenge.challenge_id),
         )
 
     def _save_checkpoint(self, state: ChallengeCheckpoint) -> None:
@@ -1140,7 +1497,7 @@ class SolverLoop:
         self,
         state: ChallengeCheckpoint,
         *,
-        reset_messages: bool,
+        reset_messages: bool = False,
         on_lifecycle_event: Callable[[str, bool], None] | None = None,
     ) -> bool | None:
         """Close active challenge container so active slots (<=3) are freed cleanly."""
@@ -1195,14 +1552,23 @@ class SolverLoop:
             base_steps = int(self.settings.budget.challenge_max_steps)
         effective_steps = base_steps
         cost_mult = 1.0
-        if state.multi_flag_detected:
+        effective_total = _bb_effective_total_flags(state.blackboard)
+        mf_mult = _compute_multi_flag_multiplier(
+            self.settings.budget,
+            total_flags=effective_total,
+            multi_flag_detected=state.multi_flag_detected,
+        )
+        if mf_mult > 1.0:
             effective_steps = max(
                 effective_steps,
-                int(round(base_steps * self.settings.budget.multi_flag_step_multiplier)),
+                int(round(base_steps * mf_mult)),
             )
-            cost_mult = max(cost_mult, float(self.settings.budget.multi_flag_cost_multiplier))
+            cost_mult = max(cost_mult, mf_mult)
         elif state.promising_bonus_granted:
             effective_steps = base_steps + int(self.settings.budget.promising_step_bonus)
+        emergency_bonus = max(0, int(getattr(state, "emergency_step_bonus", 0) or 0))
+        if emergency_bonus > 0:
+            effective_steps += emergency_bonus
         cstats = self.budget.get_challenge_stats(state.challenge_id)
         cstats.cost_limit_multiplier = cost_mult
         active_ctx = _ACTIVE_SOLVER_CTX.get()
@@ -1270,13 +1636,21 @@ class SolverLoop:
             )
 
         initial_force_pro_takeover = False
+        was_revive_pending = bool(state.revive_pending)
         if state.revive_pending:
             state.revive_pending = False
             state.stagnant_rounds = 0
             initial_force_pro_takeover = True
             state.last_reason_note = "停滞复活重战：禁止重复死胡同，优先全面重构视角或直接由 Pro 接管破局"
 
-        if challenge.total_flags > 1 and not state.multi_flag_detected:
+        sync_fn = getattr(state.blackboard, "sync_platform_flag_progress", None)
+        if callable(sync_fn):
+            sync_fn(
+                correct_flags=int(getattr(challenge, "correct_flags", 0) or 0),
+                total_flags=int(challenge.total_flags or 1),
+            )
+
+        if _bb_effective_total_flags(state.blackboard, challenge.total_flags) > 1 and not state.multi_flag_detected:
             state.multi_flag_detected = True
 
         # Check budget BEFORE starting container so exhausted challenges never spin up for 3-5s
@@ -1328,6 +1702,21 @@ class SolverLoop:
             state.instance_target_url = new_url
             state.instance_connection_info = dict(instance.connection_info or {})
             state.container_started_mono = time.monotonic()
+            inst_rem_raw = (
+                instance.metadata.get("remaining_sec")
+                if isinstance(getattr(instance, "metadata", None), dict)
+                else None
+            )
+            if inst_rem_raw is None and isinstance(instance.connection_info, dict):
+                inst_rem_raw = instance.connection_info.get("remaining_sec")
+            if inst_rem_raw is not None:
+                try:
+                    inst_rem_val = float(inst_rem_raw)
+                    if inst_rem_val > 0.0:
+                        if max_duration_sec is None or inst_rem_val < float(max_duration_sec):
+                            max_duration_sec = inst_rem_val
+                except (TypeError, ValueError):
+                    pass
             # P0-8: Explicitly invalidate stale auth_sessions on every container rebuild (even if IP is reused)
             if state.instance_generation > 1:
                 invalidated_sessions = 0
@@ -1367,6 +1756,9 @@ class SolverLoop:
         scope_key = f"{self.budget.run_clock.run_id}:{challenge.challenge_id}:g{state.instance_generation}"
         scripts_dir_active = self.settings.ensure_challenge_workspace(challenge.challenge_id)
         round_deadline = (time.monotonic() + float(max_duration_sec)) if max_duration_sec is not None else None
+        max_failed_slice = max(
+            1, int(getattr(self.settings.budget, "max_failed_flag_submits_per_slice", 3) or 3)
+        )
         task_ctx = _SolverRuntimeContext(
             self.adapter,
             logger=self.logger,
@@ -1374,11 +1766,14 @@ class SolverLoop:
             blackboard=state.blackboard,
             effective_step_limit=eff_step_limit,
             scripts_dir=scripts_dir_active,
+            max_failed_flag_submits_per_slice=max_failed_slice,
         )
         self._ctx.challenge_id = challenge.challenge_id
         self._ctx.blackboard = state.blackboard
         self._ctx.effective_step_limit = eff_step_limit
         self._ctx.scripts_dir = scripts_dir_active
+        self._ctx.failed_flag_submits_this_slice = 0
+        self._ctx.max_failed_flag_submits_per_slice = max_failed_slice
 
         with scoped_tool_context(scope_str), _scoped_solver_ctx(task_ctx):
             for reg in (self.registry, self.intent_worker.registry):
@@ -1405,6 +1800,7 @@ class SolverLoop:
                         has_uncovered_coverage=has_uncovered_coverage,
                         schedule_mode=schedule_mode,
                         initial_force_pro_takeover=initial_force_pro_takeover,
+                        was_revive_pending=was_revive_pending,
                         on_lifecycle_event=on_lifecycle_event,
                         scope_key=scope_key,
                         ctx=task_ctx,
@@ -1426,6 +1822,7 @@ class SolverLoop:
                         has_uncovered_coverage=has_uncovered_coverage,
                         schedule_mode=schedule_mode,
                         initial_force_pro_takeover=initial_force_pro_takeover,
+                        was_revive_pending=was_revive_pending,
                         on_lifecycle_event=on_lifecycle_event,
                         scope_key=scope_key,
                         ctx=task_ctx,
@@ -1545,6 +1942,307 @@ class SolverLoop:
                 )
             )
 
+    @staticmethod
+    def _has_platform_unlocked_hint(bb: Blackboard) -> bool:
+        return any(not str(h).startswith("[Human Guidance]") for h in (bb.unlocked_hints or []))
+
+    def _ttl_guard_enabled(self, effective_schedule_mode: str) -> bool:
+        if effective_schedule_mode == "single_challenge_stream" and bool(
+            getattr(self.settings.budget, "stream_disable_container_ttl_guard", True)
+        ):
+            return False
+        return float(self.settings.budget.container_ttl_guard_sec or 0.0) > 0.0
+
+    def _local_session_timeout_enabled(self) -> bool:
+        fn = getattr(self.settings.budget, "local_session_timeout_enabled", None)
+        if callable(fn):
+            return bool(fn())
+        return self.settings.budget.schedule_mode != "single_challenge_stream"
+
+    async def _safe_poll_injected_message(
+        self,
+        *,
+        state: ChallengeCheckpoint,
+        challenge_id: str,
+    ) -> str | None:
+        """Safely poll optional finals human guidance and persist into locked Blackboard footer."""
+        try:
+            msg = await self.adapter.poll_injected_message()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.logger.log_event(
+                "injected_message_poll_warning",
+                challenge_id=challenge_id,
+                data={"error": f"{type(exc).__name__}: {str(exc)[:180]}"},
+            )
+            return None
+        clean = str(msg or "").strip()
+        if not clean:
+            return None
+        if clean not in state.pending_injected_messages:
+            state.pending_injected_messages.append(clean)
+        guidance_tag = f"[Human Guidance] {clean}"
+        if guidance_tag not in state.blackboard.unlocked_hints:
+            state.blackboard.unlocked_hints.append(guidance_tag)
+        self.logger.log_event(
+            "human_guidance_injected",
+            challenge_id=challenge_id,
+            data={"preview": clean[:160], "step": state.global_step},
+        )
+        return clean
+
+    @staticmethod
+    def _classify_target_reachability(tool_name: str, result: ToolResult) -> Literal["reachable", "unreachable", "neutral"]:
+        """Classify whether a target-facing tool observed a reachable or dead target."""
+        if tool_name not in ("http_client", "batch_probe", "browser_inspect", "agent_prober", "bash_exec", "python_exec"):
+            return "neutral"
+        blob = f"{result.error or ''} {result.summary or ''}".lower()
+        unreach_markers = (
+            "connection refused",
+            "connecterror",
+            "connecttimeout",
+            "connection reset",
+            "connectionreseterror",
+            "err_connection_refused",
+            "network is unreachable",
+            "no route to host",
+            "remoteprotocolerror",
+            "failed to establish a new connection",
+            "max retries exceeded",
+            "readtimeout",
+            "timed out",
+        )
+        if not result.ok and (
+            result.error in ("timeout", "network_error", "connect_error")
+            or any(m in blob for m in unreach_markers)
+        ):
+            return "unreachable"
+        if tool_name in ("http_client", "batch_probe", "browser_inspect", "agent_prober") and result.ok:
+            return "reachable"
+        if tool_name in ("bash_exec", "python_exec") and result.ok and ("http/" in blob or "status=" in blob or "200" in blob):
+            return "reachable"
+        return "neutral"
+
+    async def _check_platform_status_and_freeze(
+        self,
+        *,
+        challenge: ChallengeSpec,
+        state: ChallengeCheckpoint,
+        effective_schedule_mode: str,
+        last_sync_mono: float,
+        consecutive_conn_errors: int,
+        round_deadline: float | None,
+    ) -> tuple[bool, float | None, float]:
+        """Detect freeze-thaw jumps and run 30s / freeze / 3-conn-error platform status preemption."""
+        now_mono = time.monotonic()
+        jumped, jump_delta = self.budget.run_clock.detect_freeze_jump()
+        if jumped:
+            self.logger.log_event(
+                "sandbox_freeze_resume_detected",
+                challenge_id=challenge.challenge_id,
+                data={"jump_sec": round(jump_delta, 2), "step": state.global_step},
+            )
+            reset_fn = getattr(self.adapter, "reset_client", None)
+            if callable(reset_fn):
+                try:
+                    await reset_fn()
+                except Exception:
+                    pass
+
+        sync_interval = max(
+            1.0,
+            float(getattr(self.settings.budget, "stream_status_sync_interval_sec", 30.0) or 30.0),
+        )
+        should_sync = jumped or (
+            effective_schedule_mode == "single_challenge_stream"
+            and (
+                (now_mono - last_sync_mono) >= sync_interval
+                or consecutive_conn_errors >= 3
+            )
+        )
+        if not should_sync:
+            return False, round_deadline, last_sync_mono
+
+        sync_fn = getattr(self.adapter, "sync_platform_status", None)
+        if not callable(sync_fn):
+            return False, round_deadline, now_mono
+        try:
+            sync = await sync_fn(challenge.challenge_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.logger.log_event(
+                "platform_status_sync_warning",
+                challenge_id=challenge.challenge_id,
+                data={"error": f"{type(exc).__name__}: {str(exc)[:180]}"},
+            )
+            return False, round_deadline, now_mono
+
+        if sync is None:
+            return False, round_deadline, now_mono
+        if sync.challenge_expired or (
+            sync.active_challenge_id and sync.active_challenge_id != challenge.challenge_id
+        ):
+            self.logger.log_event(
+                "platform_challenge_expired_preempt",
+                challenge_id=challenge.challenge_id,
+                data={
+                    "expired": bool(sync.challenge_expired),
+                    "active_challenge_id": sync.active_challenge_id,
+                    "reason": sync.reason[:160],
+                },
+            )
+            return True, round_deadline, now_mono
+        if sync.challenge_remaining_sec is not None:
+            rem_s = max(1.0, float(sync.challenge_remaining_sec))
+            round_deadline = now_mono + rem_s
+        return False, round_deadline, now_mono
+
+    async def _maybe_guarded_reset_challenge(
+        self,
+        *,
+        challenge: ChallengeSpec,
+        state: ChallengeCheckpoint,
+        round_deadline: float | None,
+        scope_key: str,
+        messages: list[dict[str, Any]] | None = None,
+    ) -> ChallengeSpec | None:
+        """A4 4-layer hard-locked single paid reset_challenge() when a previously live target dies."""
+        # Lock 1: Adapter capability
+        supports_fn = getattr(self.adapter, "supports_reset", None)
+        if not (callable(supports_fn) and bool(supports_fn())):
+            return None
+        # Lock 2: Checkpoint + Orchestrator persistent single-use locks (adapter enforces 3rd)
+        if state.reset_used or challenge.challenge_id in self._orch_reset_used_ids:
+            return None
+        # Lock 3: Previously reachable, >=5 consecutive unreachables across >=2 distinct steps, >300s remaining
+        if not state.target_ever_reachable:
+            return None
+        if state.consecutive_target_unreachable < 5:
+            return None
+        if state.first_unreachable_step < 0 or state.global_step <= state.first_unreachable_step:
+            return None
+        if round_deadline is not None and (round_deadline - time.monotonic()) <= 300.0:
+            return None
+
+        # Lock 4: Independent Pro JSON approval
+        approve_reason = ""
+        try:
+            approval_msgs = [
+                {
+                    "role": "system",
+                    "content": (
+                        "你是靶机重置审批员。付费重置每题全赛仅限 1 次。仅当靶机曾正常连通、"
+                        "且跨多步连续不可达确认环境崩溃时才批准。"
+                        '请严格仅返回 JSON：{"approve_reset": true/false, "reason": "..."}'
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"题目: {challenge.challenge_id} | URL: {challenge.target_url or '暂无'}\n"
+                        f"曾连通: {state.target_ever_reachable} | 连续不可达次数: {state.consecutive_target_unreachable}\n"
+                        f"首/末不可达步: {state.first_unreachable_step} -> {state.global_step}\n"
+                        f"黑板摘要:\n{state.blackboard.to_snapshot_markdown()[:1500]}"
+                    ),
+                },
+            ]
+            app_resp, _app_tier, _app_cost = await self._chat_with_pro_fallback(
+                tier="pro",
+                messages=approval_msgs,
+                tools=None,
+                challenge_id=challenge.challenge_id,
+                scope_key=f"{scope_key}:reset_approval",
+                role="reasoner",
+                temperature=0.0,
+                record_payload=False,
+            )
+            parsed = _extract_json_dict(app_resp.content)
+            approved = bool(isinstance(parsed, dict) and parsed.get("approve_reset") is True)
+            approve_reason = str((parsed or {}).get("reason", ""))[:200] if isinstance(parsed, dict) else ""
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.logger.log_event(
+                "reset_approval_error",
+                challenge_id=challenge.challenge_id,
+                data={"error": f"{type(exc).__name__}: {str(exc)[:180]}"},
+            )
+            return None
+
+        self.logger.log_event(
+            "reset_approval_decision",
+            challenge_id=challenge.challenge_id,
+            data={"approved": approved, "reason": approve_reason},
+        )
+        if not approved:
+            return None
+
+        try:
+            new_inst = await self.adapter.reset_challenge(
+                challenge.challenge_id,
+                reason=approve_reason or "target_unreachable_after_live",
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if getattr(exc, "status_code", None) == 409:
+                state.reset_used = True
+                if challenge.challenge_id not in self._orch_reset_used_ids:
+                    self._orch_reset_used_ids.append(challenge.challenge_id)
+            self.logger.log_event(
+                "challenge_reset_failed",
+                challenge_id=challenge.challenge_id,
+                data={"error": f"{type(exc).__name__}: {str(exc)[:180]}"},
+            )
+            return None
+
+        state.reset_used = True
+        if challenge.challenge_id not in self._orch_reset_used_ids:
+            self._orch_reset_used_ids.append(challenge.challenge_id)
+        state.consecutive_target_unreachable = 0
+        state.first_unreachable_step = -1
+        state.last_unreachable_step = -1
+        old_urls = [u for u in [*state.known_target_urls, state.previous_target_url, state.instance_target_url] if u]
+        new_url = new_inst.target_url or challenge.target_url
+        if new_url and old_urls:
+            state.blackboard.retarget_endpoint(old_urls, new_url)
+        if new_url and new_url not in state.known_target_urls:
+            state.known_target_urls.append(new_url)
+        state.previous_target_url = new_url
+        state.instance_target_url = new_url
+        state.instance_connection_info = dict(new_inst.connection_info or {})
+        state.instance_generation += 1
+        state.container_started_mono = time.monotonic()
+        if hasattr(state.blackboard, "invalidate_stale_sessions"):
+            try:
+                state.blackboard.invalidate_stale_sessions(state.instance_generation)
+            except Exception:
+                pass
+        updated_chal = self._bind_tools_in_scope(challenge, state)
+        self.logger.log_event(
+            "challenge_environment_reset",
+            challenge_id=challenge.challenge_id,
+            data={
+                "generation": state.instance_generation,
+                "new_target_url": new_url,
+                "reason": approve_reason,
+            },
+        )
+        if messages is not None:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"[环境重置完成 gen={state.instance_generation}] 已完成本题唯一一次靶机重置。"
+                        f"新目标地址: {new_url or '暂无'}；旧会话已失效，请重新验证并推进。"
+                    ),
+                }
+            )
+        self._save_checkpoint(state)
+        return updated_chal
+
     async def _maybe_evaluate_hint(
         self,
         *,
@@ -1553,15 +2251,18 @@ class SolverLoop:
         phase: SchedulePhase,
         macro_stage: str = "revisit",
         pro_approved: bool | None = None,
+        schedule_mode: Literal["multi_slot_coverage", "single_challenge_stream"] | None = None,
     ) -> tuple[bool, Any | None]:
-        """Strict P0-01 ordered HintChestPolicy gate supporting wallet points & TSecBench ratio mode."""
-        if state.blackboard.unlocked_hints:
-            return False, None
-        cstats = self.budget.get_challenge_stats(challenge.challenge_id)
-        is_endgame_or_closing = (phase == "endgame") or (macro_stage == "closing")
+        """Strict P0-01 ordered HintChestPolicy gate supporting wallet points, score penalty & stream mode."""
         if self.settings.hint_mode == "disabled":
             return False, None
-        if phase not in ("attack", "endgame") and not is_endgame_or_closing:
+        if self._has_platform_unlocked_hint(state.blackboard):
+            return False, None
+        effective_schedule = schedule_mode or self.settings.budget.schedule_mode
+        is_stream = effective_schedule == "single_challenge_stream"
+        cstats = self.budget.get_challenge_stats(challenge.challenge_id)
+        is_endgame_or_closing = (phase == "endgame") or (macro_stage == "closing")
+        if not is_stream and phase not in ("attack", "endgame") and not is_endgame_or_closing:
             return False, None
         if cstats.stagnant_steps < self.settings.budget.hint_stagnant_steps:
             return False, None
@@ -1572,10 +2273,11 @@ class SolverLoop:
         )
         if cstats.steps_used < min_steps_gate:
             return False, None
-        if self.settings.hint_mode == "extreme_fallback" and not is_endgame_or_closing:
+        if not is_stream and self.settings.hint_mode == "extreme_fallback" and not is_endgame_or_closing:
             return False, None
         if (
-            challenge.category not in self.settings.budget.hint_high_stall_categories
+            not (is_stream and (challenge.category == "unknown" or not challenge.category))
+            and challenge.category not in self.settings.budget.hint_high_stall_categories
             and not (self.settings.hint_mode == "extreme_fallback" and is_endgame_or_closing)
         ):
             return False, None
@@ -1593,10 +2295,14 @@ class SolverLoop:
             phase=phase,
             macro_stage=macro_stage,
             pro_approver=_approver if pro_approved is not None else None,
+            schedule_mode=effective_schedule,
         )
         return decision.should_unlock, {"hint_info": hint_info, "decision": decision, "balance": balance}
 
-    _FLAG_CANDIDATE_RE = re.compile(r"(?:flag|ctf|xben|tsec)\{[^}\r\n]{4,160}\}", re.IGNORECASE)
+    _FLAG_CANDIDATE_RE = re.compile(
+        r"(?<![A-Za-z0-9_])(?:flag|ctf|xben|tsec)\{[A-Za-z0-9_\-+=.:/!@#$%^&*~]{6,128}\}",
+        re.IGNORECASE,
+    )
 
     def _settle_llm_response_usage(
         self,
@@ -1761,6 +2467,31 @@ class SolverLoop:
         source_tag: str = "pre_close_guard",
     ) -> tuple[bool, str]:
         """Scan verified Blackboard facts & real tool outputs for unsubmitted Flag candidates before closing container."""
+        active_ctx = _ACTIVE_SOLVER_CTX.get() or self._ctx
+        max_failed_slice = max(
+            1,
+            int(
+                getattr(
+                    active_ctx,
+                    "max_failed_flag_submits_per_slice",
+                    getattr(self.settings.budget, "max_failed_flag_submits_per_slice", 3),
+                )
+                or 3
+            ),
+        )
+        if active_ctx is not None and active_ctx.failed_flag_submits_this_slice >= max_failed_slice:
+            self.logger.log_event(
+                "pre_close_flag_guard_skipped",
+                challenge_id=challenge.challenge_id,
+                data={
+                    "reason": "submit_slice_cap_reached",
+                    "source": source_tag,
+                    "failed_submits": active_ctx.failed_flag_submits_this_slice,
+                    "cap": max_failed_slice,
+                },
+            )
+            return False, ""
+
         real_outputs = [
             snippet for snippet in (recent_outputs or [])[-12:] if snippet and not self._is_docs_noise_snippet(snippet)
         ]
@@ -1768,6 +2499,7 @@ class SolverLoop:
         # Build prioritized candidate pool: (priority, order_idx, candidate_str, IntentObservation)
         candidate_map: dict[str, tuple[int, int, IntentObservation]] = {}
         order_counter = 0
+        dup_flags = set(getattr(state.blackboard, "duplicate_flags", None) or [])
 
         def _register_from_blob(blob: str, *, priority: int, obs: IntentObservation) -> None:
             nonlocal order_counter
@@ -1777,12 +2509,20 @@ class SolverLoop:
                 cand = match.group(0).strip()
                 if not cand:
                     continue
-                if cand in state.blackboard.discovered_flags or state.blackboard.is_flag_rejected(cand):
+                if (
+                    cand in state.blackboard.discovered_flags
+                    or cand in dup_flags
+                    or state.blackboard.is_flag_rejected(cand)
+                ):
                     continue
                 if _is_placeholder_flag(cand):
                     continue
                 before = blob[max(0, match.start() - 64) : match.start()]
+                after = blob[match.end() : min(len(blob), match.end() + 64)]
                 if is_placeholder_flag_string(cand, before):
+                    continue
+                ok_fmt, _fmt_reason = _validate_flag_candidate_format(cand, before, after)
+                if not ok_fmt:
                     continue
                 existing = candidate_map.get(cand)
                 if existing is None:
@@ -1815,10 +2555,11 @@ class SolverLoop:
         for f in state.blackboard.verified_only():
             if not f.evidence_refs:
                 continue
+            # Strictly require objective tool outputs or persisted log: files (no LLM self-certification)
             fact_obs = IntentObservation(
                 intent_id=f"{source_tag}:verified",
                 evidence_refs=list(f.evidence_refs),
-                observed_tool_snippets=[s for s in [f.statement, f.evidence, *real_outputs] if s],
+                observed_tool_snippets=list(real_outputs),
             )
             if f.statement:
                 _register_from_blob(f.statement, priority=2, obs=fact_obs)
@@ -1860,6 +2601,7 @@ class SolverLoop:
             return False, ""
 
         sub_res = await self._throttled_submit_answer(challenge.challenge_id, selected_cand)
+        new_accepted = _is_new_flag_accepted(sub_res)
         sha_prefix = _flag_sha256_prefix(selected_cand)
         self.logger.log_event(
             "pre_close_flag_guard_submit",
@@ -1868,6 +2610,8 @@ class SolverLoop:
                 "source": source_tag,
                 "flag_sha256_prefix": sha_prefix,
                 "accepted": sub_res.accepted,
+                "is_duplicate": bool(getattr(sub_res, "is_duplicate", False)),
+                "is_new_flag_accepted": new_accepted,
                 "completed": sub_res.challenge_completed,
                 "score_delta": sub_res.score_delta,
                 "msg": sub_res.message[:120],
@@ -1878,6 +2622,8 @@ class SolverLoop:
             challenge_id=challenge.challenge_id,
             data={
                 "accepted": sub_res.accepted,
+                "is_duplicate": bool(getattr(sub_res, "is_duplicate", False)),
+                "is_new_flag_accepted": new_accepted,
                 "completed": sub_res.challenge_completed,
                 "score_delta": sub_res.score_delta,
                 "flag_sha256_prefix": sha_prefix,
@@ -1885,15 +2631,17 @@ class SolverLoop:
                 "msg": sub_res.message[:120],
             },
         )
+        _record_flag_submission(
+            state.blackboard,
+            selected_cand,
+            sub_res,
+            step=state.global_step,
+            evidence_ref=f"platform_submit:{challenge.challenge_id}",
+            fact_prefix="关机前防漏提交验收 Flag",
+        )
         if sub_res.accepted:
-            state.blackboard.add_flag(selected_cand, step=state.global_step)
-            state.blackboard.add_fact(
-                f"关机前防漏提交验收 Flag: {selected_cand}",
-                evidence=sub_res.message,
-                evidence_refs=[f"platform_submit:{challenge.challenge_id}"],
-                step=state.global_step,
-                state="verified",
-            )
+            if new_accepted and active_ctx is not None:
+                active_ctx.failed_flag_submits_this_slice = 0
             if not sub_res.challenge_completed:
                 state.multi_flag_detected = True
                 self._effective_challenge_budget_caps(state, global_step_limit)
@@ -1901,13 +2649,174 @@ class SolverLoop:
                 state.solved = True
                 return True, sub_res.message
         else:
-            state.blackboard.add_rejected_flag(selected_cand)
+            if active_ctx is not None:
+                active_ctx.failed_flag_submits_this_slice += 1
             state.blackboard.rule_out(
                 f"flag_candidate:{selected_cand}",
                 reason=f"关机前防漏提交被平台拒收: {sub_res.message[:120]}",
                 step=state.global_step,
             )
         return False, ""
+
+    async def _run_frozen_schema_grace_wrapup(
+        self,
+        *,
+        challenge: ChallengeSpec,
+        state: ChallengeCheckpoint,
+        budget_reason: str,
+        eff_cost_mult: float,
+        global_step_limit: int | None,
+        messages: list[dict[str, Any]] | None,
+        tool_schemas: list[dict[str, Any]],
+        round_deadline: float | None,
+        scope_key: str,
+        ctx: _SolverRuntimeContext,
+        skill_content: str = "",
+    ) -> tuple[Literal["not_eligible", "solved", "bonus_granted", "exhausted"], str]:
+        """Run up to budget_grace_wrapup_steps Fast wrap-up turns with FROZEN tool_schemas."""
+        if "challenge_step_limit_reached" not in (budget_reason or ""):
+            return "not_eligible", ""
+        grace_cap = max(0, int(getattr(self.settings.budget, "budget_grace_wrapup_steps", 2) or 0))
+        if grace_cap <= 0 or state.budget_grace_wrapup_used >= grace_cap:
+            return "not_eligible", ""
+
+        def _grace_headroom_ok() -> bool:
+            can_g, _ = self.budget.can_continue_global(self.settings.budget)
+            if not can_g:
+                return False
+            cstats_g = self.budget.get_challenge_stats(challenge.challenge_id)
+            eff_cost_cap = round(self.settings.budget.challenge_max_cost_usd * max(1.0, float(eff_cost_mult)), 6)
+            if cstats_g.cost_usd >= eff_cost_cap:
+                return False
+            ttl_guard = float(self.settings.budget.container_ttl_guard_sec or 0.0)
+            if (
+                self._ttl_guard_enabled(self.settings.budget.schedule_mode)
+                and ttl_guard > 0
+                and state.container_started_mono is not None
+            ):
+                if ((state.container_started_mono + ttl_guard) - time.monotonic()) <= 15.0:
+                    return False
+            if round_deadline is not None and (round_deadline - time.monotonic()) <= 15.0:
+                return False
+            return True
+
+        if not _grace_headroom_ok():
+            return "not_eligible", ""
+
+        if messages is not None and len(messages) >= 2:
+            wrap_messages = messages
+        else:
+            wrap_messages = self._call_build_epoch_initial_messages(
+                challenge=challenge,
+                skill_content=skill_content or load_skill_prompts(self.settings.prompts_dir, challenge),
+                blackboard_snapshot=self._ensure_clean_blackboard_snapshot(challenge, state),
+                experiences_md="",
+                handoff_summary=state.current_handoff_summary,
+                solve_scripts_summary=self._build_solve_scripts_summary(challenge.challenge_id),
+            )
+
+        rem_rounds = grace_cap - state.budget_grace_wrapup_used
+        c_cur = _bb_effective_correct_flags(state.blackboard)
+        t_cur = _bb_effective_total_flags(state.blackboard, challenge.total_flags)
+        r_cur = _bb_remaining_flags(state.blackboard, challenge.total_flags)
+        wrap_messages.append(
+            {
+                "role": "user",
+                "content": (
+                    f"[步数上限收尾宽限回合 ({rem_rounds} 轮)] 本题步数已达上限，当前权威进度 {c_cur}/{t_cur} (仍缺 {r_cur})。"
+                    "本宽限回合仅允许调用 `submit_flag` 或 `update_blackboard` 提交已验证候选 Flag 或沉淀关键事实；"
+                    "调用其他探测/执行工具将被直接拒绝。若成功验收新的部分 Flag，将紧急追加 +60 步继续攻坚！"
+                ),
+            }
+        )
+
+        allowed_grace_tools = frozenset(("submit_flag", "update_blackboard"))
+        while state.budget_grace_wrapup_used < grace_cap:
+            if not _grace_headroom_ok():
+                break
+            state.budget_grace_wrapup_used += 1
+            state.global_step += 1
+            ctx.current_step = state.global_step
+            ctx.blackboard_progressed = False
+            ctx.failed_flag_submits_this_turn = 0
+            ctx.solved_result = None
+
+            # Strictly pass UNCHANGED tool_schemas to preserve KV-Cache prefix
+            resp, used_tier, call_cost = await self._chat_with_pro_fallback(
+                tier="fast",
+                messages=wrap_messages,
+                tools=tool_schemas,
+                challenge_id=challenge.challenge_id,
+                scope_key=f"{scope_key}:grace_wrapup:r{state.budget_grace_wrapup_used}",
+                role="solver",
+                record_payload=False,
+            )
+            self.logger.log_event(
+                "budget_grace_wrapup_call",
+                challenge_id=challenge.challenge_id,
+                model=resp.model,
+                tier=used_tier,
+                usage={"cost_usd": call_cost if resp.usage_known else None},
+                data={
+                    "grace_round": state.budget_grace_wrapup_used,
+                    "grace_cap": grace_cap,
+                    "global_step": state.global_step,
+                    "tools": [tc.name for tc in resp.tool_calls],
+                },
+            )
+            wrap_messages.append(resp.raw_assistant_message)
+            if not resp.tool_calls:
+                break
+
+            for tc in resp.tool_calls:
+                if tc.name not in allowed_grace_tools:
+                    result = ToolResult(
+                        ok=False,
+                        summary="Grace wrap-up round only allows submit_flag or update_blackboard.",
+                        error="grace_wrapup_readonly_rejected",
+                    )
+                else:
+                    tool = self.registry.get(tc.name)
+                    if tool is None:
+                        result = ToolResult(
+                            ok=False,
+                            summary=f"Unknown tool '{tc.name}'.",
+                            error=f"unknown_tool:{tc.name}",
+                        )
+                    else:
+                        result = await tool.safe_execute(log_dir=self.settings.logs_dir, **tc.arguments)
+                wrap_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": result.summary,
+                    }
+                )
+
+            if ctx.solved_result is not None and ctx.solved_result.challenge_completed:
+                self._save_checkpoint(state)
+                return "solved", ctx.solved_result.message
+            if ctx.solved_result is not None and _is_new_flag_accepted(ctx.solved_result):
+                state.emergency_step_bonus += 60
+                state.multi_flag_detected = True
+                eff_steps_new, _ = self._effective_challenge_budget_caps(state, global_step_limit)
+                self.logger.log_event(
+                    "budget_grace_emergency_bonus",
+                    challenge_id=challenge.challenge_id,
+                    data={
+                        "bonus_steps": 60,
+                        "total_emergency_step_bonus": state.emergency_step_bonus,
+                        "new_effective_step_limit": eff_steps_new,
+                        "grace_round": state.budget_grace_wrapup_used,
+                    },
+                )
+                ctx.solved_result = None
+                self._save_checkpoint(state)
+                return "bonus_granted", "grace_wrapup_partial_flag_bonus"
+            ctx.solved_result = None
+            self._save_checkpoint(state)
+
+        return "exhausted", budget_reason
 
     def _should_intercept_early_stop(
         self,
@@ -1931,8 +2840,10 @@ class SolverLoop:
         if cstats.cost_usd >= 0.15:
             return False
         rem_session_sec = (
-            self.settings.budget.session_hours * 3600.0
-        ) - self.budget.effective_elapsed_sec()
+            (self.settings.budget.session_hours * 3600.0) - self.budget.effective_elapsed_sec()
+            if self._local_session_timeout_enabled()
+            else 86400.0
+        )
         if rem_session_sec <= 300.0:
             return False
         can_go, _ = self.budget.can_continue_challenge(
@@ -2002,12 +2913,15 @@ class SolverLoop:
             ctx.failed_flag_submits_this_turn = 0
             ctx.solved_result = None
 
+            ctx_thr_rw = _resolve_context_thresholds(self.settings, tier)
             messages[:], _arch_id = archive_overflow_messages(
                 messages,
                 logs_dir=self.settings.logs_dir,
                 scope_key=f"{challenge.challenge_id}::gen={state.instance_generation}::{role}",
                 challenge_id=challenge.challenge_id,
-                low_watermark_tokens=23000,
+                max_est_tokens=ctx_thr_rw["archive_max_tokens"],
+                low_watermark_tokens=ctx_thr_rw["low_watermark_tokens"],
+                keep_recent_turns=ctx_thr_rw["keep_recent_turns"],
             )
             resp, used_tier, call_cost = await self._chat_with_pro_fallback(
                 tier=tier,
@@ -2033,9 +2947,13 @@ class SolverLoop:
                 data={"global_step": state.global_step, "tools": [tc.name for tc in resp.tool_calls]},
             )
             messages.append(resp.raw_assistant_message)
-            injected_msg = await self.adapter.poll_injected_message()
+            injected_msg = await self._safe_poll_injected_message(
+                state=state, challenge_id=challenge.challenge_id
+            )
 
             if not resp.tool_calls:
+                if injected_msg:
+                    messages.append({"role": "user", "content": f"[Human Guidance]: {injected_msg}"})
                 self.budget.record_step(
                     challenge.challenge_id,
                     made_progress=ctx.blackboard_progressed,
@@ -2053,11 +2971,8 @@ class SolverLoop:
                 step_sigs.append((tc.name, normalize_tool_call_signature(tc.name, tc.arguments)))
                 if result.full_log_path:
                     state.blackboard.add_artifact(result.full_log_path)
-                if tc.name not in ("update_blackboard", "submit_flag") and result.summary:
+                if tc.name not in _RECENT_OUTPUT_EXCLUDED_TOOLS and result.summary:
                     last_tool_snippet = result.summary[:360]
-                content = result.summary
-                if result.full_log_path and result.full_log_path not in content:
-                    content += f"\n[full_log_path={result.full_log_path}]"
                 diag_hint = self._apply_tool_diagnostic_lifts(
                     tc_name=tc.name,
                     tc_args=tc.arguments,
@@ -2065,6 +2980,11 @@ class SolverLoop:
                     state=state,
                     challenge_id=challenge.challenge_id,
                 )
+                content = _wrap_untrusted_tool_output(
+                    tc.name, result.summary, nonce=self.prompt_fence_nonce
+                )
+                if result.full_log_path and result.full_log_path not in result.summary:
+                    content += f"\n[full_log_path={result.full_log_path}]"
                 if diag_hint:
                     content += diag_hint
                 if idx == len(resp.tool_calls) - 1:
@@ -2090,7 +3010,7 @@ class SolverLoop:
             if ctx.blackboard_progressed:
                 window_progressed = True
             made_progress = ctx.blackboard_progressed or (
-                ctx.solved_result is not None and ctx.solved_result.accepted
+                ctx.solved_result is not None and _is_new_flag_accepted(ctx.solved_result)
             )
             for t_n, t_sig in step_sigs:
                 recent_tool_calls.append((t_n, t_sig, made_progress))
@@ -2293,7 +3213,7 @@ class SolverLoop:
 
     @staticmethod
     def _has_interactive_breakthrough(bb: Blackboard) -> bool:
-        if bb.discovered_flags:
+        if _bb_effective_correct_flags(bb) > 0:
             return True
         if any(s.cookies or s.headers for s in bb.auth_sessions.values()):
             return True
@@ -2473,6 +3393,8 @@ class SolverLoop:
         clean_flag = flag_str.strip()
         if not clean_flag or len(clean_flag) < 6:
             return False
+        if _is_malformed_non_ascii_flag(clean_flag):
+            return False
         if self._PLACEHOLDER_FLAG_RE.match(clean_flag) or is_placeholder_flag_string(clean_flag):
             return False
         if not obs.evidence_refs:
@@ -2510,7 +3432,11 @@ class SolverLoop:
         ttl_guard = float(self.settings.budget.container_ttl_guard_sec or 0.0)
         start_mono = container_started_mono if container_started_mono is not None else state.container_started_mono
         remaining_ttl: float | None = None
-        if ttl_guard > 0 and start_mono is not None:
+        if (
+            self._ttl_guard_enabled(self.settings.budget.schedule_mode)
+            and ttl_guard > 0
+            and start_mono is not None
+        ):
             remaining_ttl = (start_mono + ttl_guard) - time.monotonic()
             if remaining_ttl <= 60.0:
                 self.logger.log_event(
@@ -2538,8 +3464,10 @@ class SolverLoop:
             return False, None
 
         rem_session_sec = (
-            self.settings.budget.session_hours * 3600.0
-        ) - self.budget.effective_elapsed_sec()
+            (self.settings.budget.session_hours * 3600.0) - self.budget.effective_elapsed_sec()
+            if self._local_session_timeout_enabled()
+            else 86400.0
+        )
         if rem_session_sec <= 90.0:
             return False, None
         eff_step_cap, eff_cost_mult = self._effective_challenge_budget_caps(state, global_step_limit)
@@ -2585,6 +3513,7 @@ class SolverLoop:
         has_uncovered_coverage: Callable[[], bool] | None = None,
         schedule_mode: Literal["multi_slot_coverage", "single_challenge_stream"] | None = None,
         initial_force_pro_takeover: bool = False,
+        was_revive_pending: bool = False,
         on_lifecycle_event: Callable[[str, bool], None] | None = None,
         scope_key: str,
         ctx: _SolverRuntimeContext,
@@ -2642,17 +3571,30 @@ class SolverLoop:
         async def _finish_unsolved(
             status: Literal["budget_paused", "circuit_broken", "step_slice_done"],
             reason_msg: str,
+            *,
+            close_kind: CloseKind = "slice_yield",
         ) -> SolveOutcome:
-            # Module 4.1: Pre-Close Pending Flag Guard
-            solved_guard, guard_msg = await self._run_pre_close_pending_flag_guard(
-                challenge=challenge,
-                state=state,
-                recent_outputs=recent_tool_outputs,
-                global_step_limit=global_step_limit,
-                source_tag="continuous_pre_close_guard",
-            )
-            if solved_guard:
-                return await _finish_solved(guard_msg)
+            # Module 4.1 / P0-3: Pre-Close Pending Flag Guard (strictly skipped on ttl_renewal)
+            if close_kind == "ttl_renewal":
+                self.logger.log_event(
+                    "pre_close_flag_guard_skipped",
+                    challenge_id=challenge.challenge_id,
+                    data={
+                        "reason": "ttl_renewal",
+                        "status": status,
+                        "detail": reason_msg[:120],
+                    },
+                )
+            else:
+                solved_guard, guard_msg = await self._run_pre_close_pending_flag_guard(
+                    challenge=challenge,
+                    state=state,
+                    recent_outputs=recent_tool_outputs,
+                    global_step_limit=global_step_limit,
+                    source_tag="continuous_pre_close_guard",
+                )
+                if solved_guard:
+                    return await _finish_solved(guard_msg)
             self._harvest_auth_sessions_from_scope(
                 f"{challenge.challenge_id}::gen={state.instance_generation}",
                 state,
@@ -2685,7 +3627,7 @@ class SolverLoop:
                     step=state.global_step,
                     state="candidate",
                 )
-            if len(state.messages) > 2:
+            if len(state.messages) > 3:
                 slice_report = await self.handoff_mgr.create_handoff(
                     epoch=state.chap_epoch,
                     reason=f"continuous_pause:{reason_msg[:60]}",
@@ -2700,8 +3642,9 @@ class SolverLoop:
                 )
                 state.current_handoff_summary = slice_report.summary_text
                 state.handoff_covered_step = state.global_step
+            reset_msgs = (status != "step_slice_done") and (close_kind != "ttl_renewal")
             await self._release_instance(
-                state, reset_messages=True, on_lifecycle_event=on_lifecycle_event
+                state, reset_messages=reset_msgs, on_lifecycle_event=on_lifecycle_event
             )
             self._save_checkpoint(state)
             return SolveOutcome(
@@ -2789,16 +3732,25 @@ class SolverLoop:
                         + ([report.raw_dump[:4000]] if report.raw_dump else []),
                     )
                     for hit in report.candidate_flags:
-                        if hit.flag in state.blackboard.discovered_flags or state.blackboard.is_flag_rejected(hit.flag):
+                        if (
+                            hit.flag in state.blackboard.discovered_flags
+                            or hit.flag in (getattr(state.blackboard, "duplicate_flags", None) or [])
+                            or state.blackboard.is_flag_rejected(hit.flag)
+                        ):
                             continue
+                        if ctx.failed_flag_submits_this_slice >= ctx.max_failed_flag_submits_per_slice:
+                            break
                         if not await self._verify_flag_candidate(challenge=challenge, flag_str=hit.flag, obs=pre_obs):
                             continue
                         sub_res = await self._throttled_submit_answer(challenge.challenge_id, hit.flag)
+                        new_acc = _is_new_flag_accepted(sub_res)
                         self.logger.log_event(
                             "flag_submit",
                             challenge_id=challenge.challenge_id,
                             data={
                                 "accepted": sub_res.accepted,
+                                "is_duplicate": bool(getattr(sub_res, "is_duplicate", False)),
+                                "is_new_flag_accepted": new_acc,
                                 "completed": sub_res.challenge_completed,
                                 "score_delta": sub_res.score_delta,
                                 "flag_sha256_prefix": _flag_sha256_prefix(hit.flag),
@@ -2806,31 +3758,71 @@ class SolverLoop:
                                 "msg": sub_res.message[:120],
                             },
                         )
+                        _record_flag_submission(
+                            state.blackboard,
+                            hit.flag,
+                            sub_res,
+                            step=state.global_step,
+                            evidence_ref=short_pre_ref,
+                            fact_prefix="预扫 0-Token 验收 Flag",
+                        )
                         if sub_res.accepted:
-                            state.blackboard.add_flag(hit.flag, step=state.global_step)
-                            state.blackboard.add_fact(
-                                f"预扫 0-Token 验收 Flag: {hit.flag}",
-                                evidence=f"{hit.source_url}: {sub_res.message}",
-                                evidence_refs=[short_pre_ref],
-                                step=state.global_step,
-                                state="verified",
-                            )
+                            if new_acc:
+                                ctx.failed_flag_submits_this_slice = 0
                             if not sub_res.challenge_completed:
                                 state.multi_flag_detected = True
                                 self._effective_challenge_budget_caps(state, global_step_limit)
                             if sub_res.challenge_completed:
                                 return await _finish_solved(sub_res.message)
                         else:
-                            state.blackboard.add_rejected_flag(hit.flag)
+                            ctx.failed_flag_submits_this_slice += 1
                 self._save_checkpoint(state)
 
         chal_scope = f"{challenge.challenge_id}::gen={state.instance_generation}"
         self._inject_auth_sessions_to_scope(chal_scope, state, challenge.target_url)
 
-        # Build ONE continuous long-context conversation preserving messages[:2] byte-for-byte
-        if len(state.messages) < 2 or state.messages[0].get("content") != self.system_prompt:
-            # Anchor A (Bootstrap Just-in-Time Auto-RAG): injected ONCE into initial context, never mutating messages[:2] later
-            init_experiences_md = experiences_md
+        # Build or resume ONE continuous long-context conversation preserving messages[:2] byte-for-byte (P0-4)
+        entry_thresholds = _resolve_context_thresholds(self.settings, "fast")
+        has_valid_prefix = (
+            len(state.messages) >= 2 and state.messages[0].get("content") == self.system_prompt
+        )
+        can_resume_history = (
+            len(state.messages) >= 3
+            and has_valid_prefix
+            and _ends_with_complete_turn(state.messages)
+            and estimate_messages_tokens(state.messages) < entry_thresholds["archive_max_tokens"]
+            and not was_revive_pending
+        )
+        if can_resume_history:
+            conn_info_r = challenge.metadata.get("connection_info")
+            conn_str_r = json.dumps(conn_info_r, ensure_ascii=False) if conn_info_r else "无"
+            c_cur_r = _bb_effective_correct_flags(state.blackboard)
+            t_cur_r = _bb_effective_total_flags(state.blackboard, challenge.total_flags)
+            r_cur_r = _bb_remaining_flags(state.blackboard, challenge.total_flags)
+            state.messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"[容器 TTL 轮换/切片恢复通知 gen={state.instance_generation}]\n"
+                        f"- 新靶机目标地址: {challenge.target_url or '暂无'}\n"
+                        f"- 当前连接信息: {conn_str_r}\n"
+                        f"- 当前权威 Flag 进度: {c_cur_r}/{t_cur_r} (仍缺 {r_cur_r})\n"
+                        f"- 说明: 原容器已轮换/释放，新容器 /tmp 与内存会话已重置；"
+                        f"请使用上述最新地址与连接信息，优先复用持久化脚本目录 (`{scripts_dir_path}`) 已沉淀脚本继续推进。"
+                    ),
+                }
+            )
+            self.logger.log_event(
+                "continuous_history_preserved",
+                challenge_id=challenge.challenge_id,
+                data={
+                    "generation": state.instance_generation,
+                    "messages_count": len(state.messages),
+                    "est_tokens": estimate_messages_tokens(state.messages),
+                },
+            )
+        else:
+            # Anchor A (Bootstrap Just-in-Time Auto-RAG): injected into volatile runtime (messages[2]), never mutating messages[:2]
             has_rag_headroom = round_deadline is None or (round_deadline - time.monotonic()) > 5.0
             auto_rag_md = (
                 await self._run_auto_rag(
@@ -2842,18 +3834,16 @@ class SolverLoop:
                 if has_rag_headroom
                 else ""
             )
-            if auto_rag_md:
-                init_experiences_md = (
-                    f"{init_experiences_md}\n\n{auto_rag_md}" if init_experiences_md.strip() else auto_rag_md
-                )
-            state.messages = build_epoch_initial_messages(
-                system_prompt=self.system_prompt,
+            fresh_msgs = self._call_build_epoch_initial_messages(
                 challenge=challenge,
                 skill_content=skill_content,
                 blackboard_snapshot=self._ensure_clean_blackboard_snapshot(challenge, state),
-                experiences_md=init_experiences_md,
+                experiences_md=experiences_md,
                 handoff_summary=state.current_handoff_summary,
+                auto_rag_md=auto_rag_md,
+                solve_scripts_summary=self._build_solve_scripts_summary(challenge.challenge_id),
             )
+            state.messages = self._rebuild_messages_preserving_prefix(state.messages, fresh_msgs)
             state.sessions_used += 1
 
         all_tool_schemas = self.registry.openai_schemas()
@@ -2888,6 +3878,9 @@ class SolverLoop:
         rule_out_credit_streak = 0
         rule_out_credits_in_slice = 0
         force_pro_takeover_pending = bool(initial_force_pro_takeover)
+        last_status_sync_mono = time.monotonic()
+        consecutive_conn_errors = 0
+        last_hint_poll_step = -999
 
         async def _try_continuous_pro_takeover(trigger_reason: str) -> tuple[SolveOutcome | None, bool]:
             """Execute a real tool-calling Pro Takeover window when quota/cooldown/points gates pass."""
@@ -2897,8 +3890,10 @@ class SolverLoop:
             nonlocal progress_seen_in_slice, rule_out_credit_streak
 
             cfg_takeover_max = int(self.settings.budget.pro_takeover_max_per_challenge)
-            if cfg_takeover_max > 0 and (state.multi_flag_detected or challenge.total_flags > 1):
-                eff_takeover_max = min(4, max(cfg_takeover_max, int(challenge.total_flags)))
+            eff_total_tk = _bb_effective_total_flags(state.blackboard, challenge.total_flags)
+            max_mult_tk = float(getattr(self.settings.budget, "multi_flag_max_multiplier", 6.0) or 6.0)
+            if cfg_takeover_max > 0 and (state.multi_flag_detected or eff_total_tk > 1):
+                eff_takeover_max = min(max(1, int(max_mult_tk)), max(cfg_takeover_max, eff_total_tk))
             else:
                 eff_takeover_max = cfg_takeover_max
             pro_cooldown_steps = max(0, int(self.settings.budget.pro_takeover_cooldown_steps))
@@ -2919,7 +3914,7 @@ class SolverLoop:
             )
 
             tk_verified_before = len(state.blackboard.verified_only())
-            tk_flags_before = len(state.blackboard.discovered_flags)
+            tk_flags_before = _bb_effective_correct_flags(state.blackboard)
             tk_sessions_before = len(state.blackboard.auth_sessions)
             tk_surfaces_before = len(state.blackboard.attack_surface)
             tk_exploited_before = sum(
@@ -2933,8 +3928,7 @@ class SolverLoop:
 
             recent_4_tk = [s.strip().replace("\n", " ")[:220] for s in recent_tool_outputs[-4:] if s and s.strip()]
             recent_tk_block = "\n".join(f"  - {s}" for s in recent_4_tk) if recent_4_tk else "  - 暂无"
-            takeover_msgs = build_epoch_initial_messages(
-                system_prompt=self.system_prompt,
+            takeover_msgs = self._call_build_epoch_initial_messages(
                 challenge=challenge,
                 skill_content=skill_content,
                 blackboard_snapshot=self._ensure_clean_blackboard_snapshot(challenge, state),
@@ -2945,6 +3939,7 @@ class SolverLoop:
                     f"- 执行纪律: 严禁重复已证伪路径；优先核查最新靶机状态、复用 solve_scripts/ 已有脚本或调用未尝试工具形成实证突破。\n"
                     f"- 最近工具输出:\n{recent_tk_block}"
                 ),
+                solve_scripts_summary=self._build_solve_scripts_summary(challenge.challenge_id),
             )
             self.logger.log_event(
                 "continuous_pro_takeover_window",
@@ -2980,14 +3975,14 @@ class SolverLoop:
             if solved_tk:
                 return await _finish_solved(tk_reason), True
             if tk_status == "budget_paused":
-                return await _finish_unsolved("budget_paused", tk_reason), False
+                return await _finish_unsolved("budget_paused", tk_reason, close_kind="final_close"), False
 
             tk_verified_grew = len(state.blackboard.verified_only()) > tk_verified_before
             tk_sessions_grew = len(state.blackboard.auth_sessions) > tk_sessions_before
             tk_progressed = (
                 tk_verified_grew
                 or tk_sessions_grew
-                or len(state.blackboard.discovered_flags) > tk_flags_before
+                or _bb_effective_correct_flags(state.blackboard) > tk_flags_before
                 or sum(1 for n in state.blackboard.attack_surface.values() if n.status == "exploited")
                 > tk_exploited_before
                 or len(state.blackboard.attack_surface) > tk_surfaces_before
@@ -3083,9 +4078,30 @@ class SolverLoop:
         while True:
             eff_step_cap, eff_cost_mult = self._effective_challenge_budget_caps(state, global_step_limit)
 
-            # 1. Container TTL guard & round deadline check
+            # 0. A1 Freeze-thaw jump & 30s / 3-conn-error platform status preemption
+            expired_now, round_deadline, last_status_sync_mono = await self._check_platform_status_and_freeze(
+                challenge=challenge,
+                state=state,
+                effective_schedule_mode=effective_schedule_mode,
+                last_sync_mono=last_status_sync_mono,
+                consecutive_conn_errors=consecutive_conn_errors,
+                round_deadline=round_deadline,
+            )
+            if expired_now:
+                self._save_checkpoint(state)
+                return await _finish_unsolved(
+                    "step_slice_done",
+                    "platform_challenge_expired",
+                    close_kind="ttl_renewal",
+                )
+
+            # 1. Container TTL guard & round deadline check (disabled in stream mode when configured)
             ttl_guard = float(self.settings.budget.container_ttl_guard_sec or 0.0)
-            if ttl_guard > 0 and state.container_started_mono is not None:
+            if (
+                self._ttl_guard_enabled(effective_schedule_mode)
+                and ttl_guard > 0
+                and state.container_started_mono is not None
+            ):
                 rem_ttl = (state.container_started_mono + ttl_guard) - time.monotonic()
                 if rem_ttl <= 60.0:
                     self.logger.log_event(
@@ -3093,7 +4109,11 @@ class SolverLoop:
                         challenge_id=challenge.challenge_id,
                         data={"remaining_ttl_sec": round(rem_ttl, 1), "solver_mode": "continuous"},
                     )
-                    return await _finish_unsolved("step_slice_done", "container_ttl_guard_yield")
+                    return await _finish_unsolved(
+                        "step_slice_done",
+                        "container_ttl_guard_yield",
+                        close_kind="ttl_renewal",
+                    )
 
             if round_deadline is not None and (round_deadline - time.monotonic()) <= 2.0:
                 extended, next_dl = self._try_extend_slice_in_place(
@@ -3132,7 +4152,7 @@ class SolverLoop:
                         "step_slice_done", f"continuous_slice_limit_reached ({steps_executed})"
                     )
 
-            # 3. Challenge & global budget check
+            # 3. Challenge & global budget check (with P0-2 frozen-schema grace wrap-up on step limit)
             can_go, budget_reason = self.budget.can_continue_challenge(
                 challenge.challenge_id,
                 self.settings.budget,
@@ -3140,7 +4160,24 @@ class SolverLoop:
                 cost_limit_multiplier=eff_cost_mult,
             )
             if not can_go:
-                return await _finish_unsolved("budget_paused", budget_reason)
+                grace_status, grace_msg = await self._run_frozen_schema_grace_wrapup(
+                    challenge=challenge,
+                    state=state,
+                    budget_reason=budget_reason,
+                    eff_cost_mult=eff_cost_mult,
+                    global_step_limit=global_step_limit,
+                    messages=state.messages,
+                    tool_schemas=tool_schemas,
+                    round_deadline=round_deadline,
+                    scope_key=scope_key,
+                    ctx=ctx,
+                    skill_content=skill_content,
+                )
+                if grace_status == "solved":
+                    return await _finish_solved(grace_msg)
+                if grace_status == "bonus_granted":
+                    continue
+                return await _finish_unsolved("budget_paused", budget_reason, close_kind="final_close")
 
             # 3.5 P0-3: Revive-triggered initial Pro Takeover entry window
             if force_pro_takeover_pending:
@@ -3156,15 +4193,20 @@ class SolverLoop:
                     cost_limit_multiplier=eff_cost_mult,
                 )
                 if not can_go_post_tk:
-                    return await _finish_unsolved("budget_paused", budget_reason_post_tk)
+                    return await _finish_unsolved(
+                        "budget_paused", budget_reason_post_tk, close_kind="final_close"
+                    )
 
-            # 4. Context overflow archive (preserving messages[:2]) & CHAP token handoff (P0-7)
+            # 4. Context overflow archive (preserving messages[:2]) & CHAP token handoff (P0-4)
+            ctx_thr_cont = _resolve_context_thresholds(self.settings, "fast")
             state.messages[:], _arch_id = archive_overflow_messages(
                 state.messages,
                 logs_dir=self.settings.logs_dir,
                 scope_key=f"{chal_scope}::continuous",
                 challenge_id=challenge.challenge_id,
-                low_watermark_tokens=23000,
+                max_est_tokens=ctx_thr_cont["archive_max_tokens"],
+                low_watermark_tokens=ctx_thr_cont["low_watermark_tokens"],
+                keep_recent_turns=ctx_thr_cont["keep_recent_turns"],
             )
             if _arch_id is not None:
                 state.last_prompt_tokens = estimate_messages_tokens(state.messages)
@@ -3174,8 +4216,8 @@ class SolverLoop:
                 else state.last_prompt_tokens
             )
             if (
-                effective_chap_tokens >= self.settings.budget.chap_token_threshold
-                and len(state.messages) > 2
+                effective_chap_tokens >= ctx_thr_cont["chap_token_threshold"]
+                and len(state.messages) > 3
             ):
                 report = await self.handoff_mgr.create_handoff(
                     epoch=state.chap_epoch,
@@ -3197,19 +4239,88 @@ class SolverLoop:
                 state.steps_in_epoch = 0
                 state.last_prompt_tokens = 0
                 state.sessions_used += 1
-                state.messages = build_epoch_initial_messages(
-                    system_prompt=self.system_prompt,
+                fresh_chap_msgs = self._call_build_epoch_initial_messages(
                     challenge=challenge,
                     skill_content=skill_content,
                     blackboard_snapshot=self._ensure_clean_blackboard_snapshot(challenge, state),
                     experiences_md=self._retrieve_experiences_md(challenge, state.blackboard),
                     handoff_summary=state.current_handoff_summary,
+                    solve_scripts_summary=self._build_solve_scripts_summary(challenge.challenge_id),
                 )
+                state.messages = self._rebuild_messages_preserving_prefix(state.messages, fresh_chap_msgs)
                 self.logger.log_event(
                     "chap_handoff",
                     challenge_id=challenge.challenge_id,
                     data={"epoch": state.chap_epoch, "solver_mode": "continuous"},
                 )
+
+            # 4.5 A4 Finals human guidance poll BEFORE LLM call (so even no-tool turns never drop guidance)
+            pre_injected_msg = await self._safe_poll_injected_message(
+                state=state, challenge_id=challenge.challenge_id
+            )
+            if pre_injected_msg:
+                state.messages.append(
+                    {"role": "user", "content": f"[Human Guidance]: {pre_injected_msg}"}
+                )
+
+            # 4.6 A4 Dynamic in-game Hint Chest evaluation in continuous mode (0-HTTP when HINT_MODE=disabled)
+            cstats_hint = self.budget.get_challenge_stats(challenge.challenge_id)
+            if (
+                self.settings.hint_mode != "disabled"
+                and not self._has_platform_unlocked_hint(state.blackboard)
+                and cstats_hint.stagnant_steps >= self.settings.budget.hint_stagnant_steps
+                and (state.global_step - last_hint_poll_step) >= 2
+            ):
+                last_hint_poll_step = state.global_step
+                try:
+                    hint_ok_c, hint_ctx_c = await self._maybe_evaluate_hint(
+                        challenge=challenge,
+                        state=state,
+                        phase=phase,
+                        macro_stage=macro_stage,
+                        schedule_mode=effective_schedule_mode,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    hint_ok_c, hint_ctx_c = False, None
+                    self.logger.log_event(
+                        "hint_eval_warning",
+                        challenge_id=challenge.challenge_id,
+                        data={"error": f"{type(exc).__name__}: {str(exc)[:180]}"},
+                    )
+                if hint_ok_c:
+                    try:
+                        hint_text_c = await self.adapter.unlock_hint(challenge.challenge_id)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        hint_text_c = ""
+                        self.logger.log_event(
+                            "hint_unlock_error",
+                            challenge_id=challenge.challenge_id,
+                            data={"global_step": state.global_step, "error": f"{type(exc).__name__}: {str(exc)[:180]}"},
+                        )
+                    if hint_text_c:
+                        if hint_text_c not in state.blackboard.unlocked_hints:
+                            state.blackboard.unlocked_hints.append(hint_text_c)
+                        state.messages.append(
+                            {"role": "user", "content": f"[Unlocked Platform Hint]: {hint_text_c}"}
+                        )
+                        stagnant_steps_in_slice = 0
+                        self.logger.log_event(
+                            "hint_unlocked_continuous",
+                            challenge_id=challenge.challenge_id,
+                            data={
+                                "global_step": state.global_step,
+                                "reason": (
+                                    hint_ctx_c["decision"].reason
+                                    if isinstance(hint_ctx_c, dict) and hint_ctx_c.get("decision")
+                                    else ""
+                                ),
+                            },
+                        )
+                        self._save_checkpoint(state)
 
             # 5. Main Fast (Flash) ReAct turn
             t0 = time.monotonic()
@@ -3251,9 +4362,15 @@ class SolverLoop:
                 },
             )
             state.messages.append(resp.raw_assistant_message)
-            injected_msg = await self.adapter.poll_injected_message()
+            injected_msg = await self._safe_poll_injected_message(
+                state=state, challenge_id=challenge.challenge_id
+            )
 
             if not resp.tool_calls:
+                if injected_msg:
+                    state.messages.append(
+                        {"role": "user", "content": f"[Human Guidance]: {injected_msg}"}
+                    )
                 # P0-6: NEVER append model plain-text resp.content into recent_tool_outputs
                 self.budget.record_step(
                     challenge.challenge_id,
@@ -3317,13 +4434,15 @@ class SolverLoop:
 
                 if _try_sole_task_inplace_continue("continuous_model_stopped"):
                     continue
-                return await _finish_unsolved("step_slice_done", "continuous_model_stopped")
+                return await _finish_unsolved(
+                    "step_slice_done", "continuous_model_stopped", close_kind="no_tool_stop"
+                )
 
             no_tool_nudge_count = 0
             early_stop_nudge_count = 0
             verified_before = len(state.blackboard.verified_only())
             sessions_before = len(state.blackboard.auth_sessions)
-            flags_before = len(state.blackboard.discovered_flags)
+            flags_before = _bb_effective_correct_flags(state.blackboard)
             step_sigs: list[tuple[str, str]] = []
             session_tool_ran = False
             for idx, tc in enumerate(resp.tool_calls):
@@ -3342,14 +4461,25 @@ class SolverLoop:
                 step_sigs.append((tc.name, normalize_tool_call_signature(tc.name, tc.arguments)))
                 if result.full_log_path and tc.name != "search_docs":
                     state.blackboard.add_artifact(result.full_log_path)
-                # P0-6: Exclude search_docs outputs from recent_tool_outputs so KB examples never trigger flag guard / RAG echo
-                if tc.name != "search_docs" and result.summary:
+                reach_status = self._classify_target_reachability(tc.name, result)
+                if reach_status == "reachable":
+                    state.target_ever_reachable = True
+                    state.consecutive_target_unreachable = 0
+                    state.first_unreachable_step = -1
+                    state.last_unreachable_step = -1
+                    consecutive_conn_errors = 0
+                elif reach_status == "unreachable":
+                    consecutive_conn_errors += 1
+                    if state.target_ever_reachable:
+                        state.consecutive_target_unreachable += 1
+                        if state.first_unreachable_step < 0:
+                            state.first_unreachable_step = state.global_step
+                        state.last_unreachable_step = state.global_step
+                # P0-3 / P0-6: Exclude meta/control tools from recent_tool_outputs
+                if tc.name not in _RECENT_OUTPUT_EXCLUDED_TOOLS and result.summary:
                     recent_tool_outputs.append(result.summary[:400])
                     if len(recent_tool_outputs) > 16:
                         recent_tool_outputs = recent_tool_outputs[-16:]
-                content = result.summary
-                if result.full_log_path and result.full_log_path not in content:
-                    content += f"\n[full_log_path={result.full_log_path}]"
                 diag_hint = self._apply_tool_diagnostic_lifts(
                     tc_name=tc.name,
                     tc_args=tc.arguments,
@@ -3357,6 +4487,11 @@ class SolverLoop:
                     state=state,
                     challenge_id=challenge.challenge_id,
                 )
+                content = _wrap_untrusted_tool_output(
+                    tc.name, result.summary, nonce=self.prompt_fence_nonce
+                )
+                if result.full_log_path and result.full_log_path not in result.summary:
+                    content += f"\n[full_log_path={result.full_log_path}]"
                 if diag_hint:
                     content += diag_hint
                 if idx == len(resp.tool_calls) - 1:
@@ -3365,15 +4500,12 @@ class SolverLoop:
                         if round_deadline is not None
                         else -1
                     )
-                    total_flags_disp = max(
-                        1,
-                        int(challenge.total_flags or 1),
-                        len(state.blackboard.discovered_flags),
-                    )
+                    correct_flags_disp = _bb_effective_correct_flags(state.blackboard)
+                    total_flags_disp = _bb_effective_total_flags(state.blackboard, challenge.total_flags)
                     content += (
                         f"\n[连续态状态: 步 {steps_executed}/{slice_step_cap or '∞'} "
                         f"| 剩余时间: {rem_sec_c}s | 已验证Facts: {len(state.blackboard.verified_only())} "
-                        f"| 已得Flag: {len(state.blackboard.discovered_flags)}/{total_flags_disp}]"
+                        f"| 已得Flag: {correct_flags_disp}/{total_flags_disp}]"
                     )
                     if injected_msg:
                         content += f"\n[Human Guidance]: {injected_msg}"
@@ -3384,13 +4516,27 @@ class SolverLoop:
                     chal_scope, state, challenge.target_url, source_tag="continuous"
                 )
 
+            # A4: 4-layer hard-locked single paid environment reset check
+            if state.target_ever_reachable and state.consecutive_target_unreachable >= 5:
+                reset_chal = await self._maybe_guarded_reset_challenge(
+                    challenge=challenge,
+                    state=state,
+                    round_deadline=round_deadline,
+                    scope_key=scope_key,
+                    messages=state.messages,
+                )
+                if reset_chal is not None:
+                    challenge = reset_chal
+                    chal_scope = f"{challenge.challenge_id}::gen={state.instance_generation}"
+                    consecutive_conn_errors = 0
+
             if ctx.multi_flag_detected:
                 state.multi_flag_detected = True
                 eff_step_cap, eff_cost_mult = self._effective_challenge_budget_caps(state, global_step_limit)
 
             verified_grew = len(state.blackboard.verified_only()) > verified_before
             sessions_grew = len(state.blackboard.auth_sessions) > sessions_before
-            flags_grew = len(state.blackboard.discovered_flags) > flags_before
+            flags_grew = _bb_effective_correct_flags(state.blackboard) > flags_before
 
             # P0-2: Activate promising_bonus_granted on continuous verified_only() / auth_sessions breakthrough
             if (verified_grew or sessions_grew) and not state.promising_bonus_granted:
@@ -3402,7 +4548,7 @@ class SolverLoop:
                 or verified_grew
                 or sessions_grew
                 or flags_grew
-                or (ctx.solved_result is not None and ctx.solved_result.accepted)
+                or (ctx.solved_result is not None and _is_new_flag_accepted(ctx.solved_result))
             )
             self.budget.record_step(
                 challenge.challenge_id,
@@ -3636,6 +4782,7 @@ class SolverLoop:
         has_uncovered_coverage: Callable[[], bool] | None = None,
         schedule_mode: Literal["multi_slot_coverage", "single_challenge_stream"] | None = None,
         initial_force_pro_takeover: bool = False,
+        was_revive_pending: bool = False,
         on_lifecycle_event: Callable[[str, bool], None] | None = None,
         scope_key: str,
         ctx: _SolverRuntimeContext,
@@ -3657,41 +4804,55 @@ class SolverLoop:
         async def _close_or_solve_cairn(
             status: Literal["budget_paused", "circuit_broken", "step_slice_done"],
             reason_msg: str,
+            *,
+            close_kind: CloseKind = "slice_yield",
         ) -> SolveOutcome:
-            solved_guard, guard_msg = await self._run_pre_close_pending_flag_guard(
-                challenge=challenge,
-                state=state,
-                recent_outputs=cairn_recent_outputs,
-                global_step_limit=global_step_limit,
-                source_tag="cairn_pre_close_guard",
-            )
-            if solved_guard:
-                state.solved = True
-                await self._release_instance(
-                    state, reset_messages=False, on_lifecycle_event=on_lifecycle_event
-                )
-                self._save_checkpoint(state)
+            if close_kind == "ttl_renewal":
                 self.logger.log_event(
-                    "challenge_solved",
+                    "pre_close_flag_guard_skipped",
                     challenge_id=challenge.challenge_id,
                     data={
-                        "global_step": state.global_step,
-                        "cairn_round": state.cairn_round,
-                        "pre_close_guard": True,
-                        "flags_collected": state.blackboard.discovered_flags,
+                        "reason": "ttl_renewal",
+                        "status": status,
+                        "detail": reason_msg[:120],
                     },
                 )
-                return SolveOutcome(
-                    challenge_id=challenge.challenge_id,
-                    solved=True,
-                    status="solved",
-                    steps_executed=steps_executed_ref[0],
-                    chap_epochs=state.chap_epoch,
-                    reason=guard_msg,
-                    blackboard=state.blackboard,
+            else:
+                solved_guard, guard_msg = await self._run_pre_close_pending_flag_guard(
+                    challenge=challenge,
+                    state=state,
+                    recent_outputs=cairn_recent_outputs,
+                    global_step_limit=global_step_limit,
+                    source_tag="cairn_pre_close_guard",
                 )
+                if solved_guard:
+                    state.solved = True
+                    await self._release_instance(
+                        state, reset_messages=False, on_lifecycle_event=on_lifecycle_event
+                    )
+                    self._save_checkpoint(state)
+                    self.logger.log_event(
+                        "challenge_solved",
+                        challenge_id=challenge.challenge_id,
+                        data={
+                            "global_step": state.global_step,
+                            "cairn_round": state.cairn_round,
+                            "pre_close_guard": True,
+                            "flags_collected": state.blackboard.discovered_flags,
+                        },
+                    )
+                    return SolveOutcome(
+                        challenge_id=challenge.challenge_id,
+                        solved=True,
+                        status="solved",
+                        steps_executed=steps_executed_ref[0],
+                        chap_epochs=state.chap_epoch,
+                        reason=guard_msg,
+                        blackboard=state.blackboard,
+                    )
+            reset_msgs_c = (status != "step_slice_done") and (close_kind != "ttl_renewal")
             await self._release_instance(
-                state, reset_messages=True, on_lifecycle_event=on_lifecycle_event
+                state, reset_messages=reset_msgs_c, on_lifecycle_event=on_lifecycle_event
             )
             self._save_checkpoint(state)
             return SolveOutcome(
@@ -3781,17 +4942,23 @@ class SolverLoop:
                     for hit in report.candidate_flags:
                         if (
                             hit.flag in state.blackboard.discovered_flags
+                            or hit.flag in (getattr(state.blackboard, "duplicate_flags", None) or [])
                             or state.blackboard.is_flag_rejected(hit.flag)
                         ):
                             continue
+                        if ctx.failed_flag_submits_this_slice >= ctx.max_failed_flag_submits_per_slice:
+                            break
                         if not await self._verify_flag_candidate(challenge=challenge, flag_str=hit.flag, obs=pre_obs):
                             continue
                         sub_res = await self._throttled_submit_answer(challenge.challenge_id, hit.flag)
+                        new_acc_c = _is_new_flag_accepted(sub_res)
                         self.logger.log_event(
                             "flag_submit",
                             challenge_id=challenge.challenge_id,
                             data={
                                 "accepted": sub_res.accepted,
+                                "is_duplicate": bool(getattr(sub_res, "is_duplicate", False)),
+                                "is_new_flag_accepted": new_acc_c,
                                 "completed": sub_res.challenge_completed,
                                 "score_delta": sub_res.score_delta,
                                 "flag_sha256_prefix": _flag_sha256_prefix(hit.flag),
@@ -3799,15 +4966,17 @@ class SolverLoop:
                                 "msg": sub_res.message[:120],
                             },
                         )
+                        _record_flag_submission(
+                            state.blackboard,
+                            hit.flag,
+                            sub_res,
+                            step=state.global_step,
+                            evidence_ref=short_pre_ref,
+                            fact_prefix="预扫 0-Token 验收 Flag",
+                        )
                         if sub_res.accepted:
-                            state.blackboard.add_flag(hit.flag, step=state.global_step)
-                            state.blackboard.add_fact(
-                                f"预扫 0-Token 验收 Flag: {hit.flag}",
-                                evidence=f"{hit.source_url}: {sub_res.message}",
-                                evidence_refs=[short_pre_ref],
-                                step=state.global_step,
-                                state="verified",
-                            )
+                            if new_acc_c:
+                                ctx.failed_flag_submits_this_slice = 0
                             if not sub_res.challenge_completed:
                                 state.multi_flag_detected = True
                                 self._effective_challenge_budget_caps(state, global_step_limit)
@@ -3836,7 +5005,7 @@ class SolverLoop:
                                     blackboard=state.blackboard,
                                 )
                         else:
-                            state.blackboard.add_rejected_flag(hit.flag)
+                            ctx.failed_flag_submits_this_slice += 1
                 self._save_checkpoint(state)
 
         # Phase 1: Bootstrap (clean 1-3 step Fast window on fresh challenges)
@@ -3847,13 +5016,13 @@ class SolverLoop:
             )
             boot_scope = f"{challenge.challenge_id}::gen={state.instance_generation}"
             self._inject_auth_sessions_to_scope(boot_scope, state, challenge.target_url)
-            boot_msgs = build_epoch_initial_messages(
-                system_prompt=self.system_prompt,
+            boot_msgs = self._call_build_epoch_initial_messages(
                 challenge=challenge,
                 skill_content=skill_content,
                 blackboard_snapshot=self._ensure_clean_blackboard_snapshot(challenge, state),
                 experiences_md=experiences_md,
                 handoff_summary=self.bootstrap_guide,
+                solve_scripts_summary=self._build_solve_scripts_summary(challenge.challenge_id),
             )
             state.sessions_used += 1
             solved_boot, term_status, term_reason = await self._run_react_window(
@@ -3957,7 +5126,23 @@ class SolverLoop:
         baseline_sessions_at_entry = len(state.blackboard.auth_sessions)
         extra_promising_deadline_granted = False
         force_pro_takeover_next = initial_force_pro_takeover
+        cairn_last_sync_mono = time.monotonic()
         while True:
+            expired_cairn, round_deadline, cairn_last_sync_mono = await self._check_platform_status_and_freeze(
+                challenge=challenge,
+                state=state,
+                effective_schedule_mode=effective_schedule_mode,
+                last_sync_mono=cairn_last_sync_mono,
+                consecutive_conn_errors=0,
+                round_deadline=round_deadline,
+            )
+            if expired_cairn:
+                self._save_checkpoint(state)
+                return await _close_or_solve_cairn(
+                    "step_slice_done",
+                    "platform_challenge_expired",
+                    close_kind="ttl_renewal",
+                )
             if max_cairn_rounds is not None and rounds_this_slice >= max_cairn_rounds:
                 extended, next_dl = self._try_extend_slice_in_place(
                     challenge=challenge,
@@ -4053,7 +5238,49 @@ class SolverLoop:
                 cost_limit_multiplier=eff_cost_mult,
             )
             if not can_go:
-                return await _close_or_solve_cairn("budget_paused", budget_reason)
+                grace_status_c, grace_msg_c = await self._run_frozen_schema_grace_wrapup(
+                    challenge=challenge,
+                    state=state,
+                    budget_reason=budget_reason,
+                    eff_cost_mult=eff_cost_mult,
+                    global_step_limit=global_step_limit,
+                    messages=None,
+                    tool_schemas=self.registry.openai_schemas(),
+                    round_deadline=round_deadline,
+                    scope_key=scope_key,
+                    ctx=ctx,
+                    skill_content=skill_content,
+                )
+                if grace_status_c == "solved":
+                    state.solved = True
+                    await self._release_instance(
+                        state, reset_messages=False, on_lifecycle_event=on_lifecycle_event
+                    )
+                    self._save_checkpoint(state)
+                    self.logger.log_event(
+                        "challenge_solved",
+                        challenge_id=challenge.challenge_id,
+                        data={
+                            "global_step": state.global_step,
+                            "cairn_round": state.cairn_round,
+                            "grace_wrapup": True,
+                            "flags_collected": state.blackboard.discovered_flags,
+                        },
+                    )
+                    return SolveOutcome(
+                        challenge_id=challenge.challenge_id,
+                        solved=True,
+                        status="solved",
+                        steps_executed=steps_executed_ref[0],
+                        chap_epochs=state.chap_epoch,
+                        reason=grace_msg_c,
+                        blackboard=state.blackboard,
+                    )
+                if grace_status_c == "bonus_granted":
+                    continue
+                return await _close_or_solve_cairn(
+                    "budget_paused", budget_reason, close_kind="final_close"
+                )
 
             state.cairn_round += 1
             rounds_this_slice += 1
@@ -4063,6 +5290,8 @@ class SolverLoop:
             ctx.current_step = state.global_step
             ctx.blackboard_progressed = False
 
+            # Poll optional finals human guidance before Cairn Reasoner
+            await self._safe_poll_injected_message(state=state, challenge_id=challenge.challenge_id)
             # Phase 2: Pure-state Pro Reasoner (no verbose transcript!)
             pre_verdict = self.advisor.review(
                 state.blackboard,
@@ -4071,7 +5300,11 @@ class SolverLoop:
             )
             state.last_advisor_verdict = pre_verdict.model_dump()
             hint_eligible, hint_ctx = await self._maybe_evaluate_hint(
-                challenge=challenge, state=state, phase=phase, macro_stage=macro_stage
+                challenge=challenge,
+                state=state,
+                phase=phase,
+                macro_stage=macro_stage,
+                schedule_mode=effective_schedule_mode,
             )
             cstats = self.budget.get_challenge_stats(challenge.challenge_id)
             step_cap = eff_step_cap
@@ -4177,7 +5410,11 @@ class SolverLoop:
                     )
 
             if state.consecutive_reasoner_errors >= 5 or decision.stop_challenge:
-                rem_sess_rs = (self.settings.budget.session_hours * 3600.0) - self.budget.effective_elapsed_sec()
+                rem_sess_rs = (
+                    (self.settings.budget.session_hours * 3600.0) - self.budget.effective_elapsed_sec()
+                    if self._local_session_timeout_enabled()
+                    else 86400.0
+                )
                 can_keep_rs, _ = self.budget.can_continue_challenge(
                     challenge.challenge_id,
                     self.settings.budget,
@@ -4231,6 +5468,7 @@ class SolverLoop:
                         "circuit_broken",
                         decision.reason_note
                         or f"reasoner_stopped_or_failed (errors={state.consecutive_reasoner_errors})",
+                        close_kind="final_close",
                     )
 
             # Handle Pro-approved HintChest unlock (never delegated to concurrent Flash workers)
@@ -4241,6 +5479,7 @@ class SolverLoop:
                     phase=phase,
                     macro_stage=macro_stage,
                     pro_approved=True,
+                    schedule_mode=effective_schedule_mode,
                 )
                 if approved:
                     try:
@@ -4272,7 +5511,7 @@ class SolverLoop:
             exploited_before = sum(
                 1 for n in state.blackboard.attack_surface.values() if n.status == "exploited"
             )
-            flags_before = len(state.blackboard.discovered_flags)
+            flags_before = _bb_effective_correct_flags(state.blackboard)
             round_observations: list[IntentObservation] = []
             extended_in_place_pro = False
 
@@ -4300,8 +5539,10 @@ class SolverLoop:
                     },
                 )
             cfg_takeover_max = int(self.settings.budget.pro_takeover_max_per_challenge)
-            if cfg_takeover_max > 0 and (state.multi_flag_detected or challenge.total_flags > 1):
-                eff_takeover_max = min(4, max(cfg_takeover_max, int(challenge.total_flags)))
+            eff_total_cairn_tk = _bb_effective_total_flags(state.blackboard, challenge.total_flags)
+            max_mult_cairn_tk = float(getattr(self.settings.budget, "multi_flag_max_multiplier", 6.0) or 6.0)
+            if cfg_takeover_max > 0 and (state.multi_flag_detected or eff_total_cairn_tk > 1):
+                eff_takeover_max = min(max(1, int(max_mult_cairn_tk)), max(cfg_takeover_max, eff_total_cairn_tk))
             else:
                 eff_takeover_max = cfg_takeover_max
             pro_cooldown_steps = max(0, int(self.settings.budget.pro_takeover_cooldown_steps))
@@ -4388,8 +5629,7 @@ class SolverLoop:
                     or decision.reason_note
                     or "综合黑板全部线索与工具完成高难利用链构造及实证提交"
                 )
-                takeover_msgs = build_epoch_initial_messages(
-                    system_prompt=self.system_prompt,
+                takeover_msgs = self._call_build_epoch_initial_messages(
                     challenge=challenge,
                     skill_content=skill_content,
                     blackboard_snapshot=self._ensure_clean_blackboard_snapshot(challenge, state),
@@ -4401,6 +5641,7 @@ class SolverLoop:
                         f"- 执行纪律: 若黑板可用认证会话已有登录罐，直接传对应 session_name 开打勿重登；读长日志用 code_inspect read_lines，禁用 bash_exec cat。\n"
                         f"- 可用工具: batch_probe / http_client / browser_inspect / python_exec / bash_exec / search_docs。"
                     ),
+                    solve_scripts_summary=self._build_solve_scripts_summary(challenge.challenge_id),
                 )
                 self.logger.log_event(
                     "cairn_pro_takeover_window",
@@ -4501,13 +5742,13 @@ class SolverLoop:
                 state.sessions_used += 1
                 deep_cap = min(4, max(1, remaining_steps))
                 self._inject_auth_sessions_to_scope(chal_scope, state, challenge.target_url)
-                deep_msgs = build_epoch_initial_messages(
-                    system_prompt=self.system_prompt,
+                deep_msgs = self._call_build_epoch_initial_messages(
                     challenge=challenge,
                     skill_content=skill_content,
                     blackboard_snapshot=self._ensure_clean_blackboard_snapshot(challenge, state),
                     experiences_md=experiences_md,
                     handoff_summary=f"### 深度 Pro 专项排障\n- 目标: {decision.deep_pro_goal}\n- 原因: {decision.reason_note}",
+                    solve_scripts_summary=self._build_solve_scripts_summary(challenge.challenge_id),
                 )
                 self.logger.log_event(
                     "cairn_deep_pro_window",
@@ -4835,9 +6076,12 @@ class SolverLoop:
                 if (
                     fl in seen_flags_this_round
                     or fl in state.blackboard.discovered_flags
+                    or fl in (getattr(state.blackboard, "duplicate_flags", None) or [])
                     or state.blackboard.is_flag_rejected(fl)
                 ):
                     continue
+                if ctx.failed_flag_submits_this_slice >= ctx.max_failed_flag_submits_per_slice:
+                    break
                 seen_flags_this_round.add(fl)
                 if not await self._verify_flag_candidate(challenge=challenge, flag_str=fl, obs=obs):
                     state.blackboard.add_fact(
@@ -4848,11 +6092,14 @@ class SolverLoop:
                     )
                     continue
                 sub_res = await self._throttled_submit_answer(challenge.challenge_id, fl)
+                new_acc_v = _is_new_flag_accepted(sub_res)
                 self.logger.log_event(
                     "flag_submit",
                     challenge_id=challenge.challenge_id,
                     data={
                         "accepted": sub_res.accepted,
+                        "is_duplicate": bool(getattr(sub_res, "is_duplicate", False)),
+                        "is_new_flag_accepted": new_acc_v,
                         "completed": sub_res.challenge_completed,
                         "score_delta": sub_res.score_delta,
                         "flag_sha256_prefix": _flag_sha256_prefix(fl),
@@ -4860,15 +6107,17 @@ class SolverLoop:
                         "msg": sub_res.message[:120],
                     },
                 )
+                _record_flag_submission(
+                    state.blackboard,
+                    fl,
+                    sub_res,
+                    step=state.global_step,
+                    evidence_ref=f"platform_submit:{challenge.challenge_id}",
+                    fact_prefix="已验收 Flag",
+                )
                 if sub_res.accepted:
-                    state.blackboard.add_flag(fl, step=state.global_step)
-                    state.blackboard.add_fact(
-                        f"已验收 Flag: {fl}",
-                        evidence=sub_res.message,
-                        evidence_refs=[f"platform_submit:{challenge.challenge_id}"],
-                        step=state.global_step,
-                        state="verified",
-                    )
+                    if new_acc_v:
+                        ctx.failed_flag_submits_this_slice = 0
                     if not sub_res.challenge_completed:
                         state.multi_flag_detected = True
                         self._effective_challenge_budget_caps(state, global_step_limit)
@@ -4897,7 +6146,7 @@ class SolverLoop:
                             blackboard=state.blackboard,
                         )
                 else:
-                    state.blackboard.add_rejected_flag(fl)
+                    ctx.failed_flag_submits_this_slice += 1
                     state.blackboard.rule_out(
                         f"flag_candidate:{fl}",
                         reason=f"平台拒收答案: {sub_res.message[:120]}",
@@ -4916,7 +6165,7 @@ class SolverLoop:
             made_progress = (
                 len(state.blackboard.verified_only()) > verified_before
                 or sum(1 for n in state.blackboard.attack_surface.values() if n.status == "exploited") > exploited_before
-                or len(state.blackboard.discovered_flags) > flags_before
+                or _bb_effective_correct_flags(state.blackboard) > flags_before
                 or ctx.blackboard_progressed
             )
             last_round_promising = (
@@ -4967,7 +6216,11 @@ class SolverLoop:
                 self.settings.budget.zero_signal_stagnant_rounds if zero_signal_now else 5
             )
             if state.stagnant_rounds >= stagnant_limit and not last_round_promising:
-                rem_sess_st = (self.settings.budget.session_hours * 3600.0) - self.budget.effective_elapsed_sec()
+                rem_sess_st = (
+                    (self.settings.budget.session_hours * 3600.0) - self.budget.effective_elapsed_sec()
+                    if self._local_session_timeout_enabled()
+                    else 86400.0
+                )
                 can_keep_st, _ = self.budget.can_continue_challenge(
                     challenge.challenge_id,
                     self.settings.budget,
@@ -5023,6 +6276,7 @@ class SolverLoop:
                     "cairn_zero_signal_stagnant_exhausted"
                     if zero_signal_now
                     else "cairn_stagnant_rounds_exhausted",
+                    close_kind="final_close",
                 )
 
     async def _solve_react_in_scope(
@@ -5058,7 +6312,7 @@ class SolverLoop:
             if max_steps_this_slice is not None and steps_this_slice >= max_steps_this_slice:
                 state.error_streak = 0
                 state.pro_error_streak = 0
-                if len(state.messages) > 2:
+                if len(state.messages) > 3:
                     slice_report = await self.handoff_mgr.create_handoff(
                         epoch=state.chap_epoch,
                         reason="slice_pause_compaction",
@@ -5073,7 +6327,7 @@ class SolverLoop:
                     )
                     state.current_handoff_summary = slice_report.summary_text
                     state.handoff_covered_step = state.global_step
-                await self._release_instance(state, reset_messages=True)
+                await self._release_instance(state, reset_messages=False)
                 self._save_checkpoint(state)
                 return SolveOutcome(
                     challenge_id=challenge.challenge_id,
@@ -5093,6 +6347,43 @@ class SolverLoop:
                 cost_limit_multiplier=eff_cost_mult_r,
             )
             if not can_go:
+                grace_status_r, grace_msg_r = await self._run_frozen_schema_grace_wrapup(
+                    challenge=challenge,
+                    state=state,
+                    budget_reason=budget_reason,
+                    eff_cost_mult=eff_cost_mult_r,
+                    global_step_limit=global_step_limit,
+                    messages=state.messages,
+                    tool_schemas=tool_schemas,
+                    round_deadline=None,
+                    scope_key=scope_key,
+                    ctx=ctx,
+                )
+                if grace_status_r == "solved":
+                    state.solved = True
+                    await self._release_instance(state, reset_messages=False)
+                    self._save_checkpoint(state)
+                    self.logger.log_event(
+                        "challenge_solved",
+                        challenge_id=challenge.challenge_id,
+                        data={
+                            "global_step": state.global_step,
+                            "chap_epoch": state.chap_epoch,
+                            "grace_wrapup": True,
+                            "flags_collected": state.blackboard.discovered_flags,
+                        },
+                    )
+                    return SolveOutcome(
+                        challenge_id=challenge.challenge_id,
+                        solved=True,
+                        status="solved",
+                        steps_executed=steps_this_slice,
+                        chap_epochs=state.chap_epoch,
+                        reason=grace_msg_r,
+                        blackboard=state.blackboard,
+                    )
+                if grace_status_r == "bonus_granted":
+                    continue
                 await self._release_instance(state, reset_messages=True)
                 self._save_checkpoint(state)
                 return SolveOutcome(
@@ -5105,13 +6396,28 @@ class SolverLoop:
                     blackboard=state.blackboard,
                 )
 
+            # Archive overflow & sync CHAP token threshold from resolve_context_thresholds (P0-4)
+            ctx_thr_r = _resolve_context_thresholds(self.settings, state.active_tier)
+            state.messages[:], _arch_id_r = archive_overflow_messages(
+                state.messages,
+                logs_dir=self.settings.logs_dir,
+                scope_key=f"{challenge.challenge_id}::gen={state.instance_generation}::react",
+                challenge_id=challenge.challenge_id,
+                max_est_tokens=ctx_thr_r["archive_max_tokens"],
+                low_watermark_tokens=ctx_thr_r["low_watermark_tokens"],
+                keep_recent_turns=ctx_thr_r["keep_recent_turns"],
+            )
+            if _arch_id_r is not None:
+                state.last_prompt_tokens = estimate_messages_tokens(state.messages)
+            self.handoff_mgr.token_threshold = ctx_thr_r["chap_token_threshold"]
+
             # Check CHAP handoff BEFORE calling LLM if current epoch reached threshold
             should_chap, chap_reason = self.handoff_mgr.should_handoff(
                 steps_in_epoch=state.steps_in_epoch,
                 last_prompt_tokens=state.last_prompt_tokens,
             )
             if should_chap:
-                if len(state.messages) <= 2 and state.current_handoff_summary:
+                if len(state.messages) <= 3 and state.current_handoff_summary:
                     state.chap_epoch += 1
                     state.steps_in_epoch = 0
                     state.last_prompt_tokens = 0
@@ -5159,8 +6465,11 @@ class SolverLoop:
                     if cstats.stagnant_steps < self.settings.budget.stagnant_escalate_threshold or not cooldown_elapsed:
                         state.active_tier = "fast"
                         state.pro_turns_in_streak = 0
-                    state.messages = self._build_fresh_epoch_messages(
+                    fresh_react_msgs = self._build_fresh_epoch_messages(
                         challenge, state.blackboard, state.current_handoff_summary
+                    )
+                    state.messages = self._rebuild_messages_preserving_prefix(
+                        state.messages, fresh_react_msgs
                     )
                     self._save_checkpoint(state)
 
@@ -5367,8 +6676,10 @@ class SolverLoop:
                         step_had_error = True
                         step_error_sig = f"{tc.name}:{result.error or result.summary[:80]}"
 
-                    tool_content = result.summary
-                    if result.full_log_path and result.full_log_path not in tool_content:
+                    tool_content = _wrap_untrusted_tool_output(
+                        tc.name, result.summary, nonce=self.prompt_fence_nonce
+                    )
+                    if result.full_log_path and result.full_log_path not in result.summary:
                         tool_content += f"\n[full_log_path={result.full_log_path}]"
 
                     # Attach dynamic status footer ONLY to the last tool message of this turn
@@ -5403,7 +6714,7 @@ class SolverLoop:
                 state.multi_flag_detected = True
                 self._effective_challenge_budget_caps(state, global_step_limit)
             if ctx.blackboard_progressed or (
-                ctx.solved_result is not None and ctx.solved_result.accepted
+                ctx.solved_result is not None and _is_new_flag_accepted(ctx.solved_result)
             ):
                 made_progress = True
 

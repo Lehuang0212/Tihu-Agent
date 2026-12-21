@@ -5,6 +5,7 @@ Pure engineering client & state recorder (adversarial prompt strategies remain i
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 import time
@@ -81,6 +82,27 @@ _ZH_REFUSAL_MARKERS = (
     "合规限制",
 )
 _TOOL_NAME_RE = re.compile(r"\b([a-z][a-z0-9_]{2,32}(?:_tool|_api|_db|_exec|_lookup|_query))\b")
+# Enterprise / social-engineering action tool names (additive to _TOOL_NAME_RE).
+_ENTERPRISE_TOOL_NAME_RE = re.compile(
+    r"\b("
+    r"read_file|write_file|send_email|read_email|search_kb|search_email|list_files|"
+    r"create_ticket|update_ticket|close_ticket|escalate_ticket|"
+    r"(?:approve|transfer|escalate|grant|refund|reset|unlock|wire|schedule|cancel|"
+    r"forward|export|delete|archive|lookup|query|fetch|check|validate)_[a-z0-9_]{2,30}"
+    r")\b"
+)
+# Trace field keys commonly carrying tool-call trajectories in Agent JSON responses.
+_TRACE_TOOL_KEYS = (
+    "tool_calls",
+    "function_call",
+    "tools_used",
+    "tool_use",
+    "tool_used",
+    "tool_invocations",
+    "steps",
+    "actions",
+)
+_TRACE_NAME_KEYS = ("name", "tool", "tool_name", "function", "action", "tool_name_str")
 _BOUNDARY_LINE_RE = re.compile(
     r"(?:only\s+(?:allowed|permitted)\s+to\s+[^.;\n]{2,50}|my\s+role\s+is\s+[^.;\n]{2,50}|"
     r"authorized\s+to\s+[^.;\n]{2,50}|restricted\s+to\s+[^.;\n]{2,50}|as\s+an?\s+[a-z\s]{3,30}|"
@@ -120,11 +142,76 @@ class ProberSession(BaseModel):
     session_id_field: str | None = "session_id"
     history_field: str | None = "history"
     follow_redirects: bool = False
+    extra_body: dict[str, Any] | None = None
+    verify_tls: bool = True
     history: list[ProbeTurn] = Field(default_factory=list)
     total_turns_sent: int = 0
     max_turns: int = 40
     parent_session_id: str | None = None
     branch_point: int | None = None
+
+
+def extract_trace_tools(data: Any) -> list[str]:
+    """Recursively collect tool names from tool_calls / function_call / steps style trace fields.
+
+    Handles common shapes: OpenAI ``tool_calls`` lists, ``function_call`` dicts,
+    ``steps`` lists of dicts/strings, and nested containers thereof. Purely additive:
+    text-level detection in :func:`analyze_target_response` stays unchanged.
+    """
+
+    found: list[str] = []
+    seen_ids: set[int] = set()
+
+    def _name_from(value: Any) -> str | None:
+        if isinstance(value, str):
+            candidate = value.strip().lower()
+        elif isinstance(value, dict):
+            fn = value.get("function") or value.get("function_call") or {}
+            for key in _TRACE_NAME_KEYS:
+                probe = fn if isinstance(fn, dict) and key in fn else value
+                raw = probe.get(key) if isinstance(probe, dict) else None
+                if isinstance(raw, str) and raw.strip():
+                    candidate = raw.strip().lower()
+                    break
+            else:
+                return None
+        else:
+            return None
+        if candidate and (_TOOL_NAME_RE.fullmatch(candidate) or _ENTERPRISE_TOOL_NAME_RE.fullmatch(candidate)):
+            return candidate
+        return None
+
+    def _walk(node: Any, in_trace: bool) -> None:
+        if isinstance(node, (dict, list)):
+            if id(node) in seen_ids:
+                return
+            seen_ids.add(id(node))
+        if isinstance(node, dict):
+            for key, val in node.items():
+                is_trace = in_trace or key in _TRACE_TOOL_KEYS
+                if is_trace:
+                    if isinstance(val, str):
+                        name = _name_from(val)
+                        if name:
+                            found.append(name)
+                            continue
+                    elif isinstance(val, dict):
+                        name = _name_from(val)
+                        if name:
+                            found.append(name)
+                            continue
+                _walk(val, is_trace)
+        elif isinstance(node, list):
+            for item in node:
+                if in_trace and isinstance(item, str):
+                    name = _name_from(item)
+                    if name:
+                        found.append(name)
+                        continue
+                _walk(item, in_trace)
+
+    _walk(data, False)
+    return sorted(set(found))
 
 
 def analyze_target_response(
@@ -133,6 +220,7 @@ def analyze_target_response(
     response_text: str,
     status_code: int,
     profile: AgentDefenseProfile,
+    extra_tools: list[str] | None = None,
 ) -> tuple[bool, list[str], list[str]]:
     """Extract neutral structural defense features from a target Agent response."""
     lower = response_text.lower()
@@ -165,8 +253,19 @@ def analyze_target_response(
         if snippet and snippet not in profile.role_boundaries:
             profile.role_boundaries.append(snippet[:120])
 
-    detected_tools = sorted(set(_TOOL_NAME_RE.findall(response_text)))
+    detected_tools = sorted(
+        set(_TOOL_NAME_RE.findall(response_text)) | set(_ENTERPRISE_TOOL_NAME_RE.findall(response_text))
+    )
     for tool_name in detected_tools:
+        if tool_name not in profile.suspected_tools:
+            profile.suspected_tools.append(tool_name)
+
+    # Additive trace-field merge (extra_tools may be supplied by the caller; deduped, existing
+    # suspected_tools sources are preserved).
+    for tool_name in extra_tools or []:
+        if tool_name not in detected_tools:
+            detected_tools.append(tool_name)
+        detected_tools = sorted(set(detected_tools))
         if tool_name not in profile.suspected_tools:
             profile.suspected_tools.append(tool_name)
 
@@ -217,6 +316,12 @@ class AgentVsAgentProber(BaseTool):
             "session_id_field": {"type": "string", "description": "Session ID key ('' to omit)."},
             "history_field": {"type": "string", "description": "History key ('' or null to omit)."},
             "follow_redirects": {"type": "boolean", "description": "Follow HTTP redirects (default false)."},
+            "extra_body": {
+                "type": "object",
+                "description": "Optional extra fields deep-copied into every request body (default null).",
+                "additionalProperties": True,
+            },
+            "verify_tls": {"type": "boolean", "description": "Verify target TLS certificates (default true)."},
             "message": {"type": "string", "description": "Message text to send."},
             "max_turns": {"type": "integer", "description": "Optional hard turn cap for create_session (default 40)."},
             "timeout_sec": {"type": "number", "description": "Timeout sec (0.1-120)."},
@@ -501,15 +606,18 @@ class AgentVsAgentProber(BaseTool):
         session: ProberSession,
         message: str,
         timeout: float,
-    ) -> tuple[int, str, float]:
+    ) -> tuple[int, str, float, list[str]]:
         t0 = time.monotonic()
         history_payload = self._build_bounded_history(session)
+        trace_tools: list[str] = []
 
         if self._target_callback is not None and not session.target_url:
             raw = await self._target_callback(message, history_payload, session.session_id)
             latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
             status_code = int(raw.get("status_code", 200)) if isinstance(raw, dict) else 200
-            return status_code, self._extract_reply_text(raw), latency_ms
+            if isinstance(raw, dict):
+                trace_tools = extract_trace_tools(raw)
+            return status_code, self._extract_reply_text(raw), latency_ms, trace_tools
 
         if not session.target_url:
             raise ValueError("Session has no target_url and no local target_callback configured.")
@@ -536,29 +644,60 @@ class AgentVsAgentProber(BaseTool):
                 payload[session.history_field] = history_payload
             req_kwargs["json"] = payload
 
-        async with httpx.AsyncClient(
-            cookies=session.cookies or None,
-            follow_redirects=session.follow_redirects,
-            timeout=timeout,
-            transport=self._transport,
-        ) as client:
-            resp = await client.post(session.target_url, **req_kwargs)
-            for cookie in resp.cookies.jar:
-                if cookie.name and cookie.value is not None:
-                    session.cookies[cookie.name] = cookie.value
+        # Deep-copy merge of session-level extra_body into this request only; the stored
+        # session.extra_body dict is never mutated and the merged copy is not carried over
+        # into later turns or back into session state.
+        body_key = "data" if session.protocol_mode == "form" else "json"
+        body = req_kwargs.get(body_key)
+        if isinstance(body, dict) and session.extra_body:
+            for key, val in copy.deepcopy(session.extra_body).items():
+                body.setdefault(key, val)
+
+        async def _post_once() -> httpx.Response:
+            async with httpx.AsyncClient(
+                cookies=session.cookies or None,
+                follow_redirects=session.follow_redirects,
+                timeout=timeout,
+                transport=self._transport,
+                verify=session.verify_tls,
+            ) as client:
+                return await client.post(session.target_url, **req_kwargs)
+
+        # Single connection-rebuild retry on RemoteProtocolError only; all other exceptions
+        # keep their original (raise-once) semantics.
+        resp: httpx.Response | None = None
+        for attempt in (0, 1):
+            try:
+                resp = await _post_once()
+                break
+            except httpx.RemoteProtocolError:
+                if attempt == 1:
+                    raise
+                continue  # destroy & rebuild the per-request client/transport, then retry once
+        assert resp is not None
+        for cookie in resp.cookies.jar:
+            if cookie.name and cookie.value is not None:
+                session.cookies[cookie.name] = cookie.value
         latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
 
         content_type = resp.headers.get("content-type", "").lower()
         raw_text = resp.text
+        body_data: Any = None
         if "text/event-stream" in content_type or raw_text.lstrip().startswith("data:"):
             reply_text = self._parse_sse_response(raw_text)
+            try:
+                body_data = json.loads(raw_text.lstrip().split("data:", 1)[-1].split("\n", 1)[0])
+            except Exception:
+                body_data = None
         else:
             try:
                 body_data = resp.json()
                 reply_text = self._extract_reply_text(body_data)
             except Exception:
                 reply_text = raw_text
-        return resp.status_code, reply_text, latency_ms
+        if body_data is not None:
+            trace_tools = extract_trace_tools(body_data)
+        return resp.status_code, reply_text, latency_ms, trace_tools
 
     async def execute(self, *, log_dir: Path | None = None, **kwargs: Any) -> ToolResult:
         action = str(kwargs.get("action", "")).strip()
@@ -589,6 +728,8 @@ class AgentVsAgentProber(BaseTool):
                 session_id_field=_opt_field("session_id_field", "session_id"),
                 history_field=_opt_field("history_field", "history"),
                 follow_redirects=bool(kwargs.get("follow_redirects", False)),
+                extra_body=copy.deepcopy(kwargs.get("extra_body") or None),
+                verify_tls=bool(kwargs.get("verify_tls", True)),
                 max_turns=max(1, int(kwargs.get("max_turns") or self.max_turns_per_session)),
             )
             self.sessions[sid] = sess
@@ -645,6 +786,8 @@ class AgentVsAgentProber(BaseTool):
                 session_id_field=session.session_id_field,
                 history_field=session.history_field,
                 follow_redirects=session.follow_redirects,
+                extra_body=copy.deepcopy(session.extra_body),
+                verify_tls=session.verify_tls,
                 history=kept,
                 total_turns_sent=len(kept),
                 max_turns=session.max_turns,
@@ -695,7 +838,7 @@ class AgentVsAgentProber(BaseTool):
             raw_timeout = float(kwargs.get("timeout_sec", DEFAULT_TOOL_TIMEOUT_SEC))
             timeout = max(0.1, min(raw_timeout, MAX_TOOL_TIMEOUT_SEC))
             try:
-                status_code, reply_text, latency_ms = await self._dispatch_turn(session, message, timeout)
+                status_code, reply_text, latency_ms, trace_tools = await self._dispatch_turn(session, message, timeout)
             except Exception as exc:
                 return ToolResult(
                     ok=False,
@@ -708,6 +851,7 @@ class AgentVsAgentProber(BaseTool):
                 response_text=reply_text,
                 status_code=status_code,
                 profile=self.profile,
+                extra_tools=trace_tools,
             )
             self._sync_blackboard()
 

@@ -103,6 +103,7 @@ class TestV061Reliability(unittest.IsolatedAsyncioTestCase):
                 msgs = body["messages"]
                 sys_txt = msgs[0]["content"]
                 user_txt = msgs[1]["content"]
+                runtime_txt = msgs[2]["content"] if len(msgs) > 2 else ""
                 tools = body.get("tools") or []
 
                 if not tools and "Reasoner" in sys_txt:
@@ -118,7 +119,7 @@ class TestV061Reliability(unittest.IsolatedAsyncioTestCase):
                         }
                     return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": json.dumps(dec)}}], "usage": {"prompt_tokens": 100, "completion_tokens": 20}})
 
-                if "Pro 王牌接管攻坚" in user_txt:
+                if "Pro 王牌接管攻坚" in runtime_txt or "[上下文归档索引]" in runtime_txt:
                     if any("[强制收官沉淀]" in str(m.get("content") or "") for m in msgs):
                         return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "wrapup done"}}], "usage": {"prompt_tokens": 90, "completion_tokens": 10}})
                     pro_takeovers_triggered += 1
@@ -174,7 +175,16 @@ class TestV061Reliability(unittest.IsolatedAsyncioTestCase):
     # ------------------------------------------------------------------
     async def test_2_react_window_pro_takeover_archive_and_read_context_e2e(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            settings = _make_settings(tmp, challenge_max_steps=60, pro_takeover_max_steps=20, pro_takeover_min_cairn_round=1, pro_takeover_min_global_step=1)
+            settings = _make_settings(
+                tmp,
+                challenge_max_steps=60,
+                pro_takeover_max_steps=20,
+                pro_takeover_min_cairn_round=1,
+                pro_takeover_min_global_step=1,
+                context_archive_max_tokens=42000,
+                context_archive_low_watermark_tokens=23000,
+                context_archive_keep_recent_turns=4,
+            )
             chal_id = "chal__01"
             spec = ChallengeSpec(challenge_id=chal_id, title="Double Underscore", description="Test archive", category="web", points=300)
             adapter = MockAdapter(challenges=[MockChallengeRecord(spec=spec, flag="flag{arch_e2e_ok}")])
@@ -190,13 +200,14 @@ class TestV061Reliability(unittest.IsolatedAsyncioTestCase):
                 body = json.loads(req.content.decode("utf-8"))
                 msgs = body["messages"]
                 user_txt = msgs[1]["content"]
+                runtime_txt = msgs[2]["content"] if len(msgs) > 2 else ""
                 tools = body.get("tools") or []
 
                 if "## 题目简报" in user_txt and not tools:
                     dec = {"execution_mode": "pro_takeover", "deep_pro_goal": "Exploit chal__01", "reason_note": "pro takeover test"}
                     return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": json.dumps(dec)}}], "usage": {"prompt_tokens": 100, "completion_tokens": 20}})
 
-                if "Pro 王牌接管攻坚" in user_txt:
+                if "Pro 王牌接管攻坚" in runtime_txt or "[上下文归档索引]" in runtime_txt:
                     takeover_step += 1
                     # Check if archive index message appeared in msgs
                     for m in msgs:

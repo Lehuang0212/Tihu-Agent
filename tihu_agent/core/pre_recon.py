@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
 import re
 import time
 from html.parser import HTMLParser
@@ -39,6 +40,35 @@ _PLACEHOLDER_FLAG_INNER_RE = re.compile(
 _EXAMPLE_PREFIX_RE = re.compile(
     r"(?i)(?:example|sample|dummy|placeholder|fake|template|示例|伪造|占位)\s*[:=]\s*$"
 )
+_FLAG_PREFIX_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+_ESCAPE_SEQ_RE = re.compile(r"\\[xuU]")
+_REGEX_CHARCLASS_RE = re.compile(r"\[[A-Za-z0-9]-[A-Za-z0-9]")
+_REGEX_SHORTHAND_RE = re.compile(r"\\[dDwWsSbB]")
+_UUID_INNER_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_HEX32_64_INNER_RE = re.compile(r"^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{64})$")
+_CODE_OR_EXAMPLE_CONTEXT_RE = re.compile(
+    r"(?i)(?:"
+    r"\bre\.compile\b"
+    r"|\b(?:e?grep)\s"
+    r"|\bprintf\b"
+    r"|(?<![A-Za-z0-9_])(?:r?f|fr)['\"]"
+    r"|\bflag_format\b"
+    r"|示例|形如"
+    r"|\bformat\s*:"
+    r"|\bregex(?:p)?\b"
+    r"|\bpattern\b"
+    r"|\bexample\b"
+    r"|(?:sample|dummy|placeholder|fake|template|伪造|占位)\s*[:=]"
+    r")"
+)
+_AFTER_ANNOTATION_CONTEXT_RE = re.compile(
+    r"(?i)^\s*(?:"
+    r"[\(\[（]\s*(?:example|sample|dummy|placeholder|fake|template|regex(?:p)?|pattern|示例|占位)"
+    r"|(?:['\"]\s*)?(?:#|//)\s*(?:example|sample|dummy|placeholder|fake|template|regex(?:p)?|pattern|示例|占位)"
+    r")"
+)
 _HTML_COMMENT_RE = re.compile(r"<!--(.*?)-->", re.DOTALL)
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 _JS_ROUTE_RE = re.compile(r"""["'](/[a-zA-Z0-9_./:-]{2,80})["']""")
@@ -48,6 +78,111 @@ _JS_HINT_COMMENT_RE = re.compile(
 )
 _JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{4,}")
 _BASE64_SERIAL_RE = re.compile(r"(?:^O:[0-9]+:|rO0AB|Tz[A-Za-z0-9]|^(?:[A-Za-z0-9+/]{4}){3,}(?:==|=)$)")
+
+
+def _shannon_entropy(text: str) -> float:
+    """Compute Shannon entropy in bits/char."""
+    if not text:
+        return 0.0
+    n = len(text)
+    counts: dict[str, int] = {}
+    for ch in text:
+        counts[ch] = counts.get(ch, 0) + 1
+    return -sum((c / n) * math.log2(c / n) for c in counts.values())
+
+
+def _extract_flag_context_parts(context_before: str, context_after: str) -> tuple[str, str]:
+    """Return (before_window, same_line_after) so trailing unrelated fields do not false-reject real flags."""
+    before_s = str(context_before or "")
+    after_s = str(context_after or "")
+    same_line_before = before_s.rsplit("\n", 1)[-1][-120:]
+    same_line_after = after_s.split("\n", 1)[0][:120]
+    before_parts: list[str] = []
+    if not same_line_before.strip() and "\n" in before_s:
+        prev_lines = [ln.strip() for ln in before_s.splitlines()[:-1] if ln.strip()]
+        if prev_lines:
+            prev_ln = prev_lines[-1]
+            if prev_ln.endswith((":", "：", "=", "(", "[", '"', "'")):
+                before_parts.append(prev_ln[-120:])
+    before_parts.append(same_line_before)
+    return " ".join(p for p in before_parts if p), same_line_after
+
+
+def validate_flag_candidate_format(
+    cand: str,
+    context_before: str = "",
+    context_after: str = "",
+) -> tuple[bool, str]:
+    """Validate flag candidate format, character cleanliness, entropy, and surrounding context.
+
+    Returns ``(True, "ok")`` when valid, or ``(False, "<reason_code>")`` when rejected.
+    """
+    raw = str(cand or "")
+    if not raw:
+        return False, "empty_candidate"
+    if "\ufffd" in raw:
+        return False, "replacement_char"
+
+    clean = raw.strip()
+    if not clean or "{" not in clean or not clean.endswith("}"):
+        return False, "invalid_braces"
+
+    for ch in clean:
+        code = ord(ch)
+        if code < 0x21 or code > 0x7E:
+            return False, "non_printable_ascii"
+
+    prefix, rest = clean.split("{", 1)
+    inner = rest[:-1]
+    if not prefix or not _FLAG_PREFIX_RE.match(prefix):
+        return False, "invalid_prefix"
+
+    if "{{" in clean or "}}" in clean or "${" in clean or "%s" in clean:
+        return False, "template_or_format_token"
+    if "{" in inner or "}" in inner:
+        return False, "nested_braces"
+    if _ESCAPE_SEQ_RE.search(inner):
+        return False, "escape_sequence"
+    if (
+        "(?" in inner
+        or ".*" in inner
+        or ".+" in inner
+        or _REGEX_CHARCLASS_RE.search(inner)
+        or _REGEX_SHORTHAND_RE.search(inner)
+    ):
+        return False, "regex_metacharacter"
+
+    if context_before or context_after:
+        before_window, same_line_after = _extract_flag_context_parts(context_before, context_after)
+        if before_window and _CODE_OR_EXAMPLE_CONTEXT_RE.search(before_window):
+            return False, "code_or_example_context"
+        same_line_before = str(context_before or "").rsplit("\n", 1)[-1]
+        if same_line_before and _EXAMPLE_PREFIX_RE.search(same_line_before[-60:]):
+            return False, "code_or_example_context"
+        if same_line_after and _AFTER_ANNOTATION_CONTEXT_RE.search(same_line_after):
+            return False, "code_or_example_context"
+
+    if _PLACEHOLDER_FLAG_INNER_RE.match(inner):
+        return False, "placeholder_inner"
+
+    if len(inner) < 6:
+        return False, "too_short"
+    if len(set(inner)) < 4:
+        return False, "low_unique_chars"
+
+    alnum_count = sum(1 for ch in inner if ch.isalnum())
+    if (alnum_count / len(inner)) < 0.65:
+        return False, "low_alnum_ratio"
+
+    if _UUID_INNER_RE.match(inner) or _HEX32_64_INNER_RE.match(inner):
+        return True, "ok"
+
+    entropy = _shannon_entropy(inner)
+    min_entropy = 2.2 if len(inner) >= 16 else 1.8
+    if entropy < min_entropy:
+        return False, "low_entropy"
+
+    return True, "ok"
 
 
 def is_placeholder_flag_string(flag_str: str, context_before: str = "") -> bool:
@@ -72,11 +207,16 @@ def extract_non_placeholder_flags(text: str) -> list[tuple[str, str]]:
         if flag_val in seen:
             continue
         start = match.start()
-        before = text[max(0, start - 64) : start]
+        end = match.end()
+        before = text[max(0, start - 80) : start]
+        after = text[end : min(len(text), end + 80)]
         if is_placeholder_flag_string(flag_val, before):
             continue
+        ok, _ = validate_flag_candidate_format(flag_val, before, after)
+        if not ok:
+            continue
         seen.add(flag_val)
-        snippet = text[max(0, start - 60) : min(len(text), match.end() + 60)].strip()
+        snippet = text[max(0, start - 60) : min(len(text), end + 60)].strip()
         hits.append((flag_val, snippet[:220]))
     return hits
 

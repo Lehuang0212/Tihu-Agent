@@ -75,6 +75,7 @@ class TestEndToEndMock(unittest.IsolatedAsyncioTestCase):
                 body = json.loads(request.content.decode("utf-8"))
                 messages = body["messages"]
                 user_intro = messages[1]["content"]
+                runtime_intro = messages[2]["content"] if len(messages) > 2 else ""
                 model_used = body["model"]
 
                 if "- ID: `web-cookie-01`" in user_intro:
@@ -130,7 +131,7 @@ class TestEndToEndMock(unittest.IsolatedAsyncioTestCase):
                 else:
                     chal2_step += 1
                     # Challenge 2 must receive distilled ExperienceCard from Challenge 1 AND multi-tag skills!
-                    if "web-cookie-01" in user_intro and "X-Admin-Token" in user_intro:
+                    if "web-cookie-01" in runtime_intro and "X-Admin-Token" in runtime_intro:
                         chal2_saw_experience = True
                     if (
                         "Web Security Skill Checklist" in user_intro

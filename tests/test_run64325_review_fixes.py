@@ -187,7 +187,7 @@ class TestRun64325ReviewFixes(unittest.IsolatedAsyncioTestCase):
                 turn += 1
                 body = json.loads(request.content.decode("utf-8"))
                 if turn == 2:
-                    seen_second_user_msgs.append(body["messages"][1]["content"])
+                    seen_second_user_msgs.append(body["messages"][2]["content"])
                 if turn == 1:
                     msg = {
                         "role": "assistant",
@@ -266,7 +266,7 @@ class TestRun64325ReviewFixes(unittest.IsolatedAsyncioTestCase):
                 tool_names = [t["function"]["name"] for t in tools_in_req]
                 if "run_subagent" in tool_names:
                     # Main solver turn 1: delegate to subagent; turn 2: stop
-                    if len(body["messages"]) == 2:
+                    if len(body["messages"]) == 3:
                         return httpx.Response(
                             200,
                             json={

@@ -394,6 +394,7 @@ class TSecBenchAdapter(PlatformAdapter):
         self._challenge_specs: dict[str, ChallengeSpec] = {}
         self._challenge_raw_items: dict[str, dict[str, Any]] = {}
         self._refined_categories: dict[str, ChallengeCategory] = {}
+        self._last_flag_progress: dict[str, tuple[int, int]] = {}
         self.last_request_url: str = ""
         self.last_status_code: int | None = None
         self.last_response_snippet: str = ""
@@ -813,6 +814,18 @@ class TSecBenchAdapter(PlatformAdapter):
         return refined
 
     @staticmethod
+    def _parse_optional_int(val: Any) -> int | None:
+        if val is None or isinstance(val, bool):
+            return None
+        if isinstance(val, int):
+            return val
+        if isinstance(val, str):
+            s = val.strip()
+            if s and (s.isdigit() or (s.startswith("-") and s[1:].isdigit())):
+                return int(s)
+        return None
+
+    @staticmethod
     def _normalize_difficulty(raw_diff: str | None) -> ChallengeDifficulty:
         norm = str(raw_diff or "medium").strip().lower()
         if norm in ("easy", "medium", "hard"):
@@ -940,6 +953,28 @@ class TSecBenchAdapter(PlatformAdapter):
                 or status_val in ("solved", "completed")
             )
             target_url, _ = self._extract_target_and_connection(item)
+            total_flags_val = max(
+                1,
+                self._parse_optional_int(item.get("flag_count"))
+                or self._parse_optional_int(item.get("total_flag_count"))
+                or self._parse_optional_int(item.get("total_flags"))
+                or 1,
+            )
+            raw_correct: int | None = None
+            for ck in ("correct_flag_count", "correct_flags", "solved_flag_count"):
+                parsed_c = self._parse_optional_int(item.get(ck))
+                if parsed_c is not None:
+                    raw_correct = max(0, parsed_c)
+                    break
+            if raw_correct is None and is_solved:
+                raw_correct = total_flags_val
+            correct_flags_val = min(total_flags_val, raw_correct) if raw_correct is not None else 0
+            if raw_correct is not None:
+                prev_c, prev_t = self._last_flag_progress.get(unique_id, (0, total_flags_val))
+                self._last_flag_progress[unique_id] = (
+                    max(prev_c, correct_flags_val),
+                    max(1, prev_t, total_flags_val),
+                )
             spec = ChallengeSpec(
                 challenge_id=unique_id,
                 title=str(item.get("title") or item.get("name") or unique_id),
@@ -948,7 +983,8 @@ class TSecBenchAdapter(PlatformAdapter):
                 tags=raw_tags,
                 difficulty=self._normalize_difficulty(item.get("difficulty") or item.get("level")),
                 points=int(item.get("total_score") or item.get("points") or item.get("score") or 100),
-                total_flags=int(item.get("flag_count") or item.get("total_flags") or 1),
+                total_flags=total_flags_val,
+                correct_flags=correct_flags_val,
                 target_url=target_url,
                 attachments=[str(a) for a in (item.get("attachments") or [])],
                 solved=is_solved,
@@ -1061,10 +1097,54 @@ class TSecBenchAdapter(PlatformAdapter):
             err_code = str(payload.get("code") or "")
             err_msg = str(payload.get("message") or "Conflict")
             if err_code == "duplicate":
+                detail = payload.get("detail") if isinstance(payload.get("detail"), dict) else {}
+                dup_correct: int | None = None
+                for ck in ("correct_flag_count", "correct_flags", "solved_flag_count"):
+                    dup_correct = self._parse_optional_int(payload.get(ck))
+                    if dup_correct is None and detail:
+                        dup_correct = self._parse_optional_int(detail.get(ck))
+                    if dup_correct is not None:
+                        break
+                dup_total: int | None = None
+                for tk in ("total_flag_count", "total_flags", "flag_count"):
+                    dup_total = self._parse_optional_int(payload.get(tk))
+                    if dup_total is None and detail:
+                        dup_total = self._parse_optional_int(detail.get(tk))
+                    if dup_total is not None:
+                        break
+                dup_idx: int | None = None
+                for ik in ("flag_index", "matched_flag_index", "flag_id"):
+                    dup_idx = self._parse_optional_int(payload.get(ik))
+                    if dup_idx is None and detail:
+                        dup_idx = self._parse_optional_int(detail.get(ik))
+                    if dup_idx is not None:
+                        break
+                cached_prog = self._last_flag_progress.get(challenge_id)
+                if dup_correct is None and cached_prog is not None:
+                    dup_correct = cached_prog[0]
+                if dup_total is None and cached_prog is not None:
+                    dup_total = cached_prog[1]
+                if dup_total is None and challenge_id in self._challenge_specs:
+                    dup_total = self._challenge_specs[challenge_id].total_flags
+                if dup_correct is not None and dup_total is not None and dup_total > 0:
+                    self._last_flag_progress[challenge_id] = (max(0, dup_correct), max(1, dup_total))
+                    dup_completed = dup_correct >= dup_total
+                elif "challenge_completed" in payload:
+                    dup_completed = bool(payload["challenge_completed"])
+                elif "completed" in payload:
+                    dup_completed = bool(payload["completed"])
+                elif "solved" in payload:
+                    dup_completed = bool(payload["solved"])
+                else:
+                    dup_completed = False
                 return SubmitResult(
                     accepted=True,
-                    challenge_completed=False,
+                    challenge_completed=dup_completed,
                     score_delta=0.0,
+                    is_duplicate=True,
+                    correct_flag_count=dup_correct,
+                    total_flag_count=dup_total,
+                    flag_index=dup_idx,
                     message=f"Duplicate flag (already accepted): {err_msg}",
                 )
             raise TSecBenchAPIError(409, err_code, err_msg, self.last_request_url, str(payload))
@@ -1084,8 +1164,29 @@ class TSecBenchAdapter(PlatformAdapter):
         else:
             accepted = bool(payload.get("success", False))
 
-        if "correct_flag_count" in payload and "total_flag_count" in payload:
-            completed = int(payload["correct_flag_count"]) >= int(payload["total_flag_count"])
+        correct_cnt: int | None = None
+        for ck in ("correct_flag_count", "correct_flags", "solved_flag_count"):
+            correct_cnt = self._parse_optional_int(payload.get(ck))
+            if correct_cnt is not None:
+                break
+        total_cnt: int | None = None
+        for tk in ("total_flag_count", "total_flags", "flag_count"):
+            total_cnt = self._parse_optional_int(payload.get(tk))
+            if total_cnt is not None:
+                break
+        flag_idx: int | None = None
+        for ik in ("flag_index", "matched_flag_index", "flag_id"):
+            flag_idx = self._parse_optional_int(payload.get(ik))
+            if flag_idx is not None:
+                break
+
+        if correct_cnt is not None and total_cnt is not None and total_cnt > 0:
+            self._last_flag_progress[challenge_id] = (max(0, correct_cnt), max(1, total_cnt))
+            spec = self._challenge_specs.get(challenge_id)
+            if spec is not None:
+                spec.total_flags = max(spec.total_flags, max(1, total_cnt))
+                spec.correct_flags = min(spec.total_flags, max(spec.correct_flags, max(0, correct_cnt)))
+            completed = correct_cnt >= total_cnt
         elif "challenge_completed" in payload:
             completed = bool(payload["challenge_completed"])
         elif "completed" in payload:
@@ -1101,15 +1202,16 @@ class TSecBenchAdapter(PlatformAdapter):
             else (payload.get("score_delta") or payload.get("score") or payload.get("points") or 0.0)
         )
         msg = str(payload.get("message") or payload.get("msg") or "")
-        if not msg and "correct_flag_count" in payload and "total_flag_count" in payload:
-            msg = (
-                f"progress={payload['correct_flag_count']}/{payload['total_flag_count']}, "
-                f"awarded={score_delta}"
-            )
+        if not msg and correct_cnt is not None and total_cnt is not None:
+            msg = f"progress={correct_cnt}/{total_cnt}, awarded={score_delta}"
         return SubmitResult(
             accepted=accepted,
             challenge_completed=completed,
             score_delta=score_delta,
+            is_duplicate=False,
+            correct_flag_count=correct_cnt,
+            total_flag_count=total_cnt,
+            flag_index=flag_idx,
             message=msg,
         )
 

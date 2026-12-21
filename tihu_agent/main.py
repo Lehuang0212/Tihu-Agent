@@ -53,7 +53,9 @@ def _build_offline_demo_transport(adapter: MockAdapter) -> httpx.AsyncBaseTransp
         body = json.loads(request.content.decode("utf-8"))
         messages = body.get("messages") or []
         sys_msg = str(messages[0].get("content", "")) if messages else ""
-        user_intro = str(messages[1].get("content", "")) if len(messages) > 1 else ""
+        user_intro = "\n".join(
+            str(m.get("content", "")) for m in messages[1:3] if m.get("role") == "user"
+        )
         tools_in_req = body.get("tools") or []
         tool_msgs = [m for m in messages if m.get("role") == "tool"]
 
@@ -296,7 +298,7 @@ def build_adapter(platform: str, settings: Settings) -> PlatformAdapter:
             hint_mode=settings.hint_mode,
         )
     if platform == "aliyun":
-        return AliyunPlatformAdapter()
+        return AliyunPlatformAdapter.from_settings(settings)
     raise ValueError(f"Unsupported platform: {platform}")
 
 

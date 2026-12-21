@@ -56,6 +56,7 @@ class LLMConfig(BaseModel):
     max_retries: int = 3
     retry_backoff_sec: float = 1.0
     max_inflight_requests: int = 0
+    strict_aliyun_gateway_shield: bool | None = None
 
     def resolve_tier_endpoint(self, tier: Literal["fast", "pro"]) -> tuple[str, str, str, str | None]:
         """Return (base_url, api_key, model, reasoning_effort) for the requested tier."""
@@ -88,7 +89,10 @@ class BudgetConfig(BaseModel):
     challenge_max_steps: int = 80
 
     chap_step_threshold: int = 12
-    chap_token_threshold: int = 48000
+    chap_token_threshold: int = 220000
+    context_archive_max_tokens: int = 160000
+    context_archive_low_watermark_tokens: int = 100000
+    context_archive_keep_recent_turns: int = 8
     repeat_error_threshold: int = 2
     stagnant_escalate_threshold: int = 3
     start_with_fast: bool = True
@@ -143,11 +147,28 @@ class BudgetConfig(BaseModel):
     promising_step_bonus: int = 30
     multi_flag_step_multiplier: float = 3.0
     multi_flag_cost_multiplier: float = 3.0
+    multi_flag_max_multiplier: float = 6.0
+    budget_grace_wrapup_steps: int = 2
+    max_failed_flag_submits_per_slice: int = 3
     pro_takeover_min_cairn_round: int = 3
     pro_takeover_min_global_step: int = 18
     reasoner_tier: Literal["pro", "fast"] = "pro"
     schedule_mode: Literal["multi_slot_coverage", "single_challenge_stream"] = "multi_slot_coverage"
     stream_poll_interval_sec: float = 5.0
+    enforce_local_session_timeout: bool | None = None
+    stream_disable_container_ttl_guard: bool = True
+    stream_status_sync_interval_sec: float = 30.0
+    stream_max_circuit_retries: int = 2
+    stream_hold_on_global_cost_exhausted: bool = True
+    stream_wait_evolution_enabled: bool = True
+    stream_wait_evolution_max_calls: int = 2
+    stream_wait_evolution_max_cost_usd: float = 0.05
+
+    def local_session_timeout_enabled(self) -> bool:
+        """Gate local SESSION_HOURS timeout: False by default in single_challenge_stream, True in multi_slot_coverage."""
+        if self.enforce_local_session_timeout is not None:
+            return bool(self.enforce_local_session_timeout)
+        return self.schedule_mode != "single_challenge_stream"
 
     hint_min_steps_before_unlock: int = 10
     hint_stagnant_steps: int = 4
@@ -204,6 +225,7 @@ class Settings(BaseSettings):
     prompts_dir: Path = PROJECT_ROOT / "tihu_agent" / "prompts"
     kb_dir: Path = PROJECT_ROOT / "tihu_agent" / "kb"
     models_yaml_path: Path = PROJECT_ROOT / "config" / "models.yaml"
+    aliyun_protocol_path: Path = PROJECT_ROOT / "config" / "aliyun_protocol.yaml"
 
     llm: LLMConfig = Field(default_factory=LLMConfig)
     budget: BudgetConfig = Field(default_factory=BudgetConfig)
@@ -225,6 +247,15 @@ class Settings(BaseSettings):
         else:
             self.budget.max_concurrent_challenges = max(1, int(self.budget.max_concurrent_challenges))
         return self
+
+    def strict_aliyun_gateway_shield_enabled(self) -> bool:
+        """Auto-enable Aliyun Appendix B/C gateway shield for platform=aliyun or single_challenge_stream."""
+        if self.llm.strict_aliyun_gateway_shield is not None:
+            return bool(self.llm.strict_aliyun_gateway_shield)
+        return (
+            self.platform_adapter == "aliyun"
+            or self.budget.schedule_mode == "single_challenge_stream"
+        )
 
     @property
     def checkpoints_dir(self) -> Path:
@@ -292,6 +323,44 @@ class Settings(BaseSettings):
                 return ModelPricing(input=1.32, cached_input=0.044, output=3.96), 0.5
             return ModelPricing(input=0.30, cached_input=0.006, output=1.20), 0.5
         return tier_cfg.pricing_per_1m, tier_cfg.offpeak_discount
+
+
+def resolve_context_thresholds(settings: Settings, tier: str = "fast") -> dict[str, int]:
+    """Resolve context archive & CHAP thresholds safely clamped to the active tier's context window."""
+    tiers_map = getattr(settings, "tiers", None) or {}
+    tier_cfg = tiers_map.get(tier)
+    if tier_cfg is None:
+        llm_tiers = getattr(getattr(settings, "llm", None), "tiers", None)
+        if isinstance(llm_tiers, dict):
+            tier_cfg = llm_tiers.get(tier)
+    max_ctx = int(getattr(tier_cfg, "max_context_tokens", 0) or 0)
+    if max_ctx <= 0:
+        max_ctx = 128000
+
+    cfg_archive_max = max(1, int(settings.budget.context_archive_max_tokens))
+    cfg_low_watermark = max(1, int(settings.budget.context_archive_low_watermark_tokens))
+    cfg_keep_recent = max(1, int(settings.budget.context_archive_keep_recent_turns))
+    cfg_chap = max(1, int(settings.budget.chap_token_threshold))
+
+    if max_ctx >= 500000:
+        chap_threshold = min(cfg_chap, max(3, int(max_ctx * 0.75)))
+        archive_max = min(cfg_archive_max, max(2, min(int(max_ctx * 0.585), chap_threshold - 1)))
+        low_watermark = min(cfg_low_watermark, max(1, archive_max - 1))
+    else:
+        chap_threshold = min(cfg_chap, max(3, int(max_ctx * 0.75)))
+        archive_max = min(cfg_archive_max, int(max_ctx * 0.585))
+        if archive_max >= chap_threshold:
+            archive_max = max(2, chap_threshold - 1)
+        low_watermark = min(cfg_low_watermark, int(archive_max * 0.65))
+        if low_watermark >= archive_max:
+            low_watermark = max(1, archive_max - 1)
+
+    return {
+        "archive_max_tokens": int(archive_max),
+        "archive_low_watermark_tokens": int(low_watermark),
+        "archive_keep_recent_turns": int(cfg_keep_recent),
+        "chap_token_threshold": int(chap_threshold),
+    }
 
 
 @lru_cache(maxsize=1)

@@ -548,6 +548,7 @@ class TestV04CairnAndOrchestrator(unittest.IsolatedAsyncioTestCase):
                 msgs = body["messages"]
                 sys_txt = msgs[0]["content"]
                 user_txt = msgs[1]["content"]
+                runtime_txt = msgs[2]["content"] if len(msgs) > 2 else ""
                 tools = body.get("tools") or []
 
                 if not tools and "Reasoner" in sys_txt:
@@ -572,7 +573,7 @@ class TestV04CairnAndOrchestrator(unittest.IsolatedAsyncioTestCase):
                             "usage": {"prompt_tokens": 100, "completion_tokens": 30},
                         },
                     )
-                if "## 深度 Pro 专项排障" in user_txt:
+                if "## 深度 Pro 专项排障" in runtime_txt:
                     self.assertEqual(body["model"], settings.llm.pro_model)
                     deep_pro_used = True
                     return httpx.Response(

@@ -21,6 +21,8 @@ class RunClock(BaseModel):
     elapsed_at_checkpoint_ms: int = 0
     checkpoint_utc: datetime | None = None
     _mono_start: float | None = PrivateAttr(default=None)
+    _last_freeze_mono: float | None = PrivateAttr(default=None)
+    _last_freeze_utc: datetime | None = PrivateAttr(default=None)
 
     def start_process(
         self,
@@ -68,6 +70,32 @@ class RunClock(BaseModel):
         self.elapsed_at_checkpoint_ms = self.elapsed_ms(now_mono=curr_mono)
         self._mono_start = curr_mono
         self.checkpoint_utc = now_utc or datetime.now(timezone.utc)
+
+    def detect_freeze_jump(
+        self,
+        *,
+        threshold_sec: float = 30.0,
+        now_mono: float | None = None,
+        now_utc: datetime | None = None,
+    ) -> tuple[bool, float]:
+        """Read-only detector for host/sandbox freeze-thaw jumps (wall_delta - mono_delta >= threshold).
+
+        Never mutates monotonic elapsed_sec() state.
+        """
+        curr_mono = time.monotonic() if now_mono is None else float(now_mono)
+        curr_utc = now_utc or datetime.now(timezone.utc)
+        if self._last_freeze_mono is None or self._last_freeze_utc is None:
+            self._last_freeze_mono = curr_mono
+            self._last_freeze_utc = curr_utc
+            return False, 0.0
+        mono_delta = max(0.0, curr_mono - self._last_freeze_mono)
+        wall_delta = (curr_utc - self._last_freeze_utc).total_seconds()
+        gap_sec = wall_delta - mono_delta
+        self._last_freeze_mono = curr_mono
+        self._last_freeze_utc = curr_utc
+        if gap_sec >= float(threshold_sec):
+            return True, round(gap_sec, 3)
+        return False, round(max(0.0, gap_sec), 3)
 
 
 class UsageReceipt(BaseModel):

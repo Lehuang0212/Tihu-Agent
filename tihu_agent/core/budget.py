@@ -17,6 +17,20 @@ from tihu_agent.core.receipts import ReceiptLedger, RunClock, UsageReceipt, Usag
 SchedulePhase = Literal["scouting", "attack", "endgame"]
 
 
+def compute_multi_flag_multiplier(
+    budget_cfg: BudgetConfig,
+    total_flags: int = 1,
+    multi_flag_detected: bool = False,
+) -> float:
+    """Scale per-challenge budget multiplier proportionally to flag count, capped at multi_flag_max_multiplier."""
+    flags = int(total_flags or 1)
+    if flags <= 1 and not multi_flag_detected:
+        return 1.0
+    base_mult = float(getattr(budget_cfg, "multi_flag_step_multiplier", 3.0))
+    max_mult = float(getattr(budget_cfg, "multi_flag_max_multiplier", 6.0))
+    return max(1.0, min(max_mult, max(base_mult, float(max(1, flags)))))
+
+
 class ChallengeBudgetStats(BaseModel):
     """Per-challenge resource usage counters."""
 
@@ -107,11 +121,6 @@ class BudgetTracker(BaseModel):
         )
         lock = self._get_async_reserve_lock()
         async with lock:
-            if self.effective_elapsed_sec() >= settings.budget.session_hours * 3600.0:
-                return False, "session_time_limit_reached", 0.0
-            if self.run_clock.deadline_utc is not None:
-                if self.run_clock.remaining_ms(session_hours=settings.budget.session_hours) <= 0:
-                    return False, "session_deadline_reached", 0.0
             committed = self.effective_committed_cost_usd()
             if committed >= settings.budget.max_total_cost_usd:
                 return (
@@ -125,6 +134,12 @@ class BudgetTracker(BaseModel):
                     f"global_cost_reservation_exceeded ({committed + reserve_amt:.4f} > {settings.budget.max_total_cost_usd})",
                     0.0,
                 )
+            if settings.budget.local_session_timeout_enabled():
+                if self.effective_elapsed_sec() >= settings.budget.session_hours * 3600.0:
+                    return False, "session_time_limit_reached", 0.0
+                if self.run_clock.deadline_utc is not None:
+                    if self.run_clock.remaining_ms(session_hours=settings.budget.session_hours) <= 0:
+                        return False, "session_deadline_reached", 0.0
             if challenge_id:
                 cstats = self.get_challenge_stats(challenge_id)
                 mult = max(
@@ -135,7 +150,10 @@ class BudgetTracker(BaseModel):
                         else cstats.cost_limit_multiplier
                     ),
                 )
-                eff_chal_cap = round(settings.budget.challenge_max_cost_usd * mult, 6)
+                eff_chal_cap = min(
+                    float(settings.budget.max_total_cost_usd),
+                    round(settings.budget.challenge_max_cost_usd * mult, 6),
+                )
                 in_flight_chal = sum(
                     amt
                     for rid, amt in self._reservations.items()
@@ -344,7 +362,9 @@ class BudgetTracker(BaseModel):
             cstats.stagnant_steps += 1
 
     def current_phase(self, budget_cfg: BudgetConfig) -> SchedulePhase:
-        """Determine active 8-hour phase: scouting (0-25%), attack (25-80%), endgame (80-100%)."""
+        """Determine active 8-hour phase; stream mode stays in 'attack' to avoid scouting/endgame lock."""
+        if budget_cfg.schedule_mode == "single_challenge_stream":
+            return "attack"
         total_sec = max(1.0, budget_cfg.session_hours * 3600.0)
         ratio = self.effective_elapsed_sec() / total_sec
         if ratio < budget_cfg.scouting_phase_ratio:
@@ -357,11 +377,12 @@ class BudgetTracker(BaseModel):
         committed = self.effective_committed_cost_usd()
         if committed >= budget_cfg.max_total_cost_usd:
             return False, f"global_cost_limit_reached ({committed:.4f} >= {budget_cfg.max_total_cost_usd})"
-        if self.effective_elapsed_sec() >= budget_cfg.session_hours * 3600.0:
-            return False, "session_time_limit_reached"
-        if self.run_clock.deadline_utc is not None:
-            if self.run_clock.remaining_ms(session_hours=budget_cfg.session_hours) <= 0:
-                return False, "session_deadline_reached"
+        if budget_cfg.local_session_timeout_enabled():
+            if self.effective_elapsed_sec() >= budget_cfg.session_hours * 3600.0:
+                return False, "session_time_limit_reached"
+            if self.run_clock.deadline_utc is not None:
+                if self.run_clock.remaining_ms(session_hours=budget_cfg.session_hours) <= 0:
+                    return False, "session_deadline_reached"
         return True, "ok"
 
     def can_continue_challenge(
@@ -387,7 +408,10 @@ class BudgetTracker(BaseModel):
                 else cstats.cost_limit_multiplier
             ),
         )
-        eff_cost_cap = round(budget_cfg.challenge_max_cost_usd * mult, 6)
+        eff_cost_cap = min(
+            float(budget_cfg.max_total_cost_usd),
+            round(budget_cfg.challenge_max_cost_usd * mult, 6),
+        )
         if cstats.cost_usd >= eff_cost_cap:
             return False, f"challenge_cost_limit_reached ({cstats.cost_usd:.4f} >= {eff_cost_cap:.4f})"
         return True, "ok"
@@ -410,21 +434,31 @@ class HintChestPolicy:
         phase: SchedulePhase = "attack",
         macro_stage: str | None = None,
         pro_approver: Callable[[ChallengeSpec, ChallengeBudgetStats, HintInfo], Awaitable[bool]] | None = None,
+        schedule_mode: str | None = None,
     ) -> HintDecision:
         if self.hint_mode == "disabled":
             return HintDecision(should_unlock=False, reason="hint_mode_disabled")
         if hint_info is None:
             return HintDecision(should_unlock=False, reason="no_hint_available")
+        if not hint_info.available:
+            return HintDecision(should_unlock=False, reason="hint_not_yet_available")
         if hint_info.unlocked:
             return HintDecision(should_unlock=False, reason="hint_already_unlocked")
 
+        is_stream_mode = (schedule_mode or self.cfg.schedule_mode) == "single_challenge_stream"
         is_endgame_or_closing = (phase == "endgame") or (macro_stage == "closing")
+        is_zero_score_survival = (
+            is_stream_mode
+            and available_points is not None
+            and int(available_points) <= 0
+            and int(challenge.points) - int(hint_info.cost_points) > 0
+        )
         min_steps = (
             self.cfg.hint_min_steps_before_unlock * 2
-            if self.hint_mode == "extreme_fallback"
+            if self.hint_mode == "extreme_fallback" and not is_zero_score_survival
             else self.cfg.hint_min_steps_before_unlock
         )
-        if self.hint_mode == "extreme_fallback" and not is_endgame_or_closing:
+        if self.hint_mode == "extreme_fallback" and not is_endgame_or_closing and not is_zero_score_survival:
             return HintDecision(
                 should_unlock=False,
                 reason=f"extreme_fallback_waits_for_endgame (phase={phase}, stage={macro_stage})",
@@ -442,19 +476,37 @@ class HintChestPolicy:
                 reason=f"not_stagnant ({stats.stagnant_steps} < {self.cfg.hint_stagnant_steps})",
             )
 
-        # Condition 2: Points balance reserve check (when wallet balance exists; skipped on ratio-penalty platforms)
-        if available_points is not None:
+        # Condition 2: Points / net-score ROI check (supports wallet vs score_penalty + Day-1 survival)
+        if hint_info.deduction_mode == "score_penalty":
+            remaining_potential = max(1, int(challenge.points))
+            net_gain = remaining_potential - int(hint_info.cost_points)
+            if net_gain <= 0:
+                return HintDecision(
+                    should_unlock=False,
+                    reason=f"negative_net_score (points={remaining_potential}, cost={hint_info.cost_points})",
+                )
+            if not is_zero_score_survival and int(hint_info.cost_points) > int(remaining_potential * 0.35):
+                return HintDecision(
+                    should_unlock=False,
+                    reason=(
+                        f"score_penalty_roi_too_high "
+                        f"(cost={hint_info.cost_points} > 35% of {remaining_potential})"
+                    ),
+                )
+        elif available_points is not None:
             remaining = available_points - hint_info.cost_points
-            if remaining < self.cfg.hint_min_reserve_points:
+            if not is_zero_score_survival and remaining < self.cfg.hint_min_reserve_points:
                 return HintDecision(
                     should_unlock=False,
                     reason=f"insufficient_margin (remaining {remaining} < {self.cfg.hint_min_reserve_points})",
                 )
 
-        # Condition 3: High-stall category check (extreme_fallback in endgame/closing rescues any 0-pt stall)
+        # Condition 3: High-stall category check (stream mode allows blind 'unknown' challenges too)
         if (
             challenge.category not in self.cfg.hint_high_stall_categories
+            and not (is_stream_mode and challenge.category == "unknown")
             and not (self.hint_mode == "extreme_fallback" and is_endgame_or_closing)
+            and not is_zero_score_survival
         ):
             return HintDecision(
                 should_unlock=False,
@@ -466,4 +518,7 @@ class HintChestPolicy:
             if not approved:
                 return HintDecision(should_unlock=False, reason="rejected_by_pro_approver")
 
-        return HintDecision(should_unlock=True, reason="all_hint_conditions_met")
+        return HintDecision(
+            should_unlock=True,
+            reason="day1_zero_score_survival_hint" if is_zero_score_survival else "all_hint_conditions_met",
+        )

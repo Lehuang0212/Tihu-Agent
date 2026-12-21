@@ -215,6 +215,7 @@ class TestV081RagAndSync(unittest.IsolatedAsyncioTestCase):
             adapter = MockAdapter(challenges=[MockChallengeRecord(spec=spec, flag="flag{rag_bootstrap_ok}")])
 
             seen_prefixes: list[tuple[str, str]] = []
+            seen_runtime_msgs: list[str] = []
             turn = 0
 
             async def handler(request: httpx.Request) -> httpx.Response:
@@ -222,6 +223,7 @@ class TestV081RagAndSync(unittest.IsolatedAsyncioTestCase):
                 body = json.loads(request.content.decode("utf-8"))
                 msgs = body["messages"]
                 seen_prefixes.append((msgs[0]["content"], msgs[1]["content"]))
+                seen_runtime_msgs.append(msgs[2]["content"] if len(msgs) > 2 else "")
                 turn += 1
                 if turn == 1:
                     tc = {
@@ -257,9 +259,10 @@ class TestV081RagAndSync(unittest.IsolatedAsyncioTestCase):
             out = await solver.solve_challenge(spec, macro_stage="coverage")
             self.assertTrue(out.solved)
             self.assertEqual(len(seen_prefixes), 2)
-            # Anchor A injected once in messages[1], and messages[:2] remained byte-for-byte immutable!
-            self.assertIn("[离线参考线索·须结合当前靶机实证]", seen_prefixes[0][1])
-            self.assertIn("GraphQL", seen_prefixes[0][1])
+            # Anchor A injected once in messages[2] (runtime packet), while messages[:2] remained static & byte-immutable!
+            self.assertIn("[离线参考线索·须结合当前靶机实证]", seen_runtime_msgs[0])
+            self.assertIn("GraphQL", seen_runtime_msgs[0])
+            self.assertNotIn("[离线参考线索", seen_prefixes[0][1])
             self.assertEqual(seen_prefixes[0], seen_prefixes[1])
             events = logger.read_events()
             rag_events = [e for e in events if e["event_type"] == "auto_rag_injected"]

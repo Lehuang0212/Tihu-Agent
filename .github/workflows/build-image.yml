@@ -4,15 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag / image version (e.g. v0.8.1, v0.8.2)"
+        description: "Release tag / image version (e.g. v0.8.2, v0.9.0-rc2)"
         required: true
-        default: "v0.8.2"
+        default: "v0.9.0-rc2"
 
 permissions:
   contents: write
 
 env:
-  IMAGE_TAG: ${{ inputs.tag || 'v0.8.2' }}
+  IMAGE_TAG: ${{ inputs.tag || 'v0.9.0-rc2' }}
 
 jobs:
   build-and-release:
@@ -31,6 +31,7 @@ jobs:
             "pytest>=8.0.0" "pytest-asyncio>=0.23.0" \
             beautifulsoup4 pyjwt pycryptodome pillow pytesseract
           pytest -q
+          python scripts/aliyun_preflight.py --mode static
 
       - name: Fetch & build purified offline RAG SQLite KB
         run: |
@@ -150,9 +151,11 @@ jobs:
           assert int(meta.get("total_entries", 0)) > 0
           assert len(h1) >= 1 and len(h2) >= 1 and len(h3) >= 1 and len(h4) >= 1
           PY
+          python scripts/aliyun_preflight.py --mode container
           EOF
           docker run --rm "tihu-agent:${IMAGE_TAG}" --mode cli --platform mock --offline-mock --max-cycles 3
           docker run --rm -e TIHU_BUDGET__SOLVER_MODE=continuous "tihu-agent:${IMAGE_TAG}" --mode cli --platform mock --offline-mock --max-cycles 3
+          docker run --rm -e TIHU_ENABLE_SUPERVISOR=true -e TIHU_BUDGET__SOLVER_MODE=continuous "tihu-agent:${IMAGE_TAG}" --mode cli --platform mock --offline-mock --max-cycles 3
 
       - name: Export tar.gz & upload to GitHub Release
         env:

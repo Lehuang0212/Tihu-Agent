@@ -277,6 +277,7 @@ class TestV072CiRagAndPolish(unittest.IsolatedAsyncioTestCase):
                 tmp,
                 schedule_mode="single_challenge_stream",
                 stream_poll_interval_sec=0.01,
+                stream_max_circuit_retries=3,
             )
             spec = ChallengeSpec(
                 challenge_id="stream-exp-01",

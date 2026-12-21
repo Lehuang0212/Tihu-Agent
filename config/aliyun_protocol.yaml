@@ -1,0 +1,126 @@
+# Externalized Aliyun Agent Challenge platform protocol specification (v0.9.0-rc2).
+# Adjustable before/during 2027-01-11 debugging without modifying adapter source code.
+
+protocol_version: "aliyun-v1"
+
+env_aliases:
+  base_url:
+    - ALIYUN_PLATFORM_BASE_URL
+    - PLATFORM_BASE_URL
+    - BENCHMARK_BASE_URL
+    - TIHU_BENCHMARK_BASE_URL
+  token:
+    - ALIYUN_PLATFORM_TOKEN
+    - PLATFORM_TOKEN
+    - BENCHMARK_TOKEN
+    - TIHU_BENCHMARK_TOKEN
+  team_id:
+    - ALIYUN_TEAM_ID
+    - TEAM_ID
+
+auth:
+  header: "Authorization"
+  scheme: "Bearer"
+  extra_headers: {}
+
+timeouts:
+  connect_sec: 10.0
+  read_sec: 25.0
+  write_sec: 15.0
+  pool_sec: 10.0
+  max_retries: 3
+  retry_backoff_sec: 0.5
+
+endpoints:
+  checkin:
+    method: "POST"
+    path: "/api/v1/agent/checkin"
+  status:
+    method: "GET"
+    path: "/api/v1/competition/status"
+  list_challenges:
+    method: "GET"
+    path: "/api/v1/challenges"
+  start_challenge:
+    method: "POST"
+    path: "/api/v1/challenges/{challenge_id}/start"
+  submit_answer:
+    method: "POST"
+    path: "/api/v1/challenges/{challenge_id}/submit"
+  hint_info:
+    method: "GET"
+    path: "/api/v1/challenges/{challenge_id}/hint"
+  unlock_hint:
+    method: "POST"
+    path: "/api/v1/challenges/{challenge_id}/hint/unlock"
+  reset_challenge:
+    method: "POST"
+    path: "/api/v1/challenges/{challenge_id}/reset"
+  close_challenge:
+    method: "POST"
+    path: "/api/v1/challenges/{challenge_id}/close"
+  injected_messages:
+    method: "GET"
+    path: "/api/v1/messages/injected"
+  balance:
+    method: "GET"
+    path: "/api/v1/team/score"
+
+request_fields:
+  submit_flag_key: "flag"
+  submit_challenge_id_key: "challenge_id"
+  reset_reason_key: "reason"
+
+field_mappings:
+  data_envelope: "data"
+  status:
+    server_time_utc: "server_time_utc"
+    active_challenge_id: "active_challenge_id"
+    challenge_expired: "challenge_expired"
+    challenge_remaining_sec: "challenge_remaining_sec"
+    waiting_for_next: "waiting_for_next"
+    stream_finished: "stream_finished"
+    team_score: "team_score"
+  challenge_list:
+    items: "challenges"
+    challenge_id: "challenge_id"
+    title: "title"
+    description: "description"
+    category: "category"
+    tags: "tags"
+    difficulty: "difficulty"
+    points: "points"
+    total_flags: "total_flags"
+    correct_flags: "correct_flags"
+    target_url: "target_url"
+    attachments: "attachments"
+    solved: "solved"
+    status: "status"
+  instance:
+    instance_id: "instance_id"
+    target_url: "target_url"
+    connection_info: "connection_info"
+    remaining_sec: "remaining_sec"
+  submit:
+    accepted: "accepted"
+    completed: "challenge_completed"
+    score_delta: "score_delta"
+    is_duplicate: "is_duplicate"
+    correct_flag_count: "correct_flag_count"
+    total_flag_count: "total_flag_count"
+    flag_index: "flag_index"
+    message: "message"
+    code: "code"
+  hint:
+    hint_id: "hint_id"
+    available: "available"
+    unlocked: "unlocked"
+    cost_points: "cost_points"
+    tier: "tier"
+    deduction_mode: "deduction_mode"
+    content: "content"
+  injected:
+    message: "message"
+    messages_list: "messages"
+  balance:
+    score: "score"
