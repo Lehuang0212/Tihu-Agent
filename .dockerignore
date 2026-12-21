@@ -1,3 +1,33 @@
-﻿
+# VCS and local agent/tooling configuration
+.git/
+.agent/
+.agents/
 .commandcode/
-Review-GOAT/
+.dsh-meow/
+AGENTS.md
+.vscode/
+.idea/
+
+# Secrets and runtime state
+.env
+.env.*
+workspace_data/
+challenge/
+
+# Python caches and test artifacts
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.py[cod]
+
+# Local plans, audits, review artifacts and downloaded logs
+Global-Plan.md
+*Plan*.md
+*Audit*.md
+*Review*.md
+TSecBench-20*.md
+Audit-*/
+Review-*/
+Run-*/
+*.zip

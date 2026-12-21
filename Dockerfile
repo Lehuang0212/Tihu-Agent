@@ -272,7 +272,7 @@ RUN pip install --no-cache-dir \
     && chmod -R a+rX /ms-playwright \
     && rm -rf /var/lib/apt/lists/*
 
-COPY pyproject.toml README.md CHALLENGES_API.md SDK_API.md Global-Plan.md ./
+COPY pyproject.toml README.md CHALLENGES_API.md SDK_API.md ./
 COPY config/ ./config/
 COPY tihu_agent/ ./tihu_agent/
 COPY wordlists/ ./wordlists/
@@ -287,8 +287,8 @@ RUN if [ ! -s tihu_agent/kb/prebuilt_kb.sqlite ]; then \
     && mkdir -p /app/workspace_data/checkpoints \
                 /app/workspace_data/evolution_db/custom_scripts \
                 /app/workspace_data/logs \
-    && chown -R root:root /app/config /app/tihu_agent /app/wordlists /app/scripts /app/pyproject.toml /app/README.md /app/CHALLENGES_API.md /app/SDK_API.md /app/Global-Plan.md \
-    && chmod -R a-w /app/config /app/tihu_agent /app/wordlists /app/scripts /app/pyproject.toml /app/README.md /app/CHALLENGES_API.md /app/SDK_API.md /app/Global-Plan.md \
+    && chown -R root:root /app/config /app/tihu_agent /app/wordlists /app/scripts /app/pyproject.toml /app/README.md /app/CHALLENGES_API.md /app/SDK_API.md \
+    && chmod -R a-w /app/config /app/tihu_agent /app/wordlists /app/scripts /app/pyproject.toml /app/README.md /app/CHALLENGES_API.md /app/SDK_API.md \
     && chown -R tihu:tihu /app/workspace_data
 
 USER tihu

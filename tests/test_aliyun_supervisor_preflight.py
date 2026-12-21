@@ -11,9 +11,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import httpx
 
+from scripts import aliyun_preflight
 from tests.mock_targets import SimulatedSocialInboxTransport, ToolCallingEnterpriseBotTransport
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -103,6 +105,16 @@ class TestAliyunSupervisorAndPreflight(unittest.IsolatedAsyncioTestCase):
         report = json.loads(proc.stdout)
         self.assertEqual(report["failed"], 0)
         self.assertGreaterEqual(report["passed"], 10)
+
+    def test_aliyun_preflight_container_does_not_run_static_checks(self) -> None:
+        with mock.patch(
+            "scripts.aliyun_preflight.run_static_checks",
+            side_effect=AssertionError("container mode must not run static checks"),
+        ):
+            checks = aliyun_preflight.run_container_checks()
+
+        self.assertTrue(checks)
+        self.assertTrue(all(check["name"].startswith("container_") for check in checks))
 
     def test_supervisor_behavior_passthrough_restart_and_sigterm(self) -> None:
         bash_bin = _find_working_bash()

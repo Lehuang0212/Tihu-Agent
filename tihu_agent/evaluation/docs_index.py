@@ -14,7 +14,7 @@ from typing import Any, Literal, Sequence
 from pydantic import BaseModel
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-_SAFE_TOP_DOCS = ("README.md", "Global-Plan.md", "CHALLENGES_API.md", "SDK_API.md")
+_SAFE_TOP_DOCS = ("README.md", "CHALLENGES_API.md", "SDK_API.md")
 _TOKEN_RE = re.compile(
     r"cve-\d{4}-\d+|\d+(?:\.\d+){1,3}[a-z0-9-]*|[a-zA-Z0-9_]{2,}|[\u4e00-\u9fff]{2,}"
 )

@@ -27,9 +27,23 @@ workspace_data/
 tihu_agent/kb/prebuilt_kb.sqlite
 tihu_agent/kb/*.sqlite.tmp
 
-# Local IDE / Tooling Metadata (project Command Code config is tracked; personal state is not)
-.commandcode/settings.local.json
-.commandcode/taste/
+# Local IDE / Agent / Tooling Metadata and Persistent State
+.agent/
+.agents/
+.commandcode/
+.dsh-meow/
+AGENTS.md
 .vscode/
 .idea/
-Review-GOAT/
+
+# Local Plans, Audits, Review Artifacts, Logs and Temporary Challenge Data
+/Global-Plan.md
+/*Plan*.md
+/*Audit*.md
+/*Review*.md
+/TSecBench-20*.md
+/Audit-*/
+/Review-*/
+/Run-*/
+/challenge/
+/*.zip

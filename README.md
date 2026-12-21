@@ -403,7 +403,5 @@ python -m tihu_agent.main --mode daemon --platform tsecbench --hint-mode disable
 
 ## Documentation
 
-- [Global-Plan.md](Global-Plan.md) — Global architecture specification, interface contracts, and version roadmap.
 - [CHALLENGES_API.md](CHALLENGES_API.md) — Platform challenge lifecycle API reference.
 - [SDK_API.md](SDK_API.md) — Platform SDK integration notes.
-- [TSecBench-Training-Plan.md](TSecBench-Training-Plan.md) — Benchmark progression and budget estimation guide.

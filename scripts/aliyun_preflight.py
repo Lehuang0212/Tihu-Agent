@@ -201,7 +201,7 @@ def run_static_checks(project_root: Path = PROJECT_ROOT) -> list[dict[str, Any]]
 
 
 def run_container_checks(project_root: Path = PROJECT_ROOT) -> list[dict[str, Any]]:
-    results = run_static_checks(project_root)
+    results: list[dict[str, Any]] = []
 
     arch = platform.machine().lower()
     results.append(_check("container_arch_x86_64", arch in ("x86_64", "amd64"), f"machine={arch}"))
