@@ -200,6 +200,7 @@ RUN bash -c ' \
         ffuf \
         php-cli \
         libcap2-bin \
+        libatomic1 \
         cron \
         tesseract-ocr \
         tesseract-ocr-chi-sim \
@@ -265,8 +266,9 @@ RUN pip install --no-cache-dir \
     "pillow>=10.0.0" \
     "pytesseract>=0.3.10" \
     "playwright>=1.48.0" \
-    && (python -m playwright install chromium --only-shell || python -m playwright install chromium) \
+    && python -m playwright --version \
     && python -m playwright install-deps chromium \
+    && (python -m playwright install chromium --only-shell || python -m playwright install chromium) \
     && chmod -R a+rX /ms-playwright \
     && rm -rf /var/lib/apt/lists/*
 

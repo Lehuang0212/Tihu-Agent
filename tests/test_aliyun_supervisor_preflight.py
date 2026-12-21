@@ -77,6 +77,14 @@ class TestAliyunSupervisorAndPreflight(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(chmod_ro, chmod_sup)
         self.assertIn('ENTRYPOINT ["/app/scripts/entrypoint_supervisor.sh"]', text)
 
+    def test_runtime_installs_libatomic_before_playwright_cli(self) -> None:
+        # Even install-deps needs the bundled Node executable to start first.
+        dockerfile = DOCKERFILE_PATH.read_text(encoding="utf-8")
+        runtime = dockerfile.rsplit("\nFROM ", 1)[-1].replace("\\\n", " ")
+        before_cli, invocation, _ = runtime.partition("python -m playwright ")
+        self.assertTrue(invocation, "Expected a Playwright CLI call in the runtime stage")
+        self.assertRegex(before_cli, r"\bapt-get\s+install\b[^&;|\n]*\blibatomic1\b")
+
     def test_aliyun_preflight_static_passes(self) -> None:
         proc = subprocess.run(
             [sys.executable, str(PREFLIGHT_SCRIPT), "--mode", "static"],
