@@ -13,7 +13,8 @@
 - **水印收口**：见 `[收口提示: 剩余步数不足 2 步...]` 或 `[步数将尽：...]` 时立即停止发散，输出收敛 JSON 收工。
 
 ## 3. 停损与输出
-拿到实证 Flag 或关键凭据立即 `submit_observation` 收敛。不再调工具时仅输出合法 JSON（无解释文字；禁空对象 `{}`，无发现写中文 `summary` 或 `ruled_out_paths` 收尾）：
+- **有界命令**：网络探测/验证命令显式设超时（≤120s 工具上限内显式设置，如 90~110 秒）；禁无边界后台字典爆破与连续 `sleep 30~105` 轮询；遇 `instance_generation > 1` 或连续 `000`/超时先 1 步复核入口与内网存活地址、停指向旧子网的后台任务再推进。
+- 拿到实证 Flag 或关键凭据立即 `submit_observation` 收敛。不再调工具时仅输出合法 JSON（无解释文字；禁空对象 `{}`，无发现写中文 `summary` 或 `ruled_out_paths` 收尾）：
 ```json
 {"summary": "中文结论", "session_name": "user", "role_hint": "普通用户", "discovered_facts": [{"statement": "参数与观察差异", "evidence": "状态码/长度/报错"}], "discovered_credentials": [], "new_surfaces": [{"target": "/path", "surface_type": "http_route", "status": "probing", "notes": "中文说明"}], "ruled_out_paths": [{"item": "/path", "reason": "中文理由"}], "candidate_flags": []}
 ```
