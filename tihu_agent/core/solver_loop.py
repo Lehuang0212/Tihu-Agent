@@ -86,9 +86,12 @@ def _extract_host_port(url: str | None) -> str | None:
     host = (parsed.hostname or "").strip().lower()
     if not host:
         return None
-    if parsed.port is not None:
-        return f"{host}:{parsed.port}"
-    return host
+    port = parsed.port
+    if port is None:
+        port = 443 if parsed.scheme.lower() == "https" else 80
+    if ":" in host:
+        return f"[{host}]:{port}"
+    return f"{host}:{port}"
 
 
 def _append_user_message_folding(messages: list[dict[str, Any]], text: str) -> None:
@@ -5093,14 +5096,12 @@ class SolverLoop:
                 ):
                     stagnant_steps_in_slice += 1
                     early_stop_nudge_count += 1
-                    state.messages.append(
-                        {
-                            "role": "user",
-                            "content": (
-                                "[最低投入护栏] 当前尚未达到最低有效探索步数且仍有充足时间与预算，禁止提前放弃。"
-                                "请立即切换新的攻击面/入口、调用工具获取实证输出或将已发现候选 Flag 调用 submit_flag 验证。"
-                            ),
-                        }
+                    _append_user_message_folding(
+                        state.messages,
+                        (
+                            "[最低投入护栏] 当前尚未达到最低有效探索步数且仍有充足时间与预算，禁止提前放弃。"
+                            "请立即切换新的攻击面/入口、调用工具获取实证输出或将已发现候选 Flag 调用 submit_flag 验证。"
+                        ),
                     )
                     self._save_checkpoint(state)
                     continue
@@ -5114,14 +5115,12 @@ class SolverLoop:
                         if effective_schedule_mode == "single_challenge_stream"
                         else "[继续实证推进]"
                     )
-                    state.messages.append(
-                        {
-                            "role": "user",
-                            "content": (
-                                f"{mode_tag} 禁止提前无工具停止（第 {total_nudges_disp}/3 次提醒），"
-                                "请重新审视黑板线索并换路调用工具继续推进。"
-                            ),
-                        }
+                    _append_user_message_folding(
+                        state.messages,
+                        (
+                            f"{mode_tag} 禁止提前无工具停止（第 {total_nudges_disp}/3 次提醒），"
+                            "请重新审视黑板线索并换路调用工具继续推进。"
+                        ),
                     )
                     self._save_checkpoint(state)
                     continue
@@ -5588,10 +5587,30 @@ class SolverLoop:
                         reason=guard_msg,
                         blackboard=state.blackboard,
                     )
-            reset_msgs_c = (status != "step_slice_done") and (close_kind != "ttl_renewal")
-            await self._release_instance(
-                state, reset_messages=reset_msgs_c, on_lifecycle_event=on_lifecycle_event
+            is_stream_non_terminal_c = (
+                effective_schedule_mode == "single_challenge_stream"
+                and (
+                    status == "step_slice_done"
+                    or close_kind in ("slice_yield", "no_tool_stop", "ttl_renewal")
+                )
+                and reason_msg not in ("platform_challenge_expired",)
             )
+            if is_stream_non_terminal_c:
+                self.logger.log_event(
+                    "stream_defer_close_challenge",
+                    challenge_id=challenge.challenge_id,
+                    data={
+                        "status": status,
+                        "close_kind": close_kind,
+                        "reason": reason_msg[:160],
+                        "solver_mode": "cairn",
+                    },
+                )
+            else:
+                reset_msgs_c = (status != "step_slice_done") and (close_kind != "ttl_renewal")
+                await self._release_instance(
+                    state, reset_messages=reset_msgs_c, on_lifecycle_event=on_lifecycle_event
+                )
             self._save_checkpoint(state)
             return SolveOutcome(
                 challenge_id=challenge.challenge_id,

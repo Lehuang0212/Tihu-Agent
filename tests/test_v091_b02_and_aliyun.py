@@ -693,3 +693,156 @@ def test_aliyun_preflight_crlf_check_reports_real_flag(tmp_path: Path) -> None:
     assert real_sup["passed"] is True
     assert "crlf=False" in real_sup["detail"]
     assert all(c["passed"] for c in real_checks)
+
+
+def test_llm_router_pooled_client_evict_defers_close_until_inflight_zero(tmp_path: Path) -> None:
+    async def _run() -> None:
+        req_b_started = asyncio.Event()
+        req_a_retired_old = asyncio.Event()
+        req_a_attempts = 0
+        req_b_attempts = 0
+        closed_client_ids: list[int] = []
+        built_client_ids: list[int] = []
+
+        async def _handler(req: httpx.Request) -> httpx.Response:
+            nonlocal req_a_attempts, req_b_attempts
+            body = json.loads(req.content.decode("utf-8"))
+            tag = str(body["messages"][-1]["content"])
+            if tag == "REQ_A":
+                req_a_attempts += 1
+                if req_a_attempts == 1:
+                    await req_b_started.wait()
+                    raise httpx.ReadTimeout("Simulated timeout on slot A")
+                return httpx.Response(200, json=_chat_resp(content="A_RECOVERED"))
+            # REQ_B: attempt 1 returns 503 AFTER REQ_A has retired the shared client, forcing retry path!
+            req_b_attempts += 1
+            if req_b_attempts == 1:
+                req_b_started.set()
+                await req_a_retired_old.wait()
+                # Shared client MUST NOT be closed while REQ_B is still in-flight!
+                assert built_client_ids[0] not in closed_client_ids
+                return httpx.Response(503, text="transient upstream 503")
+            return httpx.Response(200, json=_chat_resp(content="B_RECOVERED"))
+
+        settings = Settings(workspace_dir=tmp_path / "ws_pool_race")
+        settings.llm.retry_backoff_sec = 0.01
+        router = LLMRouter(settings, transport=httpx.MockTransport(_handler))
+
+        orig_build = router._build_client
+
+        def _tracked_build(timeout: float) -> httpx.AsyncClient:
+            cli = orig_build(timeout)
+            cid = id(cli)
+            built_client_ids.append(cid)
+            orig_aclose = cli.aclose
+
+            async def _wrapped_aclose() -> None:
+                closed_client_ids.append(cid)
+                await orig_aclose()
+
+            cli.aclose = _wrapped_aclose  # type: ignore[method-assign]
+            return cli
+
+        router._build_client = _tracked_build  # type: ignore[method-assign]
+
+        orig_retire = router._retire_pooled_client
+
+        def _tracked_retire(cli: httpx.AsyncClient) -> None:
+            orig_retire(cli)
+            req_a_retired_old.set()
+
+        router._retire_pooled_client = _tracked_retire  # type: ignore[method-assign]
+
+        res_a, res_b = await asyncio.gather(
+            router.chat(tier="fast", messages=[{"role": "user", "content": "REQ_A"}]),
+            router.chat(tier="fast", messages=[{"role": "user", "content": "REQ_B"}]),
+        )
+        assert res_a.content == "A_RECOVERED"
+        assert res_b.content == "B_RECOVERED"
+        assert len(built_client_ids) >= 2
+        # Old retired client MUST have been closed cleanly once REQ_B finished its in-flight post!
+        assert built_client_ids[0] in closed_client_ids
+        await router.aclose()
+        assert built_client_ids[1] in closed_client_ids
+
+    asyncio.run(_run())
+
+
+def test_cairn_stream_mode_defers_close_on_non_terminal(tmp_path: Path) -> None:
+    async def _run() -> None:
+        class _CairnStreamAdapter(PlatformAdapter):
+            def __init__(self) -> None:
+                self.close_calls: list[str] = []
+
+            async def list_challenges(self) -> list[ChallengeSpec]:
+                return []
+
+            async def start_challenge(self, challenge_id: str) -> ChallengeInstance:
+                return ChallengeInstance(challenge_id=challenge_id, target_url=None)
+
+            async def submit_answer(self, challenge_id: str, answer: str) -> SubmitResult:
+                return SubmitResult(accepted=False, challenge_completed=False, score_delta=0.0, message="no")
+
+            async def close_challenge(self, challenge_id: str) -> None:
+                self.close_calls.append(challenge_id)
+
+            async def get_hint_info(self, challenge_id: str) -> HintInfo:
+                return HintInfo(available=False)
+
+            async def unlock_hint(self, challenge_id: str) -> str:
+                return ""
+
+            async def poll_injected_message(self) -> str | None:
+                return None
+
+        def _handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content.decode("utf-8"))
+            if not body.get("tools"):
+                dec = {
+                    "execution_mode": "deep_single",
+                    "intents": [{"intent_id": "w1", "goal": "probe", "target_surface": "/", "max_steps": 1}],
+                    "reason_note": "single round",
+                }
+                return httpx.Response(200, json=_chat_resp(content=json.dumps(dec)))
+            return httpx.Response(200, json=_chat_resp(content='{"summary": "no flag yet"}'))
+
+        settings = Settings(workspace_dir=tmp_path / "ws_cairn_defer")
+        settings.budget.solver_mode = "cairn"
+        settings.budget.schedule_mode = "single_challenge_stream"
+        settings.budget.enable_auto_rag_on_bootstrap = False
+        settings.budget.enable_auto_rag_on_stagnation = False
+        settings.enable_docs_search = False
+
+        adapter = _CairnStreamAdapter()
+        router = LLMRouter(settings, transport=httpx.MockTransport(_handler))
+        ckpt = CheckpointManager(settings.checkpoints_dir)
+        pre_bb = Blackboard(challenge_id="ali-cairn-defer", category="web")
+        ckpt.save_challenge_state(
+            "ali-cairn-defer",
+            ChallengeCheckpoint(
+                challenge_id="ali-cairn-defer",
+                blackboard=pre_bb,
+                pre_recon_done=True,
+                bootstrap_done=True,
+            ),
+        )
+        solver = SolverLoop(
+            settings=settings,
+            adapter=adapter,
+            llm_router=router,
+            tools=[_EchoTool()],
+            budget=BudgetTracker(),
+            evolution=EvolutionMemory(settings.evolution_db_dir),
+            checkpoints=ckpt,
+            logger=TraceLogger(settings.logs_dir, run_id="test-cairn-defer"),
+        )
+        out = await solver.solve_challenge(
+            ChallengeSpec(challenge_id="ali-cairn-defer", title="Cairn Stream", category="web", description="Desc"),
+            max_cairn_rounds=1,
+            schedule_mode="single_challenge_stream",
+        )
+        await router.aclose()
+        assert out.status == "step_slice_done"
+        assert adapter.close_calls == [], "Cairn non-terminal yield in stream mode must defer close_challenge()"
+
+    asyncio.run(_run())

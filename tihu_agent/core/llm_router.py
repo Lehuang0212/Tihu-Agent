@@ -355,6 +355,8 @@ class LLMRouter:
         self._pooled_clients: weakref.WeakKeyDictionary[
             asyncio.AbstractEventLoop, httpx.AsyncClient
         ] = weakref.WeakKeyDictionary()
+        self._client_inflight: dict[int, int] = {}
+        self._retired_clients: dict[int, httpx.AsyncClient] = {}
 
     def _emit_gateway_event(self, event_type: str, data: dict[str, Any]) -> None:
         if self.on_gateway_event is not None:
@@ -415,7 +417,7 @@ class LLMRouter:
     def _get_or_create_client(self, timeout_sec: float) -> httpx.AsyncClient:
         loop = asyncio.get_running_loop()
         client = self._pooled_clients.get(loop)
-        if client is None or client.is_closed:
+        if client is None or client.is_closed or id(client) in self._retired_clients:
             client = self._build_client(timeout_sec)
             self._pooled_clients[loop] = client
         return client
@@ -428,28 +430,48 @@ class LLMRouter:
         except RuntimeError:
             pass
 
+    def _retire_pooled_client(self, client: httpx.AsyncClient) -> None:
+        """Evict client from active pool and schedule safe close once in-flight count hits 0."""
+        self._evict_pooled_client(client)
+        self._retired_clients[id(client)] = client
+
+    async def _maybe_close_retired_client(self, client: httpx.AsyncClient) -> None:
+        """Close a retired client strictly when no in-flight requests remain on it."""
+        cid = id(client)
+        if self._client_inflight.get(cid, 0) > 0:
+            return
+        self._client_inflight.pop(cid, None)
+        retired = self._retired_clients.pop(cid, None)
+        if retired is not None and not retired.is_closed:
+            try:
+                await retired.aclose()
+            except Exception:
+                pass
+
     async def aclose(self) -> None:
-        """Close any active pooled httpx.AsyncClient instances safely."""
+        """Close idle pooled/retired httpx.AsyncClient instances; defer close for in-flight ones."""
         try:
             cur_loop = asyncio.get_running_loop()
         except RuntimeError:
             cur_loop = None
         if cur_loop is not None:
             cur_client = self._pooled_clients.pop(cur_loop, None)
-            if cur_client is not None and not cur_client.is_closed:
-                try:
-                    await cur_client.aclose()
-                except Exception:
-                    pass
+            if cur_client is not None:
+                self._retired_clients[id(cur_client)] = cur_client
+                await self._maybe_close_retired_client(cur_client)
         for loop, client in list(self._pooled_clients.items()):
             if loop is cur_loop:
                 continue
             self._pooled_clients.pop(loop, None)
-            if not client.is_closed and not loop.is_closed():
-                try:
-                    await client.aclose()
-                except Exception:
-                    pass
+            self._retired_clients[id(client)] = client
+            if not loop.is_closed():
+                await self._maybe_close_retired_client(client)
+            elif self._client_inflight.get(id(client), 0) <= 0:
+                self._client_inflight.pop(id(client), None)
+                self._retired_clients.pop(id(client), None)
+        for cid, retired in list(self._retired_clients.items()):
+            if self._client_inflight.get(cid, 0) <= 0:
+                await self._maybe_close_retired_client(retired)
 
     def _should_coalesce_user_roles(self, base_url: str, model: str) -> bool:
         override = getattr(self.settings.llm, "strict_role_alternation", None)
@@ -824,6 +846,10 @@ class LLMRouter:
         attempt = 0
         client = self._get_or_create_client(self.settings.llm.request_timeout_sec)
         while attempt < team_limit_max_attempts:
+                if client.is_closed or id(client) in self._retired_clients:
+                    client = self._get_or_create_client(self.settings.llm.request_timeout_sec)
+                active_client = client
+                active_cid = id(active_client)
                 res_id = f"{lcall_id}:a{attempt + 1}"
                 if active_budget is not None:
                     allowed, res_reason, _ = await active_budget.reserve_call_budget(
@@ -844,7 +870,17 @@ class LLMRouter:
                 attempt_started_at = datetime.now(timezone.utc)
                 att_t0 = time.monotonic()
                 try:
-                    resp = await client.post(url, headers=headers, content=wire_bytes)
+                    self._client_inflight[active_cid] = self._client_inflight.get(active_cid, 0) + 1
+                    try:
+                        resp = await active_client.post(url, headers=headers, content=wire_bytes)
+                    finally:
+                        rem_inflight = self._client_inflight.get(active_cid, 1) - 1
+                        if rem_inflight <= 0:
+                            self._client_inflight.pop(active_cid, None)
+                        else:
+                            self._client_inflight[active_cid] = rem_inflight
+                        if active_cid in self._retired_clients and rem_inflight <= 0:
+                            await self._maybe_close_retired_client(active_client)
                     if resp.status_code >= 400:
                         gw_err = classify_gateway_error(resp.status_code, resp.headers, resp.text)
                         self._emit_gateway_event(
@@ -1024,8 +1060,8 @@ class LLMRouter:
                         att_t0=att_t0,
                         status="timeout",
                     )
-                    self._evict_pooled_client(client)
-                    await client.aclose()
+                    self._retire_pooled_client(active_client)
+                    await self._maybe_close_retired_client(active_client)
                     client = self._get_or_create_client(self.settings.llm.request_timeout_sec)
                     attempt += 1
                     if attempt >= max_attempts:
@@ -1059,8 +1095,8 @@ class LLMRouter:
                         att_t0=att_t0,
                         status="network_error",
                     )
-                    self._evict_pooled_client(client)
-                    await client.aclose()
+                    self._retire_pooled_client(active_client)
+                    await self._maybe_close_retired_client(active_client)
                     client = self._get_or_create_client(self.settings.llm.request_timeout_sec)
                     attempt += 1
                     if attempt >= max_attempts:

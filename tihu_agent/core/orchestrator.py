@@ -2235,6 +2235,11 @@ class Orchestrator:
                 await self._cleanup_owned_active_resources()
             except Exception:
                 pass
+            if hasattr(self.llm_router, "aclose") and callable(getattr(self.llm_router, "aclose")):
+                try:
+                    await self.llm_router.aclose()
+                except Exception:
+                    pass
 
             if stop_reason is None and max_cycles is not None and cycles_this_run >= max_cycles:
                 stop_reason = f"max_cycles_reached ({max_cycles})"
