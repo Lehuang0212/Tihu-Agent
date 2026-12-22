@@ -60,6 +60,7 @@ class BudgetTracker(BaseModel):
     total_cached_tokens: int = 0
     total_completion_tokens: int = 0
     total_cost_usd: float = 0.0
+    wait_window_cost_usd: float = 0.0
     reserved_usd: float = 0.0
     upper_bound_cost_usd: float = 0.0
     unknown_usage_calls: int = 0
@@ -85,6 +86,13 @@ class BudgetTracker(BaseModel):
 
     def effective_committed_cost_usd(self) -> float:
         return round(self.total_cost_usd + self.reserved_usd, 8)
+
+    def record_wait_window_cost(self, cost_usd: float) -> float:
+        """Track wait-window distillation cost separately without mutating total_cost_usd or ledger."""
+        delta = max(0.0, round(float(cost_usd), 8))
+        with self._sync_lock:
+            self.wait_window_cost_usd = round(self.wait_window_cost_usd + delta, 8)
+            return self.wait_window_cost_usd
 
     def estimate_reservation_usd(
         self,
@@ -435,6 +443,7 @@ class HintChestPolicy:
         macro_stage: str | None = None,
         pro_approver: Callable[[ChallengeSpec, ChallengeBudgetStats, HintInfo], Awaitable[bool]] | None = None,
         schedule_mode: str | None = None,
+        solved_challenges_count: int | None = None,
     ) -> HintDecision:
         if self.hint_mode == "disabled":
             return HintDecision(should_unlock=False, reason="hint_mode_disabled")
@@ -447,11 +456,14 @@ class HintChestPolicy:
 
         is_stream_mode = (schedule_mode or self.cfg.schedule_mode) == "single_challenge_stream"
         is_endgame_or_closing = (phase == "endgame") or (macro_stage == "closing")
-        is_zero_score_survival = (
-            is_stream_mode
-            and available_points is not None
-            and int(available_points) <= 0
-            and int(challenge.points) - int(hint_info.cost_points) > 0
+        has_positive_net_gain = int(challenge.points) - int(hint_info.cost_points) > 0
+        is_zero_score_survival = is_stream_mode and has_positive_net_gain and (
+            (available_points is not None and int(available_points) <= 0)
+            or (
+                available_points is None
+                and solved_challenges_count == 0
+                and is_endgame_or_closing
+            )
         )
         min_steps = (
             self.cfg.hint_min_steps_before_unlock * 2

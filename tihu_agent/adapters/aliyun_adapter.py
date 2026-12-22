@@ -8,6 +8,7 @@ last-minute protocol adjustments during 2027-01-11 debugging require zero code e
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import os
@@ -264,6 +265,8 @@ class AliyunPlatformAdapter(PlatformAdapter):
         self._reset_used_ids: set[str] = set()
         self._unlocked_hints: dict[str, str] = {}
         self._last_flag_progress: dict[str, tuple[int, int]] = {}
+        self._injected_queue: deque[str] = deque()
+        self._injected_seen: deque[str] = deque(maxlen=256)
         self._last_status: PlatformTimeSync | None = None
         self.last_server_time_utc: datetime | None = None
         self.last_request_url: str = ""
@@ -727,29 +730,49 @@ class AliyunPlatformAdapter(PlatformAdapter):
             return_error_statuses={404, 409},
         )
 
-    async def poll_injected_message(self) -> str | None:
+    async def poll_injected_messages(self) -> list[str]:
         status, raw = await self._request(
             "injected_messages",
             return_error_statuses={204, 404},
         )
-        if status in (204, 404):
+        if status not in (204, 404):
+            payload = self._unwrap_envelope(raw)
+            if isinstance(payload, dict):
+                fmap = (self.protocol.get("field_mappings") or {}).get("injected") or {}
+                candidates: list[str] = []
+                single = _dot_get(payload, fmap.get("message"))
+                if isinstance(single, str) and single.strip():
+                    candidates.append(single.strip())
+                msg_list = _dot_get(payload, fmap.get("messages_list"))
+                if isinstance(msg_list, list):
+                    for item in msg_list:
+                        if isinstance(item, dict):
+                            txt = str(
+                                item.get("content")
+                                or item.get("message")
+                                or item.get("text")
+                                or ""
+                            ).strip()
+                        else:
+                            txt = str(item).strip()
+                        if txt:
+                            candidates.append(txt)
+                for cand in candidates:
+                    if cand not in self._injected_seen:
+                        self._injected_seen.append(cand)
+                        self._injected_queue.append(cand)
+        drained: list[str] = []
+        while self._injected_queue:
+            drained.append(self._injected_queue.popleft())
+        return drained
+
+    async def poll_injected_message(self) -> str | None:
+        msgs = await self.poll_injected_messages()
+        if not msgs:
             return None
-        payload = self._unwrap_envelope(raw)
-        if not isinstance(payload, dict):
-            return None
-        fmap = (self.protocol.get("field_mappings") or {}).get("injected") or {}
-        single = _dot_get(payload, fmap.get("message"))
-        if isinstance(single, str) and single.strip():
-            return single.strip()
-        msg_list = _dot_get(payload, fmap.get("messages_list"))
-        if isinstance(msg_list, list) and msg_list:
-            first = msg_list[0]
-            if isinstance(first, dict):
-                txt = str(first.get("content") or first.get("message") or "").strip()
-                return txt or None
-            txt = str(first).strip()
-            return txt or None
-        return None
+        if len(msgs) == 1:
+            return msgs[0]
+        return "\n---\n".join(msgs)
 
     async def get_balance_points(self) -> int | None:
         status, raw = await self._request("balance", return_error_statuses={404})

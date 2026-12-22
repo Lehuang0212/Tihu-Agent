@@ -20,6 +20,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from tihu_agent.adapters.aliyun_gateway_spec import (
     APPENDIX_B_ENDPOINT_COUNT,
     APPENDIX_B_VENDOR_COUNT,
+    APPENDIX_B_VENDOR_ENDPOINTS,
     APPENDIX_C_ERROR_COUNT,
 )
 
@@ -127,16 +128,41 @@ def run_static_checks(project_root: Path = PROJECT_ROOT) -> list[dict[str, Any]]
     )
 
     # Appendix B/C whitelist completeness
+    expected_official_vendors = {
+        "aliyun_bailian",
+        "deepseek",
+        "volcengine_ark",
+        "zhipu_bigmodel",
+        "moonshot_kimi",
+        "siliconflow",
+        "minimax",
+        "stepfun",
+        "jdcloud_joymaas",
+        "xiaomi_mimo",
+    }
+    forbidden_unofficial_vendors = {"openai", "anthropic", "google", "baichuan"}
+    actual_vendors = set(APPENDIX_B_VENDOR_ENDPOINTS.keys())
+    all_endpoints = [ep for eps in APPENDIX_B_VENDOR_ENDPOINTS.values() for ep in eps]
+    non_https_endpoints = [ep for ep in all_endpoints if not str(ep).startswith("https://")]
+    missing_vendors = sorted(expected_official_vendors - actual_vendors)
+    bad_vendors = sorted(actual_vendors & forbidden_unofficial_vendors)
     spec_ok = (
         APPENDIX_B_VENDOR_COUNT == 10
         and APPENDIX_B_ENDPOINT_COUNT == 34
         and APPENDIX_C_ERROR_COUNT == 14
+        and actual_vendors == expected_official_vendors
+        and not bad_vendors
+        and not non_https_endpoints
     )
     results.append(
         _check(
             "appendix_b_c_spec_complete",
             spec_ok,
-            f"vendors={APPENDIX_B_VENDOR_COUNT}, endpoints={APPENDIX_B_ENDPOINT_COUNT}, errors={APPENDIX_C_ERROR_COUNT}",
+            (
+                f"vendors={APPENDIX_B_VENDOR_COUNT}, endpoints={APPENDIX_B_ENDPOINT_COUNT}, "
+                f"errors={APPENDIX_C_ERROR_COUNT}, missing={missing_vendors}, "
+                f"forbidden={bad_vendors}, non_https={non_https_endpoints}"
+            ),
         )
     )
 

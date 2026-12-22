@@ -278,7 +278,7 @@ class ExperienceCard(BaseModel):
     verification_method: str = ""
     boundary_pattern: str = ""
     outcome: str = ""
-    corpus_version: str = "v0.9.0"
+    corpus_version: str = "v0.9.1"
     applicable_versions: list[str] = Field(default_factory=lambda: ["*"])
     expires_at: datetime | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
@@ -500,6 +500,7 @@ class EvolutionMemory:
         reason: str | None = None,
         solve_scripts_dir: Path | None = None,
         enforce_generalizable_gate: bool = False,
+        exclude_from_global_cost: bool = False,
     ) -> ExperienceCard | None:
         """Distill a compact experience card when a challenge ends (solved or switched)."""
         effective_ver = (corpus_version or "*").strip() or "*"
@@ -591,7 +592,7 @@ class EvolutionMemory:
         reason_norm = str(outcome_reason or reason or "").strip().lower()
         is_budget_paused = status_norm == "budget_paused" or "budget_paused" in reason_norm
         budget_exhausted = False
-        if not solved and budget is not None and llm_router is not None:
+        if not solved and not exclude_from_global_cost and budget is not None and llm_router is not None:
             router_settings = getattr(llm_router, "settings", None)
             budget_cfg = getattr(router_settings, "budget", None) if router_settings is not None else None
             if budget_cfg is not None:
@@ -623,14 +624,43 @@ class EvolutionMemory:
         # skip invalid LLM calls when ended by budget_paused / budget exhaustion.
         if llm_router is not None and llm_router.supports_distillation and not skip_llm_distillation:
             try:
-                distilled, usage, model_name = await llm_router.summarize_post_mortem(
-                    challenge=challenge,
-                    blackboard_md=blackboard.to_snapshot_markdown(),
-                    solved=solved,
-                    template_path=self.post_mortem_prompt_path,
-                )
+                prev_router_budget = getattr(llm_router, "budget", None) if exclude_from_global_cost else None
+                prev_on_receipt = getattr(llm_router, "on_receipt", None) if exclude_from_global_cost else None
+                if exclude_from_global_cost:
+                    if hasattr(llm_router, "budget"):
+                        llm_router.budget = None
+                    if hasattr(llm_router, "on_receipt"):
+                        llm_router.on_receipt = None
+                try:
+                    distilled, usage, model_name = await llm_router.summarize_post_mortem(
+                        challenge=challenge,
+                        blackboard_md=blackboard.to_snapshot_markdown(),
+                        solved=solved,
+                        template_path=self.post_mortem_prompt_path,
+                    )
+                finally:
+                    if exclude_from_global_cost:
+                        if hasattr(llm_router, "budget"):
+                            llm_router.budget = prev_router_budget
+                        if hasattr(llm_router, "on_receipt"):
+                            llm_router.on_receipt = prev_on_receipt
                 if budget is not None:
-                    if usage.receipts:
+                    if exclude_from_global_cost:
+                        cost = 0.0
+                        if usage.receipts:
+                            for rec in usage.receipts:
+                                if rec.usage_known and rec.cost_usd is not None:
+                                    cost = round(cost + float(rec.cost_usd), 8)
+                        elif usage.usage_known:
+                            cost = budget.estimate_call_cost(
+                                llm_router.settings,
+                                "fast",
+                                int(usage.prompt_tokens),
+                                int(usage.cached_tokens) if usage.cache_known else 0,
+                                int(usage.completion_tokens),
+                            )
+                        budget.record_wait_window_cost(cost)
+                    elif usage.receipts:
                         cost = 0.0
                         for rec in usage.receipts:
                             acc, c_delta = budget.record_receipt(
@@ -903,21 +933,12 @@ class EvolutionMemory:
         max_cost_usd: float = 0.05,
     ) -> dict[str, Any]:
         """Preemptible wait-window self-evolution bounded by call count & USD cap."""
-        cost_before = float(budget.total_cost_usd) if budget is not None else 0.0
+        wait_cost_before = float(getattr(budget, "wait_window_cost_usd", 0.0)) if budget is not None else 0.0
         allow_llm = (
             llm_router is not None
             and max_calls >= 1
             and max_cost_usd > 0.0
         )
-        if budget is not None and llm_router is not None:
-            router_settings = getattr(llm_router, "settings", None)
-            budget_cfg = getattr(router_settings, "budget", None) if router_settings is not None else None
-            if budget_cfg is not None:
-                ok_g, _ = budget.can_continue_global(budget_cfg)
-                if not ok_g:
-                    allow_llm = False
-                elif (budget_cfg.max_total_cost_usd - budget.total_cost_usd) <= 0.0:
-                    allow_llm = False
 
         effective_router = llm_router if allow_llm else None
         card = await self.distill_experience(
@@ -930,6 +951,7 @@ class EvolutionMemory:
             logger=logger,
             solve_scripts_dir=solve_scripts_dir,
             enforce_generalizable_gate=True,
+            exclude_from_global_cost=True,
         )
         # Check cancellation cleanly before Gate 2 subprocess work
         await asyncio.sleep(0)
@@ -948,8 +970,8 @@ class EvolutionMemory:
                     drop_placeholders=True,
                 )
                 card = self.append_card(card.model_copy(update={"reusable_script_paths": merged_paths}))
-        cost_after = float(budget.total_cost_usd) if budget is not None else cost_before
-        cost_delta = max(0.0, round(cost_after - cost_before, 8))
+        wait_cost_after = float(getattr(budget, "wait_window_cost_usd", 0.0)) if budget is not None else wait_cost_before
+        cost_delta = max(0.0, round(wait_cost_after - wait_cost_before, 8))
         return {
             "card": card,
             "promoted_scripts": [str(p) for p in promoted],

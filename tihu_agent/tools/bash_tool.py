@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import math
 from pathlib import Path
 import re
@@ -12,6 +13,7 @@ from tihu_agent.tools.base import (
     MAX_TOOL_SUMMARY_CHARS,
     BaseTool,
     ToolResult,
+    get_active_tool_scope,
     run_subprocess_safe,
     truncate_output,
 )
@@ -220,6 +222,16 @@ def is_blocked_harness_path(
     return False
 
 
+_SLEEP_SEC_RE = re.compile(r"\bsleep\s+(\d+(?:\.\d+)?)\b", re.IGNORECASE)
+_POLL_LOOP_SLEEP_RE = re.compile(
+    r"\b(?:while|for)\b[\s\S]{0,400}?\bsleep\s+(\d+(?:\.\d+)?)\b",
+    re.IGNORECASE,
+)
+_POLL_WARNING_TEXT = (
+    "\n[效率警告: 检测到重复 sleep 轮询；请先确认进程仍在推进且目标 IP 在当前 gen 存活，避免无边界空等]"
+)
+
+
 class BashTool(BaseTool):
     """Execute shell commands safely with process-group timeout cleanup and <=3000 char summaries."""
 
@@ -244,6 +256,40 @@ class BashTool(BaseTool):
     def __init__(self, default_cwd: Path | None = None) -> None:
         self.default_cwd = default_cwd
         self._cwd_getter: Callable[[], Any] | None = None
+        self._recent_cmds_by_scope: dict[str, deque[str]] = {}
+
+    @staticmethod
+    def _max_sleep_seconds(command: str) -> float:
+        vals: list[float] = []
+        for match in _SLEEP_SEC_RE.findall(command):
+            try:
+                vals.append(float(match))
+            except ValueError:
+                continue
+        return max(vals) if vals else 0.0
+
+    def _should_warn_polling(self, command: str) -> bool:
+        scope = get_active_tool_scope() or "__default__"
+        if scope not in self._recent_cmds_by_scope and len(self._recent_cmds_by_scope) >= 64:
+            oldest = next(iter(self._recent_cmds_by_scope))
+            self._recent_cmds_by_scope.pop(oldest, None)
+        history = self._recent_cmds_by_scope.setdefault(scope, deque(maxlen=6))
+
+        cur_sleep = self._max_sleep_seconds(command)
+        prev_sleep = self._max_sleep_seconds(history[-1]) if history else 0.0
+        consecutive_long_sleep = cur_sleep >= 20.0 and prev_sleep >= 20.0
+
+        loop_long_sleep = False
+        for m in _POLL_LOOP_SLEEP_RE.findall(command):
+            try:
+                if float(m) >= 15.0:
+                    loop_long_sleep = True
+                    break
+            except ValueError:
+                continue
+
+        history.append(command)
+        return consecutive_long_sleep or loop_long_sleep
 
     def bind_cwd_getter(self, getter: Callable[[], Any] | None) -> None:
         """Bind a per-challenge CWD getter (Path/absolute dir string, bare challenge id, or None).
@@ -320,6 +366,7 @@ class BashTool(BaseTool):
         if env is not None and not isinstance(env, dict):
             return ToolResult(ok=False, summary="Parameter 'env' must be an object.", error="invalid_env")
 
+        warn_polling = self._should_warn_polling(command)
         result = await run_subprocess_safe(
             command,
             shell=True,
@@ -338,4 +385,11 @@ class BashTool(BaseTool):
                 result.summary += hint
             else:
                 result.summary = result.summary[: max(0, 3000 - len(hint))] + hint
+        if warn_polling:
+            if len(result.summary) + len(_POLL_WARNING_TEXT) <= 3000:
+                result.summary += _POLL_WARNING_TEXT
+            else:
+                result.summary = (
+                    result.summary[: max(0, 3000 - len(_POLL_WARNING_TEXT))] + _POLL_WARNING_TEXT
+                )
         return result

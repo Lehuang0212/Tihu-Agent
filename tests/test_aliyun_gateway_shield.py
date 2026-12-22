@@ -335,7 +335,9 @@ class TestAliyunGatewayShield(unittest.IsolatedAsyncioTestCase):
             resp = await router.chat(tier="fast", messages=[{"role": "user", "content": "ping"}])
             self.assertEqual(resp.content, "rebuilt_socket_ok")
             self.assertEqual(attempts, 2)
-            self.assertGreaterEqual(len(closed_clients), 2, "Failed client must be explicitly closed & rebuilt")
+            self.assertGreaterEqual(len(closed_clients), 1, "Failed client must be explicitly closed & rebuilt")
+            await router.aclose()
+            self.assertGreaterEqual(len(closed_clients), 2, "Closing pooled router must close rebuilt client")
 
 
 if __name__ == "__main__":

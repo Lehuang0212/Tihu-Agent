@@ -123,25 +123,72 @@ class PythonTool(BaseTool):
         return None
 
     @staticmethod
-    def _update_solve_scripts_manifest(manifest_dir: Path | None, challenge_id: str | None) -> None:
+    def _detect_target_url_arg(script_path: Path) -> str:
+        """Auto-detect CLI target URL argument convention from script source."""
+        try:
+            src = script_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return ""
+        for flag in ("--base-url", "--target", "--url"):
+            if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(flag)}(?![A-Za-z0-9_-])", src):
+                return flag
+        if "sys.argv[1]" in src or (script_path.suffix.lower() == ".sh" and re.search(r"\$\{?1\b", src)):
+            return "sys.argv[1]" if script_path.suffix.lower() == ".py" else "$1"
+        return ""
+
+    @staticmethod
+    def _update_solve_scripts_manifest(
+        manifest_dir: Path | None,
+        challenge_id: str | None,
+        replay_orders: dict[str, int] | None = None,
+    ) -> None:
         """Atomically (temp + os.replace) write solve_scripts/manifest.json for *.py / *.sh scripts."""
         if manifest_dir is None:
             return
         try:
             manifest_dir.mkdir(parents=True, exist_ok=True)
+            manifest_path = manifest_dir / "manifest.json"
+            existing_orders: dict[str, int] = {}
+            if manifest_path.is_file():
+                try:
+                    prev = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    prev_entries = prev.get("entries") if isinstance(prev, dict) else None
+                    if isinstance(prev_entries, list):
+                        for item in prev_entries:
+                            if isinstance(item, dict) and item.get("name") and item.get("replay_order") is not None:
+                                existing_orders[str(item["name"])] = int(item["replay_order"])
+                except (OSError, ValueError, TypeError):
+                    pass
+
             entries = sorted(
                 p.name
                 for p in manifest_dir.iterdir()
                 if p.is_file() and p.suffix.lower() in (".py", ".sh")
             )
+            meta_entries: list[dict[str, Any]] = []
+            for idx, name in enumerate(entries, start=1):
+                if replay_orders and name in replay_orders:
+                    order = int(replay_orders[name])
+                elif name in existing_orders:
+                    order = existing_orders[name]
+                else:
+                    order = len(meta_entries) + 1
+                meta_entries.append(
+                    {
+                        "name": name,
+                        "replay_order": order,
+                        "target_url_arg": PythonTool._detect_target_url_arg(manifest_dir / name),
+                    }
+                )
             payload = {
                 "challenge_id": challenge_id or "",
                 "updated_utc": datetime.now(timezone.utc).isoformat(),
                 "scripts": entries,
+                "entries": meta_entries,
             }
             tmp_path = manifest_dir / f"manifest.json.{uuid4().hex}.tmp"
             tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp_path, manifest_dir / "manifest.json")
+            os.replace(tmp_path, manifest_path)
         except OSError:
             return
 

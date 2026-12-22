@@ -1,4 +1,4 @@
-"""Read-only SQLite FTS5 + BM25 documentation, KB, and Experience search engine (v0.9.0)."""
+"""Read-only SQLite FTS5 + BM25 documentation, KB, and Experience search engine (v0.9.1)."""
 
 from __future__ import annotations
 
@@ -1590,7 +1590,7 @@ def _select_diversified_hits(
 def search_docs(
     query: str,
     *,
-    corpus_version: str = "v0.9.0",
+    corpus_version: str = "v0.9.1",
     limit: int = 5,
     project_root: Path | None = None,
     kb_dir: Path | None = None,
@@ -1767,7 +1767,7 @@ class DocsIndex:
     def __init__(
         self,
         *,
-        corpus_version: str = "v0.9.0",
+        corpus_version: str = "v0.9.1",
         project_root: Path | None = None,
         kb_dir: Path | None = None,
         enabled: bool = True,

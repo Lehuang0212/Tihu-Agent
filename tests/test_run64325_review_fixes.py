@@ -261,6 +261,11 @@ class TestRun64325ReviewFixes(unittest.IsolatedAsyncioTestCase):
                 body = json.loads(request.content.decode("utf-8"))
                 tools_in_req = body.get("tools")
                 if not tools_in_req:
+                    if mode == "loop_forever":
+                        return httpx.Response(
+                            200,
+                            json={"choices": [{"message": {"role": "assistant", "content": ""}}]},
+                        )
                     # Main solver calls subagent or submits flag
                     return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "ok"}}]})
                 tool_names = [t["function"]["name"] for t in tools_in_req]

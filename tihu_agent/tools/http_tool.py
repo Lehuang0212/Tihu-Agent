@@ -98,12 +98,27 @@ class HttpTool(BaseTool):
         """Optionally mount a TargetHealthMonitor-like object (hasattr duck typing)."""
         self._target_health = monitor
 
+    @staticmethod
+    def _extract_host_port(url: str) -> str | None:
+        try:
+            parsed = urlsplit(url)
+            host = (parsed.hostname or "").strip().lower()
+            if not host:
+                return None
+            port = parsed.port
+            if port is None:
+                port = 443 if parsed.scheme.lower() == "https" else 80
+            return f"{host}:{port}"
+        except ValueError:
+            return None
+
     def _record_target_health(
         self,
         *,
         ok: bool,
         status_code: int | None = None,
         error: str | None = None,
+        host_port: str | None = None,
     ) -> None:
         """Record request outcome into the mounted monitor; silently skip when unsupported."""
         monitor = getattr(self, "_target_health", None)
@@ -113,7 +128,13 @@ class HttpTool(BaseTool):
         if not callable(record):
             return
         try:
-            record(ok=ok, status_code=status_code, error=error)
+            if host_port is not None:
+                try:
+                    record(ok=ok, status_code=status_code, error=error, host_port=host_port)
+                except TypeError:
+                    record(ok=ok, status_code=status_code, error=error)
+            else:
+                record(ok=ok, status_code=status_code, error=error)
         except Exception:
             pass
 
@@ -327,6 +348,7 @@ class HttpTool(BaseTool):
             for k, v in explicit_cookies.items():
                 jar.set(str(k), str(v), domain=target_domain, path="/")
 
+        target_host_port = self._extract_host_port(url)
         bytes_capped = False
         raw_chunks: list[bytes] = []
         total_read = 0
@@ -373,9 +395,13 @@ class HttpTool(BaseTool):
                         total_read += len(chunk)
                 if session_name:
                     self._session_jars[session_name] = client.cookies
-            self._record_target_health(ok=int(status_code) < 400, status_code=int(status_code))
+            self._record_target_health(
+                ok=int(status_code) < 400,
+                status_code=int(status_code),
+                host_port=target_host_port,
+            )
         except httpx.TimeoutException as exc:
-            self._record_target_health(ok=False, error=type(exc).__name__)
+            self._record_target_health(ok=False, error=type(exc).__name__, host_port=target_host_port)
             return ToolResult(
                 ok=False,
                 summary=(
@@ -385,7 +411,7 @@ class HttpTool(BaseTool):
                 error="timeout",
             )
         except httpx.ConnectError as exc:
-            self._record_target_health(ok=False, error=type(exc).__name__)
+            self._record_target_health(ok=False, error=type(exc).__name__, host_port=target_host_port)
             exc_str = str(exc)
             low = exc_str.lower() + type(exc).__name__.lower()
             if "tls" in low or "ssl" in low or "certificate" in low:
@@ -400,7 +426,7 @@ class HttpTool(BaseTool):
                 error=type(exc).__name__,
             )
         except httpx.TLSException as exc:
-            self._record_target_health(ok=False, error=type(exc).__name__)
+            self._record_target_health(ok=False, error=type(exc).__name__, host_port=target_host_port)
             return ToolResult(
                 ok=False,
                 summary=(
@@ -410,7 +436,7 @@ class HttpTool(BaseTool):
                 error=type(exc).__name__,
             )
         except httpx.HTTPError as exc:
-            self._record_target_health(ok=False, error=type(exc).__name__)
+            self._record_target_health(ok=False, error=type(exc).__name__, host_port=target_host_port)
             return ToolResult(
                 ok=False,
                 summary=f"HTTP {method} {url} failed: {type(exc).__name__}: {exc}",

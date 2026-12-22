@@ -614,7 +614,24 @@ class Orchestrator:
                 closing_base = min(closing_base, ttl_guard)
             return closing_base
         revisit_idx = max(0, self._effective_confirmed_starts(cov) - 1)
+        is_partial_multi = False
+        if challenge is not None:
+            cp_dur = self.inspect_challenge_checkpoint(challenge.challenge_id)
+            bb_dur = cp_dur.blackboard if cp_dur is not None else None
+            eff_correct_d = max(
+                int(getattr(challenge, "correct_flags", 0) or 0),
+                _bb_effective_correct_flags(bb_dur),
+            )
+            eff_total_d = _bb_effective_total_flags(bb_dur, challenge.total_flags)
+            is_partial_multi = eff_total_d > 1 and 0 < eff_correct_d < eff_total_d
         base_dur = max(5.0, float(escalate[min(revisit_idx, len(escalate) - 1)]))
+        if is_partial_multi:
+            partial_cap = (
+                max(60.0, ttl_guard - 60.0)
+                if ttl_guard > 0
+                else max(base_dur, 1500.0)
+            )
+            base_dur = max(base_dur, partial_cap)
         if ttl_guard > 0:
             base_dur = min(base_dur, ttl_guard)
         if challenge is not None and self._is_zero_signal_challenge(challenge):
@@ -740,6 +757,7 @@ class Orchestrator:
 
         active_tasks: dict[asyncio.Task[None], str] = {}
         active_cids: set[str] = set()
+        preempted_for_wave_switch: set[str] = set()
         challenges: list[ChallengeSpec] = []
         need_catalog_refresh = True
         platform_waiting_wave = False
@@ -976,8 +994,11 @@ class Orchestrator:
                     "schedule_mode": self.settings.budget.schedule_mode,
                     "on_lifecycle_event": _lifecycle_cb,
                 }
-                if "on_category_refined" in inspect.signature(self.solver.solve_challenge).parameters:
+                solver_params = inspect.signature(self.solver.solve_challenge).parameters
+                if "on_category_refined" in solver_params:
                     solve_kwargs["on_category_refined"] = _category_refined_cb
+                if "solved_challenges_count" in solver_params:
+                    solve_kwargs["solved_challenges_count"] = len(self.state.solved_ids)
                 outcome = await self.solver.solve_challenge(target, **solve_kwargs)
             except PlatformAPIError as exc:
                 if exc.status_code == 404 and exc.code == "task_not_found":
@@ -1077,6 +1098,13 @@ class Orchestrator:
                 return
             except asyncio.CancelledError:
                 async with state_lock:
+                    if cid in preempted_for_wave_switch:
+                        preempted_for_wave_switch.discard(cid)
+                        self.logger.log_event(
+                            "stream_preempt_skip_close",
+                            challenge_id=cid,
+                            data={"reason": "wave_switch_preemption"},
+                        )
                     if cov.result_state == "running":
                         cov.result_state = "paused"
                         cov.absence_reason = stop_reason or "cancelled"
@@ -1419,11 +1447,20 @@ class Orchestrator:
                         and self.settings.budget.revisit_yield_cooldown_cycles > 0
                         and idle_comp_cnt > 0
                     ):
-                        base_cd = max(
-                            int(self.settings.budget.revisit_yield_cooldown_cycles),
-                            effective_concurrency,
+                        eff_c_cd = max(
+                            int(getattr(target, "correct_flags", 0) or 0),
+                            _bb_effective_correct_flags(outcome.blackboard),
                         )
-                        applied_cd = max(1, min(idle_comp_cnt, base_cd))
+                        eff_t_cd = _bb_effective_total_flags(outcome.blackboard, target.total_flags)
+                        is_partial_multi_cd = eff_t_cd > 1 and 0 < eff_c_cd < eff_t_cd
+                        if is_partial_multi_cd:
+                            applied_cd = 1
+                        else:
+                            base_cd = max(
+                                int(self.settings.budget.revisit_yield_cooldown_cycles),
+                                effective_concurrency,
+                            )
+                            applied_cd = max(1, min(idle_comp_cnt, base_cd))
                         until_revisit = dispatch_seq + applied_cd + 1
                         self.state.revisit_cooldown_until_cycle[cid] = until_revisit
                         self.logger.log_event(
@@ -2164,6 +2201,7 @@ class Orchestrator:
                                             "reason": sync_w.reason[:160],
                                         },
                                     )
+                                    preempted_for_wave_switch.add(active_cid_w)
                                     active_task_w.cancel()
                                     try:
                                         await active_task_w

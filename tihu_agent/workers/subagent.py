@@ -133,7 +133,14 @@ SUBAGENT_SYSTEM_PROMPT = (
 )
 
 
-SubagentStatus = Literal["completed", "inconclusive", "timeout", "cancelled", "budget_exhausted"]
+SubagentStatus = Literal[
+    "completed",
+    "completed_wrapup",
+    "inconclusive",
+    "timeout",
+    "cancelled",
+    "budget_exhausted",
+]
 
 
 class SubagentResult(BaseModel):
@@ -417,6 +424,93 @@ class SubagentWorker:
                             "content": content,
                         }
                     )
+
+                if step == capped_steps:
+                    deadline_ok = deadline is None or (deadline - time.monotonic()) > 1.0
+                    wrap_can_go = False
+                    if deadline_ok:
+                        wrap_step_limit = step_limit_override
+                        if wrap_step_limit is None and self.settings.budget.solver_mode == "continuous":
+                            wrap_step_limit = int(self.settings.budget.continuous_challenge_max_steps)
+                        wrap_can_go, _ = self.budget.can_continue_challenge(
+                            challenge_id,
+                            self.settings.budget,
+                            step_limit_override=wrap_step_limit,
+                        )
+                    if deadline_ok and wrap_can_go:
+                        try:
+                            wrap_resp = await self.llm_router.chat(
+                                tier=tier,
+                                messages=messages
+                                + [
+                                    {
+                                        "role": "user",
+                                        "content": (
+                                            "步数预算已用尽，禁止再调用工具，请基于已有工具输出直接给出"
+                                            "结构化结论、已确认事实与下一步建议。"
+                                        ),
+                                    }
+                                ],
+                                tools=None,
+                                record_payload=False,
+                                scope_key=f"{self.budget.run_clock.run_id}:{challenge_id}:subagent",
+                                role="subagent",
+                                challenge_id=challenge_id,
+                            )
+                            wrap_cost = 0.0
+                            if wrap_resp.receipts:
+                                for rec in wrap_resp.receipts:
+                                    accepted, c_delta = self.budget.record_receipt(
+                                        self.settings, rec, challenge_id=challenge_id, tier=tier
+                                    )
+                                    if accepted and c_delta is not None:
+                                        wrap_cost = round(wrap_cost + c_delta, 8)
+                                    elif not accepted and rec.cost_usd is not None:
+                                        wrap_cost = round(wrap_cost + float(rec.cost_usd), 8)
+                            else:
+                                wrap_cost = self.budget.record_llm_usage(
+                                    self.settings,
+                                    challenge_id=challenge_id,
+                                    tier=tier,
+                                    prompt_tokens=wrap_resp.usage.prompt_tokens,
+                                    cached_tokens=wrap_resp.usage.cached_tokens,
+                                    completion_tokens=wrap_resp.usage.completion_tokens,
+                                    usage_known=wrap_resp.usage_known,
+                                    cache_known=wrap_resp.cache_known,
+                                    role="subagent",
+                                    model=wrap_resp.model,
+                                )
+                            total_cost = round(total_cost + wrap_cost, 8)
+                            if self.logger is not None:
+                                self.logger.log_event(
+                                    "subagent_final_wrapup",
+                                    challenge_id=challenge_id,
+                                    model=wrap_resp.model,
+                                    tier=tier,
+                                    usage=build_usage_log_payload(wrap_resp, wrap_cost),
+                                    data={"step": step, "capped_steps": capped_steps},
+                                )
+                            wrap_text = (wrap_resp.content or "").strip()
+                            if wrap_text:
+                                summary, _, full_log = truncate_output(
+                                    wrap_text,
+                                    max_chars=MAX_TOOL_SUMMARY_CHARS,
+                                    log_dir=log_dir or self.settings.logs_dir,
+                                    tool_name="subagent",
+                                )
+                                return SubagentResult(
+                                    ok=True,
+                                    status="completed_wrapup",
+                                    conclusion=summary,
+                                    steps_used=steps_used,
+                                    tool_calls_count=tool_calls_count,
+                                    cost_usd=total_cost,
+                                    full_log_path=full_log,
+                                )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            pass
         except asyncio.CancelledError:
             return SubagentResult(
                 ok=False,

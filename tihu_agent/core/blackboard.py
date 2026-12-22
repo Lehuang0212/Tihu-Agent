@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 import hashlib
 from pathlib import Path
 import re
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field
@@ -155,6 +155,8 @@ class Blackboard(BaseModel):
     active_hypotheses: list[HypothesisEntry] = Field(default_factory=list)
     ruled_out: list[RuledOutEntry] = Field(default_factory=list)
     auth_sessions: dict[str, AuthSessionRecord] = Field(default_factory=dict)
+    host_roles: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    found_credentials: list[dict[str, Any]] = Field(default_factory=list)
     agent_defense_profile: AgentDefenseProfile = Field(default_factory=AgentDefenseProfile)
     discovered_artifacts: list[str] = Field(default_factory=list)
     discovered_flags: list[str] = Field(default_factory=list)
@@ -537,6 +539,109 @@ class Blackboard(BaseModel):
                 invalidated += 1
         return invalidated
 
+    def record_credential(
+        self,
+        *,
+        kind: str,
+        principal: str = "",
+        secret_ref: str = "",
+        notes: str = "",
+        step: int = 0,
+    ) -> bool:
+        """Record a cross-generation durable credential reference, deduplicated and capped at 30."""
+        clean_kind = str(kind or "").strip()
+        clean_principal = str(principal or "").strip()
+        clean_ref = str(secret_ref or "").strip()
+        clean_notes = str(notes or "").strip()[:200]
+        if not clean_kind and not clean_principal and not clean_ref:
+            return False
+        dedup_key = (clean_kind, clean_principal, clean_ref)
+        for existing in self.found_credentials:
+            if (
+                str(existing.get("kind", "")).strip(),
+                str(existing.get("principal", "")).strip(),
+                str(existing.get("secret_ref", "")).strip(),
+            ) == dedup_key:
+                return False
+        self.found_credentials.append(
+            {
+                "kind": clean_kind,
+                "principal": clean_principal,
+                "secret_ref": clean_ref,
+                "notes": clean_notes,
+                "step": int(step),
+            }
+        )
+        if len(self.found_credentials) > 30:
+            self.found_credentials = self.found_credentials[-30:]
+        return True
+
+    def mark_rfc1918_pivots_stale(
+        self,
+        *,
+        new_generation: int,
+        current_entry_url: str | None = None,
+        step: int = 0,
+    ) -> list[str]:
+        """Mark non-entry RFC1918 pivot nodes and host_roles stale without overwriting IPs."""
+        gen = int(new_generation)
+        tag = f"[需重探 gen={gen}]"
+        entry_host = ""
+        if current_entry_url and str(current_entry_url).strip():
+            raw_entry = str(current_entry_url).strip()
+            ep = urlsplit(raw_entry if "://" in raw_entry else f"http://{raw_entry}")
+            entry_host = (ep.hostname or "").strip().lower()
+
+        def _is_rfc1918(ip_str: str) -> bool:
+            parts = ip_str.split(".")
+            if len(parts) != 4:
+                return False
+            try:
+                a, b, c, d = (int(p) for p in parts)
+            except ValueError:
+                return False
+            if not all(0 <= x <= 255 for x in (a, b, c, d)):
+                return False
+            return a == 10 or (a == 172 and 16 <= b <= 31) or (a == 192 and b == 168)
+
+        ipv4_re = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
+        benign_hosts = {"127.0.0.1", "0.0.0.0", "169.254.169.254", "localhost"}
+        marked: list[str] = []
+
+        for node in self.attack_surface.values():
+            candidates = ipv4_re.findall(node.target) + ipv4_re.findall(node.node_id)
+            has_non_entry_rfc1918 = any(
+                _is_rfc1918(ip_s) and ip_s.lower() != entry_host for ip_s in candidates
+            )
+            if not has_non_entry_rfc1918:
+                continue
+            if node.status != "dead":
+                node.status = "untested"
+            if tag not in node.notes:
+                combined = f"{node.notes} {tag}".strip()
+                if len(combined) > 400:
+                    max_prefix = max(0, 400 - len(tag) - 1)
+                    combined = f"{node.notes[:max_prefix].rstrip()} {tag}".strip()
+                node.notes = combined
+            node.updated_at = datetime.now(timezone.utc)
+            if node.target not in marked:
+                marked.append(node.target)
+
+        for host_key, role_info in self.host_roles.items():
+            if not isinstance(role_info, dict):
+                continue
+            hk_raw = str(host_key or "").strip()
+            hp = urlsplit(hk_raw if "://" in hk_raw else f"http://{hk_raw}")
+            hk_host = (hp.hostname or hk_raw).strip().lower()
+            if not hk_host or hk_host in benign_hosts or (entry_host and hk_host == entry_host):
+                continue
+            role_info["stale"] = True
+            role_info["stale_generation"] = gen
+            if host_key not in marked:
+                marked.append(host_key)
+
+        return marked
+
     def retarget_endpoint(self, old_urls: list[str] | str, new_url: str) -> int:
         """Rewrite stale container scheme://old_ip:port, old_ip:port, and bare old_ip references across Blackboard."""
         if not new_url or not str(new_url).strip():
@@ -794,6 +899,7 @@ class Blackboard(BaseModel):
             and not stale_hyps
             and not self.ruled_out
             and not active_sessions
+            and not self.found_credentials
             and not self.discovered_flags
             and not self.rejected_flags
             and not self.unlocked_hints
@@ -808,6 +914,29 @@ class Blackboard(BaseModel):
                 key_names = ", ".join(list(s.cookies.keys())[:6]) or "(headers)"
                 s_lines.append(f"- `{s.session_name}` ({role_tag}cookie键=[{key_names}], gen={s.generation})")
             auth_sec = "\n".join(s_lines)
+
+        creds_sec = ""
+        if self.found_credentials:
+            c_lines = ["\n### 跨代已发现凭据 (found_credentials)"]
+            for cred in self.found_credentials[-15:]:
+                kind = str(cred.get("kind", "")).strip()
+                principal = str(cred.get("principal", "")).strip()
+                secret_ref = str(cred.get("secret_ref", "")).strip()
+                notes = str(cred.get("notes", "")).strip()[:80]
+                parts = [
+                    p
+                    for p in (
+                        kind,
+                        f"principal={principal}" if principal else "",
+                        f"ref={secret_ref}" if secret_ref else "",
+                    )
+                    if p
+                ]
+                line = f"- {' | '.join(parts)}" if parts else "- (credential)"
+                if notes:
+                    line += f" — {notes}"
+                c_lines.append(line)
+            creds_sec = "\n".join(c_lines)
 
         flags_sec = ""
         if self.discovered_flags or self.effective_correct_flags > 0 or self.effective_total_flags > 1:
@@ -836,7 +965,9 @@ class Blackboard(BaseModel):
                 h_lines.append(f"- 提示 {idx}: {hint}")
             hints_sec = "\n".join(h_lines)
 
-        critical_footer_blocks = [s for s in (auth_sec, flags_sec, rejected_sec, hints_sec) if s]
+        critical_footer_blocks = [
+            s for s in (auth_sec, creds_sec, flags_sec, rejected_sec, hints_sec) if s
+        ]
         critical_footer = "\n".join(critical_footer_blocks)
 
         # 2. Parameterized body & artifact renderers (strictly disjoint from critical_footer)

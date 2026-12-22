@@ -46,7 +46,7 @@ class DocsSearchTool(BaseTool):
         *,
         project_root: Path | None = None,
         kb_dir: Path | None = None,
-        corpus_version: str = "v0.9.0",
+        corpus_version: str = "v0.9.1",
         enabled: bool = True,
         prebuilt_db_path: Path | None = None,
         evolution_db_dir: Path | None = None,

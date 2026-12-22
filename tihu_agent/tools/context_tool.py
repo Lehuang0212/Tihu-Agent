@@ -34,6 +34,44 @@ def _extract_challenge_id(scope_key: str) -> str:
     return _sanitize_component(base)
 
 
+_MSG_CHAR_CACHE_MAX = 2048
+_MSG_CHAR_CACHE: dict[tuple[Any, ...], int] = {}
+
+
+def _msg_cache_key(msg: dict[str, Any]) -> tuple[Any, ...]:
+    """Build a mutation-safe cache key for an OpenAI-style message dict."""
+    role = str(msg.get("role") or "")
+    content = msg.get("content")
+    if isinstance(content, str):
+        content_key: Any = (
+            ("s", content)
+            if len(content) <= 256
+            else ("S", len(content), content[:64], content[-64:])
+        )
+    elif content is None:
+        content_key = ("N", 0)
+    else:
+        c_str = str(content)
+        content_key = ("O", len(c_str), c_str[:64], c_str[-64:])
+    tc_id = str(msg.get("tool_call_id") or "")
+    name = str(msg.get("name") or "")
+    raw_tcs = msg.get("tool_calls")
+    if isinstance(raw_tcs, list) and raw_tcs:
+        tcs_key: tuple[Any, ...] = tuple(
+            (
+                str(tc.get("id") or ""),
+                str((tc.get("function") or {}).get("name") or ""),
+                len(str((tc.get("function") or {}).get("arguments") or "")),
+            )
+            for tc in raw_tcs
+            if isinstance(tc, dict)
+        )
+    else:
+        tcs_key = ()
+    extra_keys = tuple(sorted(k for k in msg.keys() if k not in ("role", "content", "tool_call_id", "name", "tool_calls")))
+    return (role, content_key, tc_id, name, tcs_key, extra_keys)
+
+
 def _msg_char_len(msg: dict[str, Any]) -> int:
     try:
         return len(json.dumps(msg, ensure_ascii=False))
@@ -41,9 +79,27 @@ def _msg_char_len(msg: dict[str, Any]) -> int:
         return len(str(msg))
 
 
+def _estimate_single_message_tokens(msg: dict[str, Any]) -> int:
+    """Return cached character length contribution for a single message."""
+    if not isinstance(msg, dict):
+        return len(str(msg))
+    # Skip cache when dict contains unexpected extra keys that could mutate without changing standard fields.
+    key = _msg_cache_key(msg)
+    if not key[-1]:
+        cached = _MSG_CHAR_CACHE.get(key)
+        if cached is not None:
+            return cached
+        val = _msg_char_len(msg)
+        if len(_MSG_CHAR_CACHE) >= _MSG_CHAR_CACHE_MAX:
+            _MSG_CHAR_CACHE.clear()
+        _MSG_CHAR_CACHE[key] = val
+        return val
+    return _msg_char_len(msg)
+
+
 def estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
     """Conservatively estimate token count for an OpenAI-style message list."""
-    total_chars = sum(_msg_char_len(msg) for msg in messages)
+    total_chars = sum(_estimate_single_message_tokens(msg) for msg in messages)
     return max(1, total_chars // 3)
 
 

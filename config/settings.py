@@ -57,6 +57,8 @@ class LLMConfig(BaseModel):
     retry_backoff_sec: float = 1.0
     max_inflight_requests: int = 0
     strict_aliyun_gateway_shield: bool | None = None
+    send_reasoning_effort: Literal["auto", "always", "never"] = "auto"
+    strict_role_alternation: bool | None = None
 
     def resolve_tier_endpoint(self, tier: Literal["fast", "pro"]) -> tuple[str, str, str, str | None]:
         """Return (base_url, api_key, model, reasoning_effort) for the requested tier."""
@@ -164,6 +166,7 @@ class BudgetConfig(BaseModel):
     stream_wait_evolution_enabled: bool = True
     stream_wait_evolution_max_calls: int = 2
     stream_wait_evolution_max_cost_usd: float = 0.05
+    aliyun_profile: bool = False
 
     def local_session_timeout_enabled(self) -> bool:
         """Gate local SESSION_HOURS timeout: False by default in single_challenge_stream, True in multi_slot_coverage."""
@@ -235,7 +238,7 @@ class Settings(BaseSettings):
     offpeak_mode: bool = False
     enable_docs_search: bool = True
     enable_advisor_review: bool = True
-    corpus_version: str = "v0.9.0"
+    corpus_version: str = "v0.9.1"
     max_concurrent_challenges: int | None = Field(
         default=None,
         validation_alias=AliasChoices("TIHU_MAX_CONCURRENT_CHALLENGES", "MAX_CONCURRENT_CHALLENGES"),
@@ -362,6 +365,16 @@ def resolve_context_thresholds(settings: Settings, tier: str = "fast") -> dict[s
         "archive_keep_recent_turns": int(cfg_keep_recent),
         "chap_token_threshold": int(chap_threshold),
     }
+
+
+def apply_aliyun_profile(settings: Settings) -> Settings:
+    """Apply Aliyun Agent Challenge budget profile without mutating TSecBench defaults."""
+    settings.budget.context_archive_max_tokens = 72000
+    settings.budget.chap_token_threshold = 112000
+    settings.budget.continuous_challenge_max_steps = 180
+    settings.budget.multi_flag_max_multiplier = 4.0
+    settings.budget.aliyun_profile = True
+    return settings
 
 
 @lru_cache(maxsize=1)

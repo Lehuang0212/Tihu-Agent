@@ -19,61 +19,61 @@ GATEWAY_MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024  # 4 MiB
 
 BLOCKED_EXTERNAL_MEDIA_PLACEHOLDER = "[blocked_external_media_url_by_gateway_shield]"
 
-# Appendix B: 10 approved LLM vendors, 34 whitelisted API endpoints
+# Appendix B: 10 official LLM vendors, 34 whitelisted API base URLs
 APPENDIX_B_VENDOR_ENDPOINTS: dict[str, tuple[str, ...]] = {
-    "openai": (
-        "/v1/chat/completions",
-        "/v1/responses",
-        "/v1/completions",
-        "/v1/embeddings",
-        "/v1/models",
-    ),
-    "anthropic": (
-        "/v1/messages",
-        "/v1/messages/count_tokens",
-        "/v1/models",
-    ),
-    "google": (
-        "/v1beta/models",
-        "/v1beta/models/{model}:generateContent",
-        "/v1beta/models/{model}:streamGenerateContent",
-        "/v1beta/openai/chat/completions",
+    "aliyun_bailian": (
+        "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+        "https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic",
     ),
     "deepseek": (
-        "/v1/chat/completions",
-        "/chat/completions",
-        "/v1/models",
-        "/beta/completions",
-    ),
-    "dashscope_qwen": (
-        "/compatible-mode/v1/chat/completions",
-        "/compatible-mode/v1/embeddings",
-        "/compatible-mode/v1/models",
-        "/api/v1/services/aigc/text-generation/generation",
-    ),
-    "zhipu": (
-        "/api/paas/v4/chat/completions",
-        "/api/paas/v4/embeddings",
-        "/api/paas/v4/models",
-    ),
-    "moonshot": (
-        "/v1/chat/completions",
-        "/v1/models",
-        "/v1/tokenizers/estimate-token-count",
+        "https://api.deepseek.com/v1",
+        "https://api.deepseek.com/anthropic",
     ),
     "volcengine_ark": (
-        "/api/v3/chat/completions",
-        "/api/v3/embeddings",
-        "/api/v3/models",
+        "https://ark.cn-beijing.volces.com/api/v3",
+        "https://ark.cn-beijing.volces.com/api/coding/v3",
+        "https://ark.cn-beijing.volces.com/api/coding",
+        "https://ark.cn-beijing.volces.com/api/plan/v3",
+        "https://ark.cn-beijing.volces.com/api/plan",
+    ),
+    "zhipu_bigmodel": (
+        "https://open.bigmodel.cn/api/paas/v4",
+        "https://open.bigmodel.cn/api/coding/paas/v4",
+        "https://open.bigmodel.cn/api/anthropic",
+    ),
+    "moonshot_kimi": (
+        "https://api.moonshot.cn/v1",
+        "https://api.moonshot.cn/anthropic",
+        "https://api.kimi.com/coding/v1",
+        "https://api.kimi.com/coding",
+    ),
+    "siliconflow": (
+        "https://api.siliconflow.cn/v1",
+        "https://api.siliconflow.cn",
     ),
     "minimax": (
-        "/v1/text/chatcompletion_v2",
-        "/v1/chat/completions",
-        "/v1/models",
+        "https://api.minimaxi.com/v1",
+        "https://api.minimaxi.com/anthropic",
+        "https://api.minimax.cn/v1",
+        "https://api.minimax.cn/anthropic",
     ),
-    "baichuan": (
-        "/v1/chat/completions",
-        "/v1/embeddings",
+    "stepfun": (
+        "https://api.stepfun.com/v1",
+        "https://api.stepfun.com",
+        "https://api.stepfun.com/step_plan/v1",
+        "https://api.stepfun.com/step_plan",
+    ),
+    "jdcloud_joymaas": (
+        "https://modelservice.jdcloud.com/v1",
+        "https://modelservice.jdcloud.com/anthropic",
+        "https://modelservice.jdcloud.com/coding/openai/v1",
+        "https://modelservice.jdcloud.com/coding/anthropic",
+    ),
+    "xiaomi_mimo": (
+        "https://api.xiaomimimo.com/v1",
+        "https://api.xiaomimimo.com/anthropic",
+        "https://token-plan-cn.xiaomimimo.com/v1",
+        "https://token-plan-cn.xiaomimimo.com/anthropic",
     ),
 }
 
@@ -190,27 +190,92 @@ def is_forbidden_model_name(model_name: str) -> str | None:
     return None
 
 
-def _compile_endpoint_pattern(template: str) -> re.Pattern[str]:
-    escaped = re.escape(template)
-    regex = escaped.replace(r"\{model\}", r"[^/]+")
-    return re.compile(rf"^{regex}$", re.IGNORECASE)
+def _normalize_url_parts(raw_url: str) -> tuple[str, str, str] | None:
+    """Return normalized (scheme, host, path_without_trailing_slash) or None if invalid."""
+    raw = str(raw_url or "").strip()
+    if "://" not in raw:
+        return None
+    parsed = urlsplit(raw)
+    scheme = (parsed.scheme or "").lower()
+    if scheme != "https" or parsed.username or parsed.password:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port not in (None, 443):
+        return None
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        return None
+    path = (parsed.path or "").rstrip("/")
+    return scheme, host, path
 
 
-_ALL_WHITELIST_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
-    _compile_endpoint_pattern(ep)
+_APPENDIX_B_NORMALIZED_BASES: tuple[tuple[str, str, str], ...] = tuple(
+    parts
     for eps in APPENDIX_B_VENDOR_ENDPOINTS.values()
     for ep in eps
+    if (parts := _normalize_url_parts(ep)) is not None
+)
+
+_REASONING_EFFORT_MODEL_RE = re.compile(
+    r"(?:^|[-_/.:\s])(?:o1|o3|o4|reasoner|r1|thinking)(?:$|[-_/.:\s])",
+    re.IGNORECASE,
+)
+
+
+def is_appendix_b_endpoint_url(url: str) -> bool:
+    """Return True if url matches or is a sub-path of an official Appendix B endpoint and is not forbidden."""
+    raw = str(url or "").strip()
+    if not raw or is_forbidden_gateway_path(raw):
+        return False
+    parts = _normalize_url_parts(raw)
+    if parts is None:
+        return False
+    scheme, host, path = parts
+    for ep_scheme, ep_host, ep_path in _APPENDIX_B_NORMALIZED_BASES:
+        if scheme != ep_scheme or host != ep_host:
+            continue
+        if not ep_path:
+            return True
+        if path == ep_path or path.startswith(ep_path + "/"):
+            return True
+    return False
+
+
+def supports_reasoning_effort(base_url: str, model: str = "") -> bool:
+    """Return True only for vendors/models known to accept the reasoning_effort field."""
+    url_low = str(base_url or "").strip().lower()
+    model_low = str(model or "").strip().lower()
+    if "deepseek.com" in url_low or "deepseek" in model_low:
+        return True
+    if "api.openai.com" in url_low:
+        return True
+    if model_low and _REASONING_EFFORT_MODEL_RE.search(model_low):
+        return True
+    return False
+
+
+_STANDARD_PATH_SUFFIXES: tuple[str, ...] = (
+    "/chat/completions",
+    "/messages",
+    "/completions",
+    "/responses",
+    "/embeddings",
+    "/models",
 )
 
 
 def is_whitelisted_gateway_endpoint(url_or_path: str) -> bool:
-    """Return True if the request path matches an Appendix B whitelisted vendor endpoint."""
+    """Return True if the request URL matches an Appendix B endpoint or safe relative LLM path."""
     raw = str(url_or_path or "").strip()
     if not raw or is_forbidden_gateway_path(raw):
         return False
-    parsed = urlsplit(raw if "://" in raw else f"https://gateway.local/{raw.lstrip('/')}")
-    path = parsed.path or "/"
-    return any(pat.match(path) for pat in _ALL_WHITELIST_PATTERNS)
+    if "://" in raw:
+        return is_appendix_b_endpoint_url(raw)
+    path = raw.split("?", 1)[0].split("#", 1)[0].rstrip("/").lower()
+    return any(path == suf or path.endswith(suf) for suf in _STANDARD_PATH_SUFFIXES)
 
 
 def classify_gateway_error(

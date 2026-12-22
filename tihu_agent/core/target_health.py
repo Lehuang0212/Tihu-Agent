@@ -30,6 +30,8 @@ _DEGRADED_ERROR_MARKERS: tuple[str, ...] = (
 class TargetHealthMonitor:
     """Tracks recent target probe outcomes over a sliding window to prevent cascading overload."""
 
+    _MAX_ENDPOINTS = 128
+
     def __init__(
         self,
         *,
@@ -50,7 +52,51 @@ class TargetHealthMonitor:
         self._consecutive_successes: int = 0
         self._status: HealthStatus = "healthy"
         self._degraded_transitions: int = 0
+        self._primary_host_port: str | None = None
+        self._endpoints: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
+
+    @staticmethod
+    def _normalize_host_port(host_port: str | None) -> str | None:
+        norm = str(host_port or "").strip().lower()
+        return norm or None
+
+    def _new_endpoint_state(self) -> dict[str, Any]:
+        return {
+            "window": deque(maxlen=self.window_size),
+            "consecutive_failures": 0,
+            "consecutive_successes": 0,
+            "status": "healthy",
+            "degraded_transitions": 0,
+        }
+
+    def _apply_outcome_to_state(self, state: dict[str, Any], failed: bool) -> HealthStatus:
+        window: deque[bool] = state["window"]
+        window.append(not failed)
+        if failed:
+            state["consecutive_failures"] += 1
+            state["consecutive_successes"] = 0
+            fails = sum(1 for good in window if not good)
+            rate = (fails / float(len(window))) if window else 0.0
+            should_degrade = (
+                state["consecutive_failures"] >= self.degrade_consecutive_failures
+                or (len(window) >= self.min_window_for_rate and rate >= self.degrade_failure_rate)
+            )
+            if should_degrade and state["status"] != "degraded":
+                state["status"] = "degraded"
+                state["degraded_transitions"] += 1
+        else:
+            state["consecutive_successes"] += 1
+            state["consecutive_failures"] = 0
+            if state["status"] == "degraded" and state["consecutive_successes"] >= self.recover_consecutive_successes:
+                state["status"] = "healthy"
+        return state["status"]
+
+    def set_primary_host_port(self, host_port: str | None) -> None:
+        """Register the primary challenge host:port (normalized lower-case)."""
+        norm = self._normalize_host_port(host_port)
+        with self._lock:
+            self._primary_host_port = norm
 
     @staticmethod
     def is_transient_target_failure(
@@ -74,28 +120,49 @@ class TargetHealthMonitor:
         ok: bool,
         status_code: int | None = None,
         error: str | None = None,
+        host_port: str | None = None,
+        is_primary: bool | None = None,
     ) -> HealthStatus:
         """Record a single target interaction and return updated health status."""
         failed = self.is_transient_target_failure(ok=ok, status_code=status_code, error=error)
+        norm_hp = self._normalize_host_port(host_port)
         with self._lock:
-            self._window.append(not failed)
-            if failed:
-                self._consecutive_failures += 1
-                self._consecutive_successes = 0
-                rate = self._failure_rate_unlocked()
-                should_degrade = (
-                    self._consecutive_failures >= self.degrade_consecutive_failures
-                    or (len(self._window) >= self.min_window_for_rate and rate >= self.degrade_failure_rate)
-                )
-                if should_degrade and self._status != "degraded":
-                    self._status = "degraded"
-                    self._degraded_transitions += 1
-            else:
-                self._consecutive_successes += 1
-                self._consecutive_failures = 0
-                if self._status == "degraded" and self._consecutive_successes >= self.recover_consecutive_successes:
-                    self._status = "healthy"
-            return self._status
+            ep_status: HealthStatus | None = None
+            if norm_hp is not None:
+                ep_state = self._endpoints.get(norm_hp)
+                if ep_state is None:
+                    if len(self._endpoints) >= self._MAX_ENDPOINTS:
+                        oldest = next(iter(self._endpoints))
+                        self._endpoints.pop(oldest, None)
+                    ep_state = self._new_endpoint_state()
+                    self._endpoints[norm_hp] = ep_state
+                ep_status = self._apply_outcome_to_state(ep_state, failed)
+
+            update_global = (
+                norm_hp is None
+                or is_primary is True
+                or self._primary_host_port is None
+                or norm_hp == self._primary_host_port
+            )
+            if update_global:
+                self._window.append(not failed)
+                if failed:
+                    self._consecutive_failures += 1
+                    self._consecutive_successes = 0
+                    rate = self._failure_rate_unlocked()
+                    should_degrade = (
+                        self._consecutive_failures >= self.degrade_consecutive_failures
+                        or (len(self._window) >= self.min_window_for_rate and rate >= self.degrade_failure_rate)
+                    )
+                    if should_degrade and self._status != "degraded":
+                        self._status = "degraded"
+                        self._degraded_transitions += 1
+                else:
+                    self._consecutive_successes += 1
+                    self._consecutive_failures = 0
+                    if self._status == "degraded" and self._consecutive_successes >= self.recover_consecutive_successes:
+                        self._status = "healthy"
+            return ep_status if ep_status is not None else self._status
 
     def _failure_rate_unlocked(self) -> float:
         if not self._window:
@@ -103,31 +170,68 @@ class TargetHealthMonitor:
         fails = sum(1 for good in self._window if not good)
         return fails / float(len(self._window))
 
-    def failure_rate(self) -> float:
+    def failure_rate(self, host_port: str | None = None) -> float:
+        norm_hp = self._normalize_host_port(host_port)
         with self._lock:
+            if norm_hp is not None:
+                ep = self._endpoints.get(norm_hp)
+                if ep is None or not ep["window"]:
+                    return 0.0
+                fails = sum(1 for good in ep["window"] if not good)
+                return round(fails / float(len(ep["window"])), 4)
             return round(self._failure_rate_unlocked(), 4)
 
-    def is_degraded(self) -> bool:
+    def is_degraded(self, host_port: str | None = None) -> bool:
+        norm_hp = self._normalize_host_port(host_port)
         with self._lock:
+            if norm_hp is not None:
+                ep = self._endpoints.get(norm_hp)
+                return bool(ep is not None and ep["status"] == "degraded")
             return self._status == "degraded"
 
-    def backoff_sec(self) -> float:
+    def backoff_sec(self, host_port: str | None = None) -> float:
         """Suggested pacing delay before next probe when target is degraded."""
+        norm_hp = self._normalize_host_port(host_port)
         with self._lock:
+            if norm_hp is not None:
+                ep = self._endpoints.get(norm_hp)
+                if ep is None or ep["status"] != "degraded":
+                    return 0.0
+                streak = max(1, ep["consecutive_failures"])
+                return min(4.0, 0.5 * (2 ** min(streak - 1, 3)))
             if self._status != "degraded":
                 return 0.0
             streak = max(1, self._consecutive_failures)
             return min(4.0, 0.5 * (2 ** min(streak - 1, 3)))
 
-    def allowed_subagent_concurrency(self, default_max: int = 1) -> int:
+    def allowed_subagent_concurrency(self, default_max: int = 1, host_port: str | None = None) -> int:
         """Throttle concurrent probe/subagent fan-out to 1 while degraded."""
+        norm_hp = self._normalize_host_port(host_port)
         with self._lock:
+            if norm_hp is not None:
+                ep = self._endpoints.get(norm_hp)
+                if ep is not None and ep["status"] == "degraded":
+                    return 1
+                return max(1, int(default_max))
             if self._status == "degraded":
                 return 1
             return max(1, int(default_max))
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
+            endpoints_summary: dict[str, dict[str, Any]] = {}
+            for hp, ep in self._endpoints.items():
+                win = ep["window"]
+                fails = sum(1 for good in win if not good)
+                rate = round(fails / float(len(win)), 4) if win else 0.0
+                endpoints_summary[hp] = {
+                    "status": ep["status"],
+                    "window_len": len(win),
+                    "failure_rate": rate,
+                    "consecutive_failures": ep["consecutive_failures"],
+                    "consecutive_successes": ep["consecutive_successes"],
+                    "degraded_transitions": ep["degraded_transitions"],
+                }
             return {
                 "status": self._status,
                 "window_len": len(self._window),
@@ -135,6 +239,8 @@ class TargetHealthMonitor:
                 "consecutive_failures": self._consecutive_failures,
                 "consecutive_successes": self._consecutive_successes,
                 "degraded_transitions": self._degraded_transitions,
+                "primary_host_port": self._primary_host_port,
+                "endpoints": endpoints_summary,
             }
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+import copy
 import json
 import random
 import time
@@ -27,6 +28,7 @@ from tihu_agent.adapters.aliyun_gateway_spec import (
     is_forbidden_model_name,
     sanitize_gateway_payload,
     serialize_compact_json_bytes,
+    supports_reasoning_effort,
 )
 from tihu_agent.adapters.base import ChallengeSpec
 from tihu_agent.core.receipts import CostEstimateBasis, ReceiptStatus, UsageReceipt, UsageRole
@@ -188,6 +190,54 @@ def build_epoch_initial_messages(
     ]
 
 
+def coalesce_adjacent_user_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return a new message list with consecutive role='user' messages merged (never mutates input)."""
+    merged: list[dict[str, Any]] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            merged.append(msg)
+            continue
+        msg_copy = dict(msg)
+        if isinstance(msg_copy.get("content"), list):
+            msg_copy["content"] = copy.deepcopy(msg_copy["content"])
+        if (
+            msg_copy.get("role") == "user"
+            and merged
+            and isinstance(merged[-1], dict)
+            and merged[-1].get("role") == "user"
+        ):
+            prev_content = merged[-1].get("content")
+            curr_content = msg_copy.get("content")
+            if isinstance(prev_content, str) and isinstance(curr_content, str):
+                if not prev_content:
+                    merged[-1]["content"] = curr_content
+                elif not curr_content:
+                    merged[-1]["content"] = prev_content
+                else:
+                    merged[-1]["content"] = f"{prev_content}\n\n{curr_content}"
+            elif isinstance(prev_content, list) or isinstance(curr_content, list):
+                prev_parts = (
+                    prev_content
+                    if isinstance(prev_content, list)
+                    else ([{"type": "text", "text": str(prev_content)}] if prev_content else [])
+                )
+                curr_parts = (
+                    curr_content
+                    if isinstance(curr_content, list)
+                    else ([{"type": "text", "text": str(curr_content)}] if curr_content else [])
+                )
+                merged[-1]["content"] = [*prev_parts, *curr_parts]
+            else:
+                prev_str = "" if prev_content is None else str(prev_content)
+                curr_str = "" if curr_content is None else str(curr_content)
+                merged[-1]["content"] = (
+                    f"{prev_str}\n\n{curr_str}" if (prev_str and curr_str) else (prev_str or curr_str)
+                )
+        else:
+            merged.append(msg_copy)
+    return merged
+
+
 def _extract_json_dict(text: str) -> dict[str, Any] | None:
     """Parse strict JSON or strip accidental markdown code fences as a defensive fallback."""
     stripped = text.strip()
@@ -302,6 +352,9 @@ class LLMRouter:
         self._dynamic_limiters: weakref.WeakKeyDictionary[
             asyncio.AbstractEventLoop, _DynamicSlotLimiter
         ] = weakref.WeakKeyDictionary()
+        self._pooled_clients: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, httpx.AsyncClient
+        ] = weakref.WeakKeyDictionary()
 
     def _emit_gateway_event(self, event_type: str, data: dict[str, Any]) -> None:
         if self.on_gateway_event is not None:
@@ -358,6 +411,65 @@ class LLMRouter:
             limits=httpx.Limits(keepalive_expiry=15.0),
             transport=self._transport,
         )
+
+    def _get_or_create_client(self, timeout_sec: float) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        client = self._pooled_clients.get(loop)
+        if client is None or client.is_closed:
+            client = self._build_client(timeout_sec)
+            self._pooled_clients[loop] = client
+        return client
+
+    def _evict_pooled_client(self, client: httpx.AsyncClient) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+            if self._pooled_clients.get(loop) is client:
+                self._pooled_clients.pop(loop, None)
+        except RuntimeError:
+            pass
+
+    async def aclose(self) -> None:
+        """Close any active pooled httpx.AsyncClient instances safely."""
+        try:
+            cur_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            cur_loop = None
+        if cur_loop is not None:
+            cur_client = self._pooled_clients.pop(cur_loop, None)
+            if cur_client is not None and not cur_client.is_closed:
+                try:
+                    await cur_client.aclose()
+                except Exception:
+                    pass
+        for loop, client in list(self._pooled_clients.items()):
+            if loop is cur_loop:
+                continue
+            self._pooled_clients.pop(loop, None)
+            if not client.is_closed and not loop.is_closed():
+                try:
+                    await client.aclose()
+                except Exception:
+                    pass
+
+    def _should_coalesce_user_roles(self, base_url: str, model: str) -> bool:
+        override = getattr(self.settings.llm, "strict_role_alternation", None)
+        if override is not None:
+            return bool(override)
+        url_low = str(base_url or "").lower()
+        model_low = str(model or "").lower()
+        if "deepseek.com" in url_low or "deepseek" in model_low:
+            return False
+        # Strict role-alternation endpoints (Anthropic-compatible & strict Chinese vendors)
+        strict_markers = (
+            "/anthropic",
+            "moonshot.cn",
+            "kimi.com",
+            "minimax.cn",
+            "minimaxi.com",
+            "stepfun.com",
+            "xiaomimimo.com",
+        )
+        return any(m in url_low for m in strict_markers)
 
     @staticmethod
     def _parse_usage_with_flags(raw_usage: dict[str, Any] | None) -> tuple[LLMUsage, bool, bool]:
@@ -535,16 +647,28 @@ class LLMRouter:
         lcall_id = logical_call_id or f"lcall_{uuid4().hex[:12]}"
 
         # Construct payload preserving exact message and tool list order for Prefix Caching
+        outgoing_messages = (
+            coalesce_adjacent_user_messages(messages)
+            if self._should_coalesce_user_roles(base_url, model_name)
+            else messages
+        )
+        send_effort_mode = getattr(self.settings.llm, "send_reasoning_effort", "auto")
+        should_send_effort = bool(effort) and (
+            send_effort_mode == "always"
+            or (send_effort_mode == "auto" and supports_reasoning_effort(base_url, model_name))
+        )
+        effective_effort = effort if should_send_effort else None
+
         payload: dict[str, Any] = {
             "model": model_name,
-            "messages": messages,
+            "messages": outgoing_messages,
             "temperature": temperature,
         }
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
-        if effort:
-            payload["reasoning_effort"] = effort
+        if effective_effort:
+            payload["reasoning_effort"] = effective_effort
 
         url = f"{base_url}/chat/completions"
         headers = {
@@ -698,9 +822,8 @@ class LLMRouter:
         team_limit_max_attempts = max(max_attempts, 5)
         retried_413 = False
         attempt = 0
-        client = self._build_client(self.settings.llm.request_timeout_sec)
-        try:
-            while attempt < team_limit_max_attempts:
+        client = self._get_or_create_client(self.settings.llm.request_timeout_sec)
+        while attempt < team_limit_max_attempts:
                 res_id = f"{lcall_id}:a{attempt + 1}"
                 if active_budget is not None:
                     allowed, res_reason, _ = await active_budget.reserve_call_budget(
@@ -874,7 +997,7 @@ class LLMRouter:
                         raw_assistant_message=assistant_msg,
                         attempts=attempt + 1,
                         latency_ms=round((time.monotonic() - call_t0) * 1000.0, 2),
-                        reasoning_effort_sent=effort,
+                        reasoning_effort_sent=effective_effort,
                         input_known=usage.input_known,
                         output_known=usage.output_known,
                         usage_known=usage_known,
@@ -901,8 +1024,9 @@ class LLMRouter:
                         att_t0=att_t0,
                         status="timeout",
                     )
+                    self._evict_pooled_client(client)
                     await client.aclose()
-                    client = self._build_client(self.settings.llm.request_timeout_sec)
+                    client = self._get_or_create_client(self.settings.llm.request_timeout_sec)
                     attempt += 1
                     if attempt >= max_attempts:
                         break
@@ -935,8 +1059,9 @@ class LLMRouter:
                         att_t0=att_t0,
                         status="network_error",
                     )
+                    self._evict_pooled_client(client)
                     await client.aclose()
-                    client = self._build_client(self.settings.llm.request_timeout_sec)
+                    client = self._get_or_create_client(self.settings.llm.request_timeout_sec)
                     attempt += 1
                     if attempt >= max_attempts:
                         break
@@ -945,8 +1070,6 @@ class LLMRouter:
                 finally:
                     if active_budget is not None:
                         active_budget.release_call_budget(res_id)
-        finally:
-            await client.aclose()
 
         raise LLMRouterError(
             f"LLMRouter request failed after {attempt} attempts ({last_category}): {last_exc}",

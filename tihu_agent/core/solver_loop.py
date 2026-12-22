@@ -13,6 +13,7 @@ import secrets
 import time
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field
 
@@ -70,6 +71,36 @@ from tihu_agent.utils.logger import TraceLogger
 from tihu_agent.workers.subagent import IntentObservation, IntentTicket, IntentWorker
 
 CloseKind = Literal["ttl_renewal", "slice_yield", "final_close", "no_tool_stop"]
+
+
+def _extract_host_port(url: str | None) -> str | None:
+    """Extract normalized `host:port` (or `host`) from a target URL for TargetHealth isolation."""
+    raw = str(url or "").strip()
+    if not raw:
+        return None
+    candidate = raw if "://" in raw else f"http://{raw}"
+    try:
+        parsed = urlparse(candidate)
+    except Exception:
+        return None
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return None
+    if parsed.port is not None:
+        return f"{host}:{parsed.port}"
+    return host
+
+
+def _append_user_message_folding(messages: list[dict[str, Any]], text: str) -> None:
+    """Append a user message, folding into an adjacent trailing user turn without touching messages[:2]."""
+    if (
+        len(messages) > 2
+        and messages[-1].get("role") == "user"
+        and isinstance(messages[-1].get("content"), str)
+    ):
+        messages[-1]["content"] = f"{messages[-1]['content']}\n\n{text}"
+    else:
+        messages.append({"role": "user", "content": text})
 
 _RECENT_OUTPUT_EXCLUDED_TOOLS: frozenset[str] = frozenset(
     ("search_docs", "update_blackboard", "query_ledger", "read_context", "submit_flag")
@@ -876,23 +907,45 @@ class SolverLoop:
                 cid = _get_active_challenge_id() or "__global__"
                 return get_target_health_monitor(cid)
 
+            @staticmethod
+            def _supports_host_port(fn: Any) -> bool:
+                try:
+                    return "host_port" in inspect.signature(fn).parameters
+                except Exception:
+                    return False
+
             def record_outcome(
                 self,
                 *,
                 ok: bool,
                 status_code: int | None = None,
                 error: str | None = None,
+                host_port: str | None = None,
             ) -> Any:
-                return self._monitor().record_outcome(ok=ok, status_code=status_code, error=error)
+                fn = self._monitor().record_outcome
+                if host_port is not None and self._supports_host_port(fn):
+                    return fn(ok=ok, status_code=status_code, error=error, host_port=host_port)
+                return fn(ok=ok, status_code=status_code, error=error)
 
-            def is_degraded(self) -> bool:
-                return bool(self._monitor().is_degraded())
+            def is_degraded(self, host_port: str | None = None) -> bool:
+                fn = self._monitor().is_degraded
+                if host_port is not None and self._supports_host_port(fn):
+                    return bool(fn(host_port=host_port))
+                return bool(fn())
 
-            def backoff_sec(self) -> float:
-                return float(self._monitor().backoff_sec())
+            def backoff_sec(self, host_port: str | None = None) -> float:
+                fn = self._monitor().backoff_sec
+                if host_port is not None and self._supports_host_port(fn):
+                    return float(fn(host_port=host_port))
+                return float(fn())
 
-            def allowed_subagent_concurrency(self, default_max: int = 1) -> int:
-                return int(self._monitor().allowed_subagent_concurrency(default_max))
+            def allowed_subagent_concurrency(
+                self, default_max: int = 1, host_port: str | None = None
+            ) -> int:
+                fn = self._monitor().allowed_subagent_concurrency
+                if host_port is not None and self._supports_host_port(fn):
+                    return int(fn(default_max, host_port=host_port))
+                return int(fn(default_max))
 
             def failure_rate(self) -> float:
                 return float(self._monitor().failure_rate())
@@ -2073,6 +2126,7 @@ class SolverLoop:
         schedule_mode: Literal["multi_slot_coverage", "single_challenge_stream"] | None = None,
         on_lifecycle_event: Callable[[str, bool], None] | None = None,
         on_category_refined: Callable[[str, str], None] | None = None,
+        solved_challenges_count: int | None = None,
     ) -> SolveOutcome:
         """Run or resume solving a single challenge via Cairn DAG or legacy ReAct."""
         loaded: ChallengeCheckpoint | None = self.checkpoints.load_challenge_state(
@@ -2152,6 +2206,7 @@ class SolverLoop:
 
         started_now = False
         started_instance: ChallengeInstance | None = None
+        stale_pivots_marked: list[Any] = []
         if not state.instance_started:
             instance: ChallengeInstance = await self.adapter.start_challenge(challenge.challenge_id)
             started_instance = instance
@@ -2164,6 +2219,16 @@ class SolverLoop:
                 data={"target_url": instance.target_url or challenge.target_url},
             )
             new_url = instance.target_url or challenge.target_url
+            primary_hp = _extract_host_port(new_url)
+            if primary_hp:
+                th_mon = get_target_health_monitor(challenge.challenge_id)
+                if hasattr(th_mon, "set_primary_host_port") and callable(
+                    getattr(th_mon, "set_primary_host_port")
+                ):
+                    try:
+                        th_mon.set_primary_host_port(primary_hp)
+                    except Exception:
+                        pass
             old_urls = [u for u in [*state.known_target_urls, state.previous_target_url] if u]
             if new_url and old_urls:
                 rewrites = state.blackboard.retarget_endpoint(old_urls, new_url)
@@ -2226,6 +2291,31 @@ class SolverLoop:
                             "target_url": new_url,
                         },
                     )
+                if hasattr(state.blackboard, "mark_rfc1918_pivots_stale") and callable(
+                    getattr(state.blackboard, "mark_rfc1918_pivots_stale")
+                ):
+                    try:
+                        marked = state.blackboard.mark_rfc1918_pivots_stale(
+                            new_generation=state.instance_generation,
+                            current_entry_url=new_url,
+                            step=state.global_step,
+                        )
+                        if isinstance(marked, list):
+                            stale_pivots_marked = marked
+                        elif marked:
+                            stale_pivots_marked = [marked]
+                        if stale_pivots_marked:
+                            self.logger.log_event(
+                                "rfc1918_pivots_marked_stale",
+                                challenge_id=challenge.challenge_id,
+                                data={
+                                    "generation": state.instance_generation,
+                                    "count": len(stale_pivots_marked),
+                                    "target_url": new_url,
+                                },
+                            )
+                    except Exception:
+                        stale_pivots_marked = []
             elif hasattr(state.blackboard, "instance_generation") and not state.blackboard.auth_sessions:
                 try:
                     state.blackboard.instance_generation = state.instance_generation
@@ -2293,6 +2383,8 @@ class SolverLoop:
                         on_lifecycle_event=on_lifecycle_event,
                         scope_key=scope_key,
                         ctx=task_ctx,
+                        solved_challenges_count=solved_challenges_count,
+                        stale_pivots_marked=stale_pivots_marked,
                     )
                 elif self.settings.budget.solver_mode == "cairn":
                     outcome = await self._solve_cairn_in_scope(
@@ -2315,6 +2407,7 @@ class SolverLoop:
                         on_lifecycle_event=on_lifecycle_event,
                         scope_key=scope_key,
                         ctx=task_ctx,
+                        solved_challenges_count=solved_challenges_count,
                     )
                 else:
                     outcome = await self._solve_react_in_scope(
@@ -2325,6 +2418,7 @@ class SolverLoop:
                         global_step_limit=global_step_limit,
                         scope_key=scope_key,
                         ctx=task_ctx,
+                        solved_challenges_count=solved_challenges_count,
                     )
                 outcome.started_confirmed = started_now
                 outcome.close_confirmed = None if state.instance_started else (not state.instance_close_unknown)
@@ -2454,9 +2548,23 @@ class SolverLoop:
         state: ChallengeCheckpoint,
         challenge_id: str,
     ) -> str | None:
-        """Safely poll optional finals human guidance and persist into locked Blackboard footer."""
+        """Safely poll optional finals human guidance (draining full queue when supported)."""
+        raw_items: list[str] = []
         try:
-            msg = await self.adapter.poll_injected_message()
+            poll_multi = getattr(self.adapter, "poll_injected_messages", None)
+            if callable(poll_multi):
+                msgs = await poll_multi()
+                if isinstance(msgs, (list, tuple)):
+                    raw_items = [str(m or "").strip() for m in msgs if str(m or "").strip()]
+                elif msgs:
+                    s = str(msgs).strip()
+                    if s:
+                        raw_items = [s]
+            else:
+                msg = await self.adapter.poll_injected_message()
+                clean_single = str(msg or "").strip()
+                if clean_single:
+                    raw_items = [clean_single]
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -2466,20 +2574,20 @@ class SolverLoop:
                 data={"error": f"{type(exc).__name__}: {str(exc)[:180]}"},
             )
             return None
-        clean = str(msg or "").strip()
-        if not clean:
+        if not raw_items:
             return None
-        if clean not in state.pending_injected_messages:
-            state.pending_injected_messages.append(clean)
-        guidance_tag = f"[Human Guidance] {clean}"
-        if guidance_tag not in state.blackboard.unlocked_hints:
-            state.blackboard.unlocked_hints.append(guidance_tag)
-        self.logger.log_event(
-            "human_guidance_injected",
-            challenge_id=challenge_id,
-            data={"preview": clean[:160], "step": state.global_step},
-        )
-        return clean
+        for clean in raw_items:
+            if clean not in state.pending_injected_messages:
+                state.pending_injected_messages.append(clean)
+            guidance_tag = f"[Human Guidance] {clean}"
+            if guidance_tag not in state.blackboard.unlocked_hints:
+                state.blackboard.unlocked_hints.append(guidance_tag)
+            self.logger.log_event(
+                "human_guidance_injected",
+                challenge_id=challenge_id,
+                data={"preview": clean[:160], "step": state.global_step},
+            )
+        return "\n---\n".join(raw_items)
 
     @staticmethod
     def _classify_target_reachability(tool_name: str, result: ToolResult) -> Literal["reachable", "unreachable", "neutral"]:
@@ -2741,6 +2849,7 @@ class SolverLoop:
         macro_stage: str = "revisit",
         pro_approved: bool | None = None,
         schedule_mode: Literal["multi_slot_coverage", "single_challenge_stream"] | None = None,
+        solved_challenges_count: int | None = None,
     ) -> tuple[bool, Any | None]:
         """Strict P0-01 ordered HintChestPolicy gate supporting wallet points, score penalty & stream mode."""
         if self.settings.hint_mode == "disabled":
@@ -2776,16 +2885,22 @@ class SolverLoop:
         async def _approver(_ch: ChallengeSpec, _st: Any, _hi: Any) -> bool:
             return True if pro_approved is None else bool(pro_approved)
 
-        decision = await self.hint_policy.evaluate(
-            challenge=challenge,
-            stats=cstats,
-            hint_info=hint_info,
-            available_points=balance,
-            phase=phase,
-            macro_stage=macro_stage,
-            pro_approver=_approver if pro_approved is not None else None,
-            schedule_mode=effective_schedule,
-        )
+        eval_kwargs: dict[str, Any] = {
+            "challenge": challenge,
+            "stats": cstats,
+            "hint_info": hint_info,
+            "available_points": balance,
+            "phase": phase,
+            "macro_stage": macro_stage,
+            "pro_approver": _approver if pro_approved is not None else None,
+            "schedule_mode": effective_schedule,
+        }
+        if (
+            solved_challenges_count is not None
+            and "solved_challenges_count" in inspect.signature(self.hint_policy.evaluate).parameters
+        ):
+            eval_kwargs["solved_challenges_count"] = solved_challenges_count
+        decision = await self.hint_policy.evaluate(**eval_kwargs)
         return decision.should_unlock, {"hint_info": hint_info, "decision": decision, "balance": balance}
 
     _FLAG_CANDIDATE_RE = re.compile(
@@ -2895,6 +3010,8 @@ class SolverLoop:
                 raise
             except LLMRouterError as exc:
                 last_reason = f"pro_router_error:{exc.error_category}"
+                if exc.error_category in ("timeout", "http_5xx"):
+                    break
             except Exception as exc:
                 last_reason = f"pro_exception:{type(exc).__name__}"
 
@@ -3442,7 +3559,7 @@ class SolverLoop:
 
             if not resp.tool_calls:
                 if injected_msg:
-                    messages.append({"role": "user", "content": f"[Human Guidance]: {injected_msg}"})
+                    _append_user_message_folding(messages, f"[Human Guidance]: {injected_msg}")
                 self.budget.record_step(
                     challenge.challenge_id,
                     made_progress=ctx.blackboard_progressed,
@@ -4006,6 +4123,8 @@ class SolverLoop:
         on_lifecycle_event: Callable[[str, bool], None] | None = None,
         scope_key: str,
         ctx: _SolverRuntimeContext,
+        solved_challenges_count: int | None = None,
+        stale_pivots_marked: list[Any] | None = None,
     ) -> SolveOutcome:
         """v0.8.2 Single-Session Continuous ReAct Mode (Flash main + on-demand Subagent, Supervisor & Pro Takeover)."""
         effective_schedule_mode = schedule_mode or self.settings.budget.schedule_mode
@@ -4120,13 +4239,34 @@ class SolverLoop:
                     state="candidate",
                 )
             if len(state.messages) > 3:
+                _pause_thr = _resolve_context_thresholds(self.settings, "fast")
+                if estimate_messages_tokens(state.messages) >= _pause_thr["archive_max_tokens"]:
+                    _pause_scope = f"{challenge.challenge_id}::gen={state.instance_generation}::continuous"
+                    state.messages[:], _pause_arch_id = archive_overflow_messages(
+                        state.messages,
+                        logs_dir=self.settings.logs_dir,
+                        scope_key=_pause_scope,
+                        challenge_id=challenge.challenge_id,
+                        max_est_tokens=_pause_thr["archive_max_tokens"],
+                        low_watermark_tokens=_pause_thr["low_watermark_tokens"],
+                        keep_recent_turns=_pause_thr["keep_recent_turns"],
+                    )
+                    if _pause_arch_id is not None:
+                        state.last_prompt_tokens = estimate_messages_tokens(state.messages)
+                _will_preserve_history = (
+                    (status == "step_slice_done" or close_kind == "ttl_renewal")
+                    and len(state.messages) >= 3
+                    and state.messages[0].get("content") == self.system_prompt
+                    and _ends_with_complete_turn(state.messages)
+                    and estimate_messages_tokens(state.messages) < _pause_thr["archive_max_tokens"]
+                )
                 slice_report = await self.handoff_mgr.create_handoff(
                     epoch=state.chap_epoch,
                     reason=f"continuous_pause:{reason_msg[:60]}",
                     blackboard=state.blackboard,
                     recent_messages=state.messages,
                     current_step=state.global_step,
-                    llm_router=None,
+                    llm_router=None if _will_preserve_history else self.llm_router,
                     from_seq=state.handoff_covered_step,
                     through_seq=state.global_step,
                     scope_key=scope_key,
@@ -4134,10 +4274,25 @@ class SolverLoop:
                 )
                 state.current_handoff_summary = slice_report.summary_text
                 state.handoff_covered_step = state.global_step
-            reset_msgs = (status != "step_slice_done") and (close_kind != "ttl_renewal")
-            await self._release_instance(
-                state, reset_messages=reset_msgs, on_lifecycle_event=on_lifecycle_event
+            is_stream_non_terminal = (
+                effective_schedule_mode == "single_challenge_stream"
+                and (
+                    status == "step_slice_done"
+                    or close_kind in ("slice_yield", "no_tool_stop", "ttl_renewal")
+                )
+                and reason_msg not in ("platform_challenge_expired",)
             )
+            if is_stream_non_terminal:
+                self.logger.log_event(
+                    "stream_defer_close_challenge",
+                    challenge_id=challenge.challenge_id,
+                    data={"status": status, "close_kind": close_kind, "reason": reason_msg[:160]},
+                )
+            else:
+                reset_msgs = (status != "step_slice_done") and (close_kind != "ttl_renewal")
+                await self._release_instance(
+                    state, reset_messages=reset_msgs, on_lifecycle_event=on_lifecycle_event
+                )
             self._save_checkpoint(state)
             return SolveOutcome(
                 challenge_id=challenge.challenge_id,
@@ -4275,6 +4430,21 @@ class SolverLoop:
 
         # Build or resume ONE continuous long-context conversation preserving messages[:2] byte-for-byte (P0-4)
         entry_thresholds = _resolve_context_thresholds(self.settings, "fast")
+        if (
+            len(state.messages) > 3
+            and estimate_messages_tokens(state.messages) >= entry_thresholds["archive_max_tokens"]
+        ):
+            state.messages[:], _entry_arch_id = archive_overflow_messages(
+                state.messages,
+                logs_dir=self.settings.logs_dir,
+                scope_key=f"{chal_scope}::continuous_resume",
+                challenge_id=challenge.challenge_id,
+                max_est_tokens=entry_thresholds["archive_max_tokens"],
+                low_watermark_tokens=entry_thresholds["low_watermark_tokens"],
+                keep_recent_turns=entry_thresholds["keep_recent_turns"],
+            )
+            if _entry_arch_id is not None:
+                state.last_prompt_tokens = estimate_messages_tokens(state.messages)
         has_valid_prefix = (
             len(state.messages) >= 2 and state.messages[0].get("content") == self.system_prompt
         )
@@ -4291,6 +4461,14 @@ class SolverLoop:
             c_cur_r = _bb_effective_correct_flags(state.blackboard)
             t_cur_r = _bb_effective_total_flags(state.blackboard, challenge.total_flags)
             r_cur_r = _bb_remaining_flags(state.blackboard, challenge.total_flags)
+            pivot_note_r = ""
+            if state.instance_generation > 1 and stale_pivots_marked:
+                pivot_note_r = (
+                    f"\n- 内网跳板提醒: 检测到 {len(stale_pivots_marked)} 条 RFC1918 内网线索已标记 `[需重探]`；"
+                    "请先核验内网主机存活性与代理隧道，并清理残留后台轮询任务；已获取的 `found_credentials` 仍然有效。"
+                )
+            elif state.instance_generation > 1 and getattr(state.blackboard, "found_credentials", None):
+                pivot_note_r = "\n- 凭据提醒: 已获取的 `found_credentials` 仍然有效，可优先复用。"
             state.messages.append(
                 {
                     "role": "user",
@@ -4301,6 +4479,7 @@ class SolverLoop:
                         f"- 当前权威 Flag 进度: {c_cur_r}/{t_cur_r} (仍缺 {r_cur_r})\n"
                         f"- 说明: 原容器已轮换/释放，新容器 /tmp 与内存会话已重置；"
                         f"请使用上述最新地址与连接信息，优先复用持久化脚本目录 (`{scripts_dir_path}`) 已沉淀脚本继续推进。"
+                        f"{pivot_note_r}"
                     ),
                 }
             )
@@ -4583,6 +4762,25 @@ class SolverLoop:
                 round_deadline=round_deadline,
             )
             if expired_now:
+                try:
+                    solved_exp, guard_msg_exp = await asyncio.wait_for(
+                        self._run_pre_close_pending_flag_guard(
+                            challenge=challenge,
+                            state=state,
+                            recent_outputs=recent_tool_outputs,
+                            global_step_limit=global_step_limit,
+                            source_tag="continuous_expiry_guard",
+                        ),
+                        timeout=4.0,
+                    )
+                    if solved_exp:
+                        return await _finish_solved(guard_msg_exp)
+                except Exception as exc_exp:
+                    self.logger.log_event(
+                        "pre_close_flag_guard_expiry_warn",
+                        challenge_id=challenge.challenge_id,
+                        data={"error": f"{type(exc_exp).__name__}: {str(exc_exp)[:160]}"},
+                    )
                 self._save_checkpoint(state)
                 return await _finish_unsolved(
                     "step_slice_done",
@@ -4754,8 +4952,8 @@ class SolverLoop:
                 state=state, challenge_id=challenge.challenge_id
             )
             if pre_injected_msg:
-                state.messages.append(
-                    {"role": "user", "content": f"[Human Guidance]: {pre_injected_msg}"}
+                _append_user_message_folding(
+                    state.messages, f"[Human Guidance]: {pre_injected_msg}"
                 )
 
             # 4.6 A4 Dynamic in-game Hint Chest evaluation in continuous mode (0-HTTP when HINT_MODE=disabled)
@@ -4774,6 +4972,7 @@ class SolverLoop:
                         phase=phase,
                         macro_stage=macro_stage,
                         schedule_mode=effective_schedule_mode,
+                        solved_challenges_count=solved_challenges_count,
                     )
                 except asyncio.CancelledError:
                     raise
@@ -4863,8 +5062,8 @@ class SolverLoop:
 
             if not resp.tool_calls:
                 if injected_msg:
-                    state.messages.append(
-                        {"role": "user", "content": f"[Human Guidance]: {injected_msg}"}
+                    _append_user_message_folding(
+                        state.messages, f"[Human Guidance]: {injected_msg}"
                     )
                 # P0-6: NEVER append model plain-text resp.content into recent_tool_outputs
                 self.budget.record_step(
@@ -4883,8 +5082,9 @@ class SolverLoop:
                 if solved_guard:
                     return await _finish_solved(guard_msg)
 
-                # P0-4: Cap early-stop no-tool nudges to max 3 to prevent low-step no-tool loops
-                if early_stop_nudge_count < 3 and self._should_intercept_early_stop(
+                # P0-4 / N-6③: Share a SINGLE combined nudge cap (<= 3) across early-stop & no-tool nudges
+                total_no_tool_nudges = early_stop_nudge_count + no_tool_nudge_count
+                if total_no_tool_nudges < 3 and self._should_intercept_early_stop(
                     challenge=challenge,
                     state=state,
                     eff_step_cap=eff_step_cap,
@@ -4893,7 +5093,6 @@ class SolverLoop:
                 ):
                     stagnant_steps_in_slice += 1
                     early_stop_nudge_count += 1
-                    no_tool_nudge_count += 1
                     state.messages.append(
                         {
                             "role": "user",
@@ -4906,9 +5105,9 @@ class SolverLoop:
                     self._save_checkpoint(state)
                     continue
 
-                # P0-4: Enable bounded no_tool_nudge_count (< 3) across ALL schedule_modes (including multi_slot_coverage)
-                if no_tool_nudge_count < 3:
+                if (early_stop_nudge_count + no_tool_nudge_count) < 3:
                     no_tool_nudge_count += 1
+                    total_nudges_disp = early_stop_nudge_count + no_tool_nudge_count
                     stagnant_steps_in_slice += 1
                     mode_tag = (
                         "[单题流式继续深挖]"
@@ -4919,7 +5118,7 @@ class SolverLoop:
                         {
                             "role": "user",
                             "content": (
-                                f"{mode_tag} 禁止提前无工具停止（第 {no_tool_nudge_count}/3 次提醒），"
+                                f"{mode_tag} 禁止提前无工具停止（第 {total_nudges_disp}/3 次提醒），"
                                 "请重新审视黑板线索并换路调用工具继续推进。"
                             ),
                         }
@@ -5285,6 +5484,7 @@ class SolverLoop:
                             if tk_prog_sc:
                                 self._save_checkpoint(state)
                                 continue
+                        self._save_checkpoint(state)
                     else:
                         supervisor_consecutive_failures += 1
                 except asyncio.CancelledError:
@@ -5297,7 +5497,8 @@ class SolverLoop:
                         data={"error": f"{type(exc).__name__}: {str(exc)[:180]}"},
                     )
 
-            self._save_checkpoint(state)
+            if (steps_executed % 3 == 0) or made_progress or flags_grew:
+                self._save_checkpoint(state)
 
     async def _solve_cairn_in_scope(
         self,
@@ -5321,6 +5522,7 @@ class SolverLoop:
         on_lifecycle_event: Callable[[str, bool], None] | None = None,
         scope_key: str,
         ctx: _SolverRuntimeContext,
+        solved_challenges_count: int | None = None,
     ) -> SolveOutcome:
         """Cairn v0.4.1 macro DAG: Bootstrap -> Reason -> Explore (parallel|deep_single) -> Conclude."""
         effective_schedule_mode = schedule_mode or self.settings.budget.schedule_mode
@@ -5673,6 +5875,49 @@ class SolverLoop:
                 round_deadline=round_deadline,
             )
             if expired_cairn:
+                try:
+                    solved_exp_c, guard_msg_exp_c = await asyncio.wait_for(
+                        self._run_pre_close_pending_flag_guard(
+                            challenge=challenge,
+                            state=state,
+                            recent_outputs=cairn_recent_outputs,
+                            global_step_limit=global_step_limit,
+                            source_tag="cairn_expiry_guard",
+                        ),
+                        timeout=4.0,
+                    )
+                    if solved_exp_c:
+                        state.solved = True
+                        await self._release_instance(
+                            state, reset_messages=False, on_lifecycle_event=on_lifecycle_event
+                        )
+                        self._save_checkpoint(state)
+                        self.logger.log_event(
+                            "challenge_solved",
+                            challenge_id=challenge.challenge_id,
+                            data={
+                                "global_step": state.global_step,
+                                "cairn_round": state.cairn_round,
+                                "pre_close_guard": True,
+                                "expiry_guard": True,
+                                "flags_collected": state.blackboard.discovered_flags,
+                            },
+                        )
+                        return SolveOutcome(
+                            challenge_id=challenge.challenge_id,
+                            solved=True,
+                            status="solved",
+                            steps_executed=steps_executed_ref[0],
+                            chap_epochs=state.chap_epoch,
+                            reason=guard_msg_exp_c,
+                            blackboard=state.blackboard,
+                        )
+                except Exception as exc_exp_c:
+                    self.logger.log_event(
+                        "pre_close_flag_guard_expiry_warn",
+                        challenge_id=challenge.challenge_id,
+                        data={"error": f"{type(exc_exp_c).__name__}: {str(exc_exp_c)[:160]}"},
+                    )
                 self._save_checkpoint(state)
                 return await _close_or_solve_cairn(
                     "step_slice_done",
@@ -5841,6 +6086,7 @@ class SolverLoop:
                 phase=phase,
                 macro_stage=macro_stage,
                 schedule_mode=effective_schedule_mode,
+                solved_challenges_count=solved_challenges_count,
             )
             cstats = self.budget.get_challenge_stats(challenge.challenge_id)
             step_cap = eff_step_cap
@@ -6016,6 +6262,7 @@ class SolverLoop:
                     macro_stage=macro_stage,
                     pro_approved=True,
                     schedule_mode=effective_schedule_mode,
+                    solved_challenges_count=solved_challenges_count,
                 )
                 if approved:
                     try:
@@ -6832,6 +7079,7 @@ class SolverLoop:
         global_step_limit: int | None,
         scope_key: str,
         ctx: _SolverRuntimeContext,
+        solved_challenges_count: int | None = None,
     ) -> SolveOutcome:
         challenge = self._bind_tools_in_scope(challenge, state)
 
@@ -7040,13 +7288,20 @@ class SolverLoop:
                     and not (self.settings.hint_mode == "extreme_fallback" and phase != "endgame")
                 ):
                     hint_info = await self.adapter.get_hint_info(challenge.challenge_id)
-                    decision = await self.hint_policy.evaluate(
-                        challenge=challenge,
-                        stats=cstats,
-                        hint_info=hint_info,
-                        available_points=balance,
-                        phase=phase,
-                    )
+                    eval_kwargs_r: dict[str, Any] = {
+                        "challenge": challenge,
+                        "stats": cstats,
+                        "hint_info": hint_info,
+                        "available_points": balance,
+                        "phase": phase,
+                    }
+                    if (
+                        solved_challenges_count is not None
+                        and "solved_challenges_count"
+                        in inspect.signature(self.hint_policy.evaluate).parameters
+                    ):
+                        eval_kwargs_r["solved_challenges_count"] = solved_challenges_count
+                    decision = await self.hint_policy.evaluate(**eval_kwargs_r)
                     self.logger.log_event(
                         "hint_decision",
                         challenge_id=challenge.challenge_id,
