@@ -125,6 +125,7 @@ class TestAliyunWaitWindowEvolution(unittest.IsolatedAsyncioTestCase):
             bb.add_fact(
                 "Confirmed parameter reflection in report export endpoint",
                 evidence="HTTP 200 deterministic reflection",
+                evidence_refs=["http_client:step1"],
                 step=1,
             )
             spec = ChallengeSpec(

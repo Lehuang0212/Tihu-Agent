@@ -382,11 +382,12 @@ class TestRun64325ReviewFixes(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(empty_res.ok)
             self.assertEqual(empty_res.status, "inconclusive")
 
-            # Max-steps exhaustion must not return ok=True
+            # R-4: Max-steps exhaustion with empty wrapup LLM synthesizes deterministic fallback summary
             mode = "loop_forever"
             max_res = await worker.run_task(task="loop", challenge_id="c1", max_steps=2)
-            self.assertFalse(max_res.ok)
-            self.assertEqual(max_res.status, "inconclusive")
+            self.assertTrue(max_res.ok)
+            self.assertEqual(max_res.status, "completed_wrapup")
+            self.assertTrue(bool(max_res.conclusion.strip()))
 
             # Deadline exceeded must return timeout
             to_res = await worker.run_task(task="deadline", challenge_id="c1", timeout_sec=0.5)
@@ -446,7 +447,11 @@ class TestRun64325ReviewFixes(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([c.challenge_id for c in matched], ["cjk-01"])
 
             bb = Blackboard(challenge_id="redact-01")
-            bb.add_fact("Leaked flag{super_secret_val} from http://10.0.100.5:8080/admin with eyJhbGciOiJIUzI1NiJ9.abcdef.1234", step=1)
+            bb.add_fact(
+                "Leaked flag{super_secret_val} from http://10.0.100.5:8080/admin with eyJhbGciOiJIUzI1NiJ9.abcdef.1234",
+                evidence_refs=["http_client:step1"],
+                step=1,
+            )
             card = await evo.distill_experience(challenge=cjk_query, blackboard=bb, solved=True)
             joined = " ".join(card.effective_tactics)
             self.assertNotIn("flag{super_secret_val}", joined)

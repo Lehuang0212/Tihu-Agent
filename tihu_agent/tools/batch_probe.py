@@ -6,7 +6,7 @@ import asyncio
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import parse_qsl, quote, urlsplit
 from uuid import uuid4
 
@@ -22,6 +22,12 @@ from tihu_agent.tools.base import (
     resolve_scoped_url,
     truncate_output,
 )
+from tihu_agent.tools.bash_tool import (
+    CROSS_CHALLENGE_IP_BLOCKED_SUMMARY,
+    CROSS_CHALLENGE_IP_ERROR,
+)
+
+_LOOPBACK_HOSTS_EXCLUDE = frozenset({"127.0.0.1", "0.0.0.0", "::1", "localhost"})
 
 if TYPE_CHECKING:
     from tihu_agent.tools.http_tool import HttpTool
@@ -152,12 +158,42 @@ class BatchProbeTool(BaseTool):
         self._scoped_base_urls: dict[str, str] = {}
         # Optional TargetHealthMonitor binding (duck typing; unset = behaviour unchanged).
         self._target_health: Any = None
+        self._peer_blocked_ips_getter: Callable[[], set[str]] | None = None
         self._throttle_until: float = 0.0
         self._next_fuzz_concurrency: int | None = None
 
     def bind_target_health(self, monitor: Any | None) -> None:
         """Optionally mount a TargetHealthMonitor-like object (hasattr duck typing)."""
         self._target_health = monitor
+
+    def bind_peer_blocked_ips_getter(self, getter: Callable[[], set[str]] | None) -> None:
+        """Optionally bind a getter returning peer challenge container IPs to hard-block."""
+        self._peer_blocked_ips_getter = getter
+
+    def _is_peer_blocked_url(self, url: str) -> bool:
+        getter = self._peer_blocked_ips_getter
+        if getter is None:
+            return False
+        try:
+            raw = getter()
+        except Exception:
+            return False
+        if not raw:
+            return False
+        blocked = {
+            str(ip or "").strip().lower().strip("[]")
+            for ip in raw
+            if str(ip or "").strip()
+        } - _LOOPBACK_HOSTS_EXCLUDE
+        if not blocked:
+            return False
+        try:
+            host = (urlsplit(url).hostname or "").strip().lower().strip("[]")
+        except ValueError:
+            return False
+        if not host or host in _LOOPBACK_HOSTS_EXCLUDE:
+            return False
+        return host in blocked
 
     def _record_target_health(
         self,
@@ -290,6 +326,12 @@ class BatchProbeTool(BaseTool):
         url = resolve_scoped_url(str(kwargs.get("url", "")).strip(), self._get_default_base_url())
         if not url or not url.startswith(("http://", "https://")):
             return ToolResult(ok=False, summary=f"Invalid HTTP/HTTPS url: {url}", error="invalid_url")
+        if self._is_peer_blocked_url(url):
+            return ToolResult(
+                ok=False,
+                summary=CROSS_CHALLENGE_IP_BLOCKED_SUMMARY,
+                error=CROSS_CHALLENGE_IP_ERROR,
+            )
         if action not in ("fuzz_payloads", "race_burst"):
             return ToolResult(ok=False, summary=f"Unsupported action: {action}", error="invalid_action")
 

@@ -130,8 +130,8 @@ class TestEndToEndMock(unittest.IsolatedAsyncioTestCase):
                         }
                 else:
                     chal2_step += 1
-                    # Challenge 2 must receive distilled ExperienceCard from Challenge 1 AND multi-tag skills!
-                    if "web-cookie-01" in runtime_intro and "X-Admin-Token" in runtime_intro:
+                    # Challenge 2 must receive distilled ExperienceCard from Challenge 1 (with bare challenge_id stripped) AND multi-tag skills!
+                    if "X-Admin-Token" in runtime_intro and "web-cookie-01" not in runtime_intro:
                         chal2_saw_experience = True
                     if (
                         "Web Security Skill Checklist" in user_intro

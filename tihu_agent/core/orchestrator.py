@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import inspect
+import ipaddress
 import json
 import os
 import random
+import re
 import secrets
 import subprocess
 import time
@@ -15,6 +17,7 @@ import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import httpx
 from pydantic import BaseModel, Field
@@ -57,6 +60,67 @@ def _bb_effective_total_flags(bb: Any, fallback_total: int = 1) -> int:
     return base
 
 
+_LOOPBACK_IPS: frozenset[str] = frozenset({"127.0.0.1", "0.0.0.0", "::1"})
+_IPV4_LITERAL_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
+
+
+def _extract_ipv4_literals_from_item(item: Any) -> set[str]:
+    """Extract non-loopback IPv4 literals from URLs, strings, lists, tuples, or dicts."""
+    found: set[str] = set()
+    if item is None:
+        return found
+    if isinstance(item, dict):
+        for v in item.values():
+            found.update(_extract_ipv4_literals_from_item(v))
+        return found
+    if isinstance(item, (list, tuple, set, frozenset)):
+        for v in item:
+            found.update(_extract_ipv4_literals_from_item(v))
+        return found
+    text = str(item).strip()
+    if not text:
+        return found
+    candidates: list[str] = []
+    if "://" in text:
+        try:
+            host = urlparse(text).hostname
+            if host:
+                candidates.append(host)
+        except Exception:
+            pass
+    for m in _IPV4_LITERAL_RE.finditer(text):
+        candidates.append(m.group(1))
+    for cand in candidates:
+        if cand in _LOOPBACK_IPS:
+            continue
+        try:
+            ip = ipaddress.ip_address(cand)
+        except ValueError:
+            continue
+        if ip.version != 4:
+            continue
+        if ip.is_loopback or ip.is_unspecified or str(ip) in _LOOPBACK_IPS:
+            continue
+        found.add(str(ip))
+    return found
+
+
+def _bb_progress_snapshot(bb: Any, fallback_correct: int = 0) -> tuple[int, int, int, int]:
+    """Return (effective_correct_flags, total_evidence_refs, len(host_roles), len(found_credentials))."""
+    if bb is None:
+        return (max(0, int(fallback_correct or 0)), 0, 0, 0)
+    eff_flags = max(max(0, int(fallback_correct or 0)), _bb_effective_correct_flags(bb))
+    facts = getattr(bb, "verified_facts", None) or ()
+    total_ev_refs = 0
+    for f in facts:
+        refs = getattr(f, "evidence_refs", None)
+        if refs:
+            total_ev_refs += len(refs)
+    host_roles = getattr(bb, "host_roles", None) or ()
+    found_creds = getattr(bb, "found_credentials", None) or ()
+    return (eff_flags, total_ev_refs, len(host_roles), len(found_creds))
+
+
 class OrchestratorState(BaseModel):
     """Global competition state persisted across day boundaries and shutdowns."""
 
@@ -72,6 +136,7 @@ class OrchestratorState(BaseModel):
     revisit_cooldown_until_cycle: dict[str, int] = Field(default_factory=dict)
     revisit_cooldown_until_ts: dict[str, float] = Field(default_factory=dict)
     slice_count: dict[str, int] = Field(default_factory=dict)
+    recent_slice_progress: dict[str, list[bool]] = Field(default_factory=dict)
     last_progress_cycle: dict[str, int] = Field(default_factory=dict)
     challenge_categories: dict[str, str] = Field(default_factory=dict)
     circuit_revive_counts: dict[str, int] = Field(default_factory=dict)
@@ -109,6 +174,7 @@ class Orchestrator:
         self.adapter = adapter
         self.llm_router = llm_router
         self.tools = tools
+        self.active_container_ips: dict[str, set[str]] = {}
 
         self.checkpoints = CheckpointManager(settings.checkpoints_dir)
         self.logger = logger or TraceLogger(settings.logs_dir)
@@ -553,6 +619,38 @@ class Orchestrator:
             runnable.sort(key=lambda c: (-c.points, diff_rank.get(c.difficulty, 1)))
         return runnable
 
+    def register_container_ips(self, cid: str, urls_or_ips: Any) -> set[str]:
+        """Extract and register active non-loopback IPv4 literals owned by challenge `cid`."""
+        ips = _extract_ipv4_literals_from_item(urls_or_ips)
+        if not ips:
+            return set(self.active_container_ips.get(cid, set()))
+        cur = self.active_container_ips.setdefault(cid, set())
+        cur.update(ips)
+        return set(cur)
+
+    def unregister_container_ips(self, cid: str) -> None:
+        """Remove registered active container IPs for challenge `cid`."""
+        self.active_container_ips.pop(cid, None)
+
+    def get_peer_blocked_ips(self, cid: str) -> set[str]:
+        """Return IPs belonging to OTHER active challenges minus own IPs and loopbacks."""
+        own_ips = self.active_container_ips.get(cid, set())
+        blocked: set[str] = set()
+        for other_cid, ips in self.active_container_ips.items():
+            if other_cid == cid:
+                continue
+            blocked.update(ips)
+        blocked.difference_update(own_ips)
+        blocked.difference_update(_LOOPBACK_IPS)
+        return blocked
+
+    def _has_recent_partial_multi_progress(self, cid: str) -> bool:
+        """True if fewer than 2 slices recorded or any of the last 2 slices made progress."""
+        hist = self.state.recent_slice_progress.get(cid) or []
+        if len(hist) < 2:
+            return True
+        return any(hist[-2:])
+
     def _local_session_timeout_enabled(self) -> bool:
         fn = getattr(self.settings.budget, "local_session_timeout_enabled", None)
         if callable(fn):
@@ -623,7 +721,11 @@ class Orchestrator:
                 _bb_effective_correct_flags(bb_dur),
             )
             eff_total_d = _bb_effective_total_flags(bb_dur, challenge.total_flags)
-            is_partial_multi = eff_total_d > 1 and 0 < eff_correct_d < eff_total_d
+            is_partial_multi = (
+                eff_total_d > 1
+                and 0 < eff_correct_d < eff_total_d
+                and self._has_recent_partial_multi_progress(challenge.challenge_id)
+            )
         base_dur = max(5.0, float(escalate[min(revisit_idx, len(escalate) - 1)]))
         if is_partial_multi:
             partial_cap = (
@@ -723,6 +825,8 @@ class Orchestrator:
                 await asyncio.wait_for(self.adapter.close_challenge(task_id), timeout=5.0)
             except Exception:
                 pass
+            finally:
+                self.unregister_container_ips(task_id)
 
         await asyncio.gather(*(_close_one(tid) for tid in task_ids), return_exceptions=True)
 
@@ -979,6 +1083,33 @@ class Orchestrator:
                     if refined_cid == cid:
                         target.category = refined_cat  # type: ignore[assignment]
 
+            # R-1: Pre-register known IPv4 literals for this challenge & expose dynamic callbacks
+            initial_ip_sources: list[Any] = [target.target_url]
+            if isinstance(target.metadata, dict):
+                for meta_k in ("extra_targets", "service_urls", "connection_info"):
+                    if meta_k in target.metadata:
+                        initial_ip_sources.append(target.metadata[meta_k])
+            self.register_container_ips(cid, initial_ip_sources)
+
+            def _on_container_ips_change(ips: set[str], _cid: str = cid) -> None:
+                if ips:
+                    self.active_container_ips[_cid] = {
+                        ip for ip in _extract_ipv4_literals_from_item(ips)
+                    }
+                else:
+                    self.unregister_container_ips(_cid)
+
+            def _peer_blocked_ips_getter(_cid: str = cid) -> set[str]:
+                return self.get_peer_blocked_ips(_cid)
+
+            # R-5: Capture baseline progress snapshot before this slice
+            cp_before_slice = self.inspect_challenge_checkpoint(cid)
+            bb_before_slice = cp_before_slice.blackboard if cp_before_slice is not None else None
+            baseline_prog_snap = _bb_progress_snapshot(
+                bb_before_slice,
+                fallback_correct=int(getattr(target, "correct_flags", 0) or 0),
+            )
+
             try:
                 solve_kwargs: dict[str, Any] = {
                     "phase": slot_phase,
@@ -999,6 +1130,10 @@ class Orchestrator:
                     solve_kwargs["on_category_refined"] = _category_refined_cb
                 if "solved_challenges_count" in solver_params:
                     solve_kwargs["solved_challenges_count"] = len(self.state.solved_ids)
+                if "peer_blocked_ips_getter" in solver_params:
+                    solve_kwargs["peer_blocked_ips_getter"] = _peer_blocked_ips_getter
+                if "on_container_ips_change" in solver_params:
+                    solve_kwargs["on_container_ips_change"] = _on_container_ips_change
                 outcome = await self.solver.solve_challenge(target, **solve_kwargs)
             except PlatformAPIError as exc:
                 if exc.status_code == 404 and exc.code == "task_not_found":
@@ -1065,6 +1200,7 @@ class Orchestrator:
                         cov.last_close = datetime.now(timezone.utc).isoformat()
                     except Exception:
                         cov.close_confirmed = False
+                self.unregister_container_ips(cid)
                 async with state_lock:
                     if is_slot_409:
                         c_409 = self.state.slot_409_counts.get(cid, 0) + 1
@@ -1140,6 +1276,7 @@ class Orchestrator:
                         cov.last_close = datetime.now(timezone.utc).isoformat()
                     except Exception:
                         cov.close_confirmed = False
+                self.unregister_container_ips(cid)
                 async with state_lock:
                     if is_budget_limit_exc:
                         reason_str = str(exc) or "budget_limit"
@@ -1421,6 +1558,16 @@ class Orchestrator:
                     # v0.8.0: Revisit yield cooldown & fair slice rotation (eliminate close -> 1s self-restart)
                     self.state.slice_count[cid] = self.state.slice_count.get(cid, 0) + 1
                     self.state.last_closed_cycle[cid] = dispatch_seq
+                    after_prog_snap = _bb_progress_snapshot(
+                        outcome.blackboard,
+                        fallback_correct=int(getattr(target, "correct_flags", 0) or 0),
+                    )
+                    slice_had_progress = any(
+                        after_prog_snap[i] > baseline_prog_snap[i] for i in range(4)
+                    )
+                    hist_p = list(self.state.recent_slice_progress.get(cid) or [])
+                    hist_p.append(slice_had_progress)
+                    self.state.recent_slice_progress[cid] = hist_p[-4:]
                     if _bb_effective_correct_flags(outcome.blackboard) > 0 or outcome.blackboard.verified_only():
                         self.state.last_progress_cycle[cid] = dispatch_seq
                     now_ts = self._now_wall_ts()
@@ -1452,7 +1599,11 @@ class Orchestrator:
                             _bb_effective_correct_flags(outcome.blackboard),
                         )
                         eff_t_cd = _bb_effective_total_flags(outcome.blackboard, target.total_flags)
-                        is_partial_multi_cd = eff_t_cd > 1 and 0 < eff_c_cd < eff_t_cd
+                        is_partial_multi_cd = (
+                            eff_t_cd > 1
+                            and 0 < eff_c_cd < eff_t_cd
+                            and self._has_recent_partial_multi_progress(cid)
+                        )
                         if is_partial_multi_cd:
                             applied_cd = 1
                         else:
@@ -2231,6 +2382,7 @@ class Orchestrator:
                 await asyncio.gather(*active_tasks.keys(), return_exceptions=True)
                 active_tasks.clear()
                 active_cids.clear()
+            self.active_container_ips.clear()
             try:
                 await self._cleanup_owned_active_resources()
             except Exception:

@@ -1,11 +1,15 @@
-"""Read-only SQLite FTS5 + BM25 documentation, KB, and Experience search engine (v0.9.1)."""
+"""Read-only SQLite FTS5 + BM25 + optional offline vector documentation search engine (v1.0.0)."""
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
+import math
+import os
 import re
 import sqlite3
+import struct
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -414,7 +418,13 @@ _ADVISORY_GENERIC_NON_PRODUCT_TOKENS: frozenset[str] = frozenset(
 )
 _COMMUNITY_PREFIX = "[参考假设·须结合靶机实证] "
 _MAX_QUERY_CHARS = 512
+_RRF_K = 60.0
+_DEFAULT_VECTOR_MODEL = "intfloat/multilingual-e5-small"
+_VECTOR_DIM = 384
 _CACHE_LOCK = threading.RLock()
+_PREBUILT_CONN_CACHE: dict[tuple[str, int, int], tuple[sqlite3.Connection, threading.Lock]] = {}
+_EMBEDDER_CACHE: dict[tuple[str, str], Any] = {}
+_EMBEDDER_FAILED_KEYS: set[tuple[str, str]] = set()
 _PREBUILT_DOC_IDS_CACHE: dict[tuple[str, int, int], frozenset[str]] = {}
 _LOCAL_ROWS_CACHE: dict[
     tuple[str, str, str, tuple[tuple[str, int, int], ...]],
@@ -424,6 +434,22 @@ _LOCAL_FTS_BYTES_CACHE: dict[
     tuple[str, str, str, tuple[tuple[str, int, int], ...]],
     bytes,
 ] = {}
+
+
+def close_cached_kb_connections() -> None:
+    """Close all cached read-only prebuilt_kb.sqlite connections cleanly."""
+    with _CACHE_LOCK:
+        items = list(_PREBUILT_CONN_CACHE.values())
+        _PREBUILT_CONN_CACHE.clear()
+    for conn, conn_lock in items:
+        with conn_lock:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+
+atexit.register(close_cached_kb_connections)
 CategoryMode = Literal["all", "technique", "advisory", "payload", "topic", "experience"]
 
 
@@ -477,27 +503,36 @@ _SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
 )
 
 
-def _tokenize(text: str) -> set[str]:
-    tokens: set[str] = set()
+def _tokenize_list(text: str) -> list[str]:
+    """Extract normalized tokens preserving real term frequency (no deduplication)."""
+    tokens: list[str] = []
     for m in _TOKEN_RE.findall(text.lower()):
-        tokens.add(m)
+        tokens.append(m)
         if m.startswith("cve-"):
             for part in m.split("-"):
                 if len(part) >= 2:
-                    tokens.add(part)
+                    tokens.append(part)
         if "_" in m:
             for part in m.split("_"):
                 if len(part) >= 2:
-                    tokens.add(part)
+                    tokens.append(part)
         if re.match(r"^[\u4e00-\u9fff]{3,}$", m):
             for i in range(len(m) - 1):
-                tokens.add(m[i : i + 2])
+                tokens.append(m[i : i + 2])
     return tokens
 
 
-def _tokens_to_fts_text(text: str) -> str:
-    """Materialize normalized ASCII/version/CVE/CJK-bigram tokens for SQLite FTS5 indexing."""
-    return " ".join(sorted(_tokenize(text)))
+def _tokenize(text: str) -> set[str]:
+    return set(_tokenize_list(text))
+
+
+def _tokens_to_fts_text(text: str, *, doc_id: str = "") -> str:
+    """Materialize normalized ASCII/version/CVE/CJK-bigram tokens preserving TF for BM25."""
+    tokens = _tokenize_list(text)
+    if doc_id:
+        norm_doc = re.sub(r"[/\\#._:-]+", " ", str(doc_id).lower())
+        tokens.extend(_tokenize_list(norm_doc))
+    return " ".join(tokens)
 
 
 # One-way synonyms prevent template engines from cross-contaminating each other (e.g. jinja2 -> twig)
@@ -991,7 +1026,7 @@ def _populate_local_markdown_fts(
                     cat_mode,
                     heading,
                     chunk,
-                    _tokens_to_fts_text(f"{heading} {chunk}"),
+                    _tokens_to_fts_text(f"{heading} {chunk}", doc_id=doc_id),
                     span_str,
                     src_prio,
                     0,
@@ -1057,6 +1092,8 @@ def _populate_experience_fts(
         except ValueError:
             continue
         if not isinstance(rec, dict):
+            continue
+        if rec.get("invalidated_at"):
             continue
         raw_cid = str(rec.get("challenge_id") or "").strip()
         if excl_cid and raw_cid.lower() == excl_cid.lower():
@@ -1480,7 +1517,7 @@ def _get_missing_local_fts_cached(
                         cat_mode,
                         heading,
                         chunk,
-                        _tokens_to_fts_text(f"{heading} {chunk}"),
+                        _tokens_to_fts_text(f"{heading} {chunk}", doc_id=doc_id),
                         span_str,
                         src_prio,
                         0,
@@ -1587,10 +1624,372 @@ def _select_diversified_hits(
     return [hit for _, _, _, hit in selected[:limit]]
 
 
+def _should_cache_prebuilt_conn(resolved: Path) -> bool:
+    """Cache persistent RO handles everywhere except Windows temp dirs (avoids WinError 32 on unlink)."""
+    if os.name != "nt":
+        return True
+    try:
+        import tempfile
+
+        tmp_root = Path(tempfile.gettempdir()).resolve()
+        if resolved.is_relative_to(tmp_root):
+            return False
+    except (OSError, ValueError):
+        pass
+    return True
+
+
+def _get_cached_prebuilt_conn(
+    prebuilt_path: Path,
+) -> tuple[sqlite3.Connection, threading.Lock, tuple[str, int, int]] | None:
+    """Return a cached read-only sqlite3.Connection keyed by (resolved_path, mtime_ns, size)."""
+    resolved = prebuilt_path.resolve()
+    try:
+        st = resolved.stat()
+    except OSError:
+        return None
+    cache_key = (str(resolved), st.st_mtime_ns, st.st_size)
+    with _CACHE_LOCK:
+        existing = _PREBUILT_CONN_CACHE.get(cache_key)
+        if existing is not None:
+            return existing[0], existing[1], cache_key
+        # Evict stale handles for the same path or keep cache bounded
+        stale_keys = [
+            k for k in _PREBUILT_CONN_CACHE if k[0] == cache_key[0]
+        ]
+        to_close: list[tuple[sqlite3.Connection, threading.Lock]] = []
+        for sk in stale_keys:
+            to_close.append(_PREBUILT_CONN_CACHE.pop(sk))
+        while len(_PREBUILT_CONN_CACHE) >= 8:
+            oldest_key = next(iter(_PREBUILT_CONN_CACHE))
+            to_close.append(_PREBUILT_CONN_CACHE.pop(oldest_key))
+    for old_conn, old_lock in to_close:
+        with old_lock:
+            try:
+                old_conn.close()
+            except sqlite3.Error:
+                pass
+    try:
+        conn = sqlite3.connect(
+            f"file:{resolved.as_posix()}?mode=ro",
+            uri=True,
+            check_same_thread=False,
+        )
+    except sqlite3.Error:
+        return None
+    conn_lock = threading.Lock()
+    with _CACHE_LOCK:
+        if cache_key in _PREBUILT_CONN_CACHE:
+            # Another thread raced to open the same key; close ours and reuse theirs
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+            c_exist, l_exist = _PREBUILT_CONN_CACHE[cache_key]
+            return c_exist, l_exist, cache_key
+        _PREBUILT_CONN_CACHE[cache_key] = (conn, conn_lock)
+    return conn, conn_lock, cache_key
+
+
+def _evict_cached_prebuilt_conn(cache_key: tuple[str, int, int]) -> None:
+    with _CACHE_LOCK:
+        item = _PREBUILT_CONN_CACHE.pop(cache_key, None)
+    if item is not None:
+        old_conn, old_lock = item
+        with old_lock:
+            try:
+                old_conn.close()
+            except sqlite3.Error:
+                pass
+
+
+def _quantize_embedding_int8(vec: Sequence[float]) -> bytes:
+    """L2-normalize a float vector and quantize to int8 in [-127, 127]."""
+    norm_sq = sum(float(v) * float(v) for v in vec)
+    norm = math.sqrt(norm_sq) if norm_sq > 0.0 else 1.0
+    vals = [max(-127, min(127, int(round((float(v) / norm) * 127.0)))) for v in vec]
+    return struct.pack(f"{len(vals)}b", *vals)
+
+
+def _find_local_fastembed_cache(model_name: str) -> str | None:
+    """Return an existing local cache directory containing the model (strictly offline)."""
+    model_slug = model_name.replace("/", "--").lower()
+    env_cache = os.environ.get("FASTEMBED_CACHE_PATH", "").strip()
+    candidates: list[Path] = []
+    if env_cache:
+        candidates.append(Path(env_cache))
+    hf_home = os.environ.get("HF_HOME", "").strip()
+    if hf_home:
+        candidates.append(Path(hf_home) / "hub")
+    candidates.append(Path.home() / ".cache" / "fastembed")
+    candidates.append(Path.home() / ".cache" / "huggingface" / "hub")
+    for base in candidates:
+        if not base.is_dir():
+            continue
+        try:
+            for child in base.iterdir():
+                c_low = child.name.lower()
+                if model_slug in c_low and child.is_dir():
+                    if any(child.rglob("*.onnx")) or any(child.rglob("model.safetensors")):
+                        return str(base)
+        except OSError:
+            continue
+    return None
+
+
+def _get_offline_embedder(model_name: str) -> Any | None:
+    """Lazily load and cache fastembed TextEmbedding strictly from local disk (no network)."""
+    cache_dir = _find_local_fastembed_cache(model_name)
+    if not cache_dir:
+        return None
+    emb_key = (model_name, cache_dir)
+    with _CACHE_LOCK:
+        if emb_key in _EMBEDDER_FAILED_KEYS:
+            return None
+        cached = _EMBEDDER_CACHE.get(emb_key)
+        if cached is not None:
+            return cached
+    try:
+        from fastembed import TextEmbedding  # type: ignore[import-untyped]
+    except Exception:
+        with _CACHE_LOCK:
+            _EMBEDDER_FAILED_KEYS.add(emb_key)
+        return None
+    prev_hf_offline = os.environ.get("HF_HUB_OFFLINE")
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    try:
+        try:
+            embedder = TextEmbedding(
+                model_name=model_name,
+                cache_dir=cache_dir,
+                local_files_only=True,
+            )
+        except TypeError:
+            embedder = TextEmbedding(model_name=model_name, cache_dir=cache_dir)
+    except Exception:
+        with _CACHE_LOCK:
+            _EMBEDDER_FAILED_KEYS.add(emb_key)
+        return None
+    finally:
+        if prev_hf_offline is None:
+            os.environ.pop("HF_HUB_OFFLINE", None)
+        else:
+            os.environ["HF_HUB_OFFLINE"] = prev_hf_offline
+    with _CACHE_LOCK:
+        _EMBEDDER_CACHE[emb_key] = embedder
+    return embedder
+
+
+def _query_vector_table(
+    conn: sqlite3.Connection,
+    *,
+    query: str,
+    mode: str,
+    q_tokens: set[str],
+    syn_tokens: set[str],
+    exclude_tokens: set[str] | None = None,
+    category: str | None = None,
+    verified_stack: Sequence[str] | None = None,
+    strict_advisory_gate: bool = False,
+    exclude_doc_spans: set[str] | None = None,
+    top_k: int = 30,
+) -> list[tuple[tuple[float, int, int, int], str, str, DocSearchHit]]:
+    """Optional Tier 2a offline vector KNN search over kb_vec/kb_vec_map with silent fallback."""
+    try:
+        tables = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('kb_vec', 'kb_vec_map', 'kb_meta')"
+            ).fetchall()
+        }
+    except sqlite3.Error:
+        return []
+    if "kb_vec" not in tables or "kb_vec_map" not in tables:
+        return []
+
+    model_name = _DEFAULT_VECTOR_MODEL
+    if "kb_meta" in tables:
+        try:
+            row = conn.execute("SELECT value FROM kb_meta WHERE key = 'vector_model'").fetchone()
+            if row and str(row[0]).strip():
+                model_name = str(row[0]).strip()
+        except sqlite3.Error:
+            pass
+
+    try:
+        import sqlite_vec  # type: ignore[import-untyped]
+    except Exception:
+        return []
+
+    embedder = _get_offline_embedder(model_name)
+    if embedder is None:
+        return []
+
+    try:
+        conn.enable_load_extension(True)
+        try:
+            sqlite_vec.load(conn)
+        finally:
+            conn.enable_load_extension(False)
+    except Exception:
+        return []
+
+    try:
+        raw_vecs = list(embedder.embed([f"query: {query}"]))
+        if not raw_vecs:
+            return []
+        q_blob = _quantize_embedding_int8(raw_vecs[0])
+    except Exception:
+        return []
+
+    try:
+        raw_rows = conn.execute(
+            """
+            SELECT m.doc_id, m.span, m.mode, m.domain_group, m.title, m.content, v.distance
+            FROM kb_vec v
+            JOIN kb_vec_map m ON m.rowid = v.rowid
+            WHERE v.embedding MATCH ? AND k = ?
+            ORDER BY v.distance ASC
+            """,
+            (q_blob, int(top_k)),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+
+    excl_toks = exclude_tokens or set()
+    excl_spans = exclude_doc_spans or set()
+    adv_cves, adv_products = (
+        _extract_advisory_gate_tokens(verified_stack, q_tokens)
+        if strict_advisory_gate
+        else (set(), set())
+    )
+    target_group = _resolve_known_category_group(category) if category else ""
+    out: list[tuple[tuple[float, int, int, int], str, str, DocSearchHit]] = []
+    for row in raw_rows:
+        doc_id = str(row[0] or "")
+        span_str = str(row[1] or "L1-L1")
+        cat_mode = str(row[2] or "technique")
+        doc_group = str(row[3] or "")
+        heading = str(row[4] or "")
+        chunk = str(row[5] or "")
+        dist = float(row[6] if row[6] is not None else 1.0)
+        if mode != "all" and cat_mode != mode:
+            continue
+        if excl_spans:
+            doc_low_pre = doc_id.strip().lower()
+            span_key_pre = f"{doc_low_pre}#{span_str.strip().lower()}"
+            if span_key_pre in excl_spans or doc_low_pre in excl_spans:
+                continue
+        if category:
+            if doc_group and target_group and not _are_category_groups_compatible(doc_group, target_group):
+                continue
+            if not is_doc_compatible_with_category(doc_id, category):
+                continue
+        if strict_advisory_gate and not _passes_strict_advisory_gate(
+            doc_id=doc_id,
+            cat_mode=cat_mode,
+            heading=heading,
+            chunk=chunk,
+            cve_tokens=adv_cves,
+            product_tokens=adv_products,
+        ):
+            continue
+        c_tokens = _tokenize(f"{heading}\n{chunk}")
+        core_matched = q_tokens & c_tokens
+        matched = core_matched | (syn_tokens & c_tokens)
+        sim_score = max(0.05, 1.0 / (1.0 + max(0.0, dist)))
+        score = sim_score * 2.5
+        if excl_toks:
+            excl_overlap = len(excl_toks & c_tokens)
+            if excl_overlap > 0:
+                is_auth_kb = not doc_id.lower().startswith("community/")
+                floor_mult = 0.50 if is_auth_kb else 0.20
+                step_mult = 0.72 if is_auth_kb else 0.50
+                score *= max(floor_mult, step_mult ** min(3, excl_overlap))
+        cap = 1200
+        snippet = _extract_keyword_centered_snippet(chunk, heading, matched, query, cap)
+        rank_key = (
+            round(score, 6),
+            len(core_matched),
+            0,
+            1 if not doc_id.lower().startswith("community/") else 0,
+        )
+        sec_key = heading if heading else span_str
+        out.append(
+            (
+                rank_key,
+                sec_key,
+                cat_mode,
+                DocSearchHit(
+                    doc_id=doc_id,
+                    revision="vec",
+                    span=span_str,
+                    score=round(score, 4),
+                    snippet=snippet,
+                ),
+            )
+        )
+    return out
+
+
+def _fuse_sources_rrf(
+    ranked_sources: Sequence[tuple[float, list[tuple[tuple[float, int, int, int], str, str, DocSearchHit]]]],
+    *,
+    k: float = _RRF_K,
+) -> list[tuple[tuple[float, int, int, int], str, str, DocSearchHit]]:
+    """Fuse ranked candidate lists from multiple sources via weighted RRF(k=60).
+
+    Preserves authoritative KB priority and calibrated hit.score for Auto-RAG thresholds.
+    """
+    rrf_scores: dict[tuple[str, str], float] = {}
+    best_entry: dict[tuple[str, str], tuple[tuple[float, int, int, int], str, str, DocSearchHit]] = {}
+    source_hits: dict[tuple[str, str], int] = {}
+    for base_weight, items in ranked_sources:
+        if not items or base_weight <= 0.0:
+            continue
+        sorted_items = sorted(items, key=lambda it: it[0], reverse=True)
+        for rank, item in enumerate(sorted_items, 1):
+            rkey, sec_key, cmode, hit = item
+            uniq = (hit.doc_id, hit.span)
+            is_auth_kb = rkey[3] == 1 and not hit.doc_id.lower().startswith("community/")
+            eff_weight = base_weight * (1.15 if is_auth_kb else 1.0)
+            rrf_scores[uniq] = rrf_scores.get(uniq, 0.0) + (eff_weight / (k + float(rank)))
+            source_hits[uniq] = source_hits.get(uniq, 0) + 1
+            prev = best_entry.get(uniq)
+            if prev is None or (prev[3].revision == "vec" and hit.revision != "vec") or rkey > prev[0]:
+                best_entry[uniq] = item
+
+    fused: list[tuple[tuple[float, int, int, int], str, str, DocSearchHit]] = []
+    for uniq, item in best_entry.items():
+        rkey, sec_key, cmode, hit = item
+        rrf_val = rrf_scores[uniq]
+        scount = source_hits[uniq]
+        if hit.revision == "vec":
+            cal_score = round(max(rkey[0], rrf_val * 150.0), 4)
+        else:
+            cal_score = round(hit.score * (1.0 + 0.12 * float(max(0, scount - 1))), 4)
+        fused_rank_key = (
+            round(rrf_val, 8),
+            rkey[1],
+            rkey[3],
+            int(round(cal_score * 10000)),
+        )
+        fused.append(
+            (
+                fused_rank_key,
+                sec_key,
+                cmode,
+                hit.model_copy(update={"score": cal_score}),
+            )
+        )
+    fused.sort(key=lambda it: it[0], reverse=True)
+    return fused
+
+
 def search_docs(
     query: str,
     *,
-    corpus_version: str = "v0.9.1",
+    corpus_version: str = "v1.0.0",
     limit: int = 5,
     project_root: Path | None = None,
     kb_dir: Path | None = None,
@@ -1606,7 +2005,7 @@ def search_docs(
     strict_advisory_gate: bool = False,
     exclude_doc_spans: Sequence[str] | set[str] | None = None,
 ) -> list[DocSearchHit]:
-    """Search prebuilt SQLite FTS5 corpus, local KB/docs fallback, and isolated ExperienceMemory."""
+    """Search prebuilt SQLite FTS5 corpus, optional offline vectors, local fallback, and ExperienceMemory."""
     if not enabled or limit <= 0:
         return []
     query = (query or "")[:_MAX_QUERY_CHARS]
@@ -1641,17 +2040,65 @@ def search_docs(
                 cand_prebuilt = p
                 break
 
-    all_candidates: list[tuple[tuple[float, int, int, int], str, str, DocSearchHit]] = []
+    prebuilt_candidates: list[tuple[tuple[float, int, int, int], str, str, DocSearchHit]] = []
+    vector_candidates: list[tuple[tuple[float, int, int, int], str, str, DocSearchHit]] = []
+    local_candidates: list[tuple[tuple[float, int, int, int], str, str, DocSearchHit]] = []
+    exp_candidates: list[tuple[tuple[float, int, int, int], str, str, DocSearchHit]] = []
     prebuilt_doc_ids: frozenset[str] = frozenset()
 
-    # 1. Read-only prebuilt SQLite FTS5 corpus (authoritative + distilled community packs)
+    # 1. Read-only cached prebuilt SQLite FTS5 corpus (+ optional Tier 2a offline vector KNN)
     if mode != "experience" and cand_prebuilt is not None:
-        conn_ro: sqlite3.Connection | None = None
-        try:
-            conn_ro = sqlite3.connect(f"file:{cand_prebuilt.as_posix()}?mode=ro", uri=True)
-            all_candidates.extend(
-                _query_fts5_table(
-                    conn_ro,
+        if _should_cache_prebuilt_conn(cand_prebuilt):
+            cached_entry = _get_cached_prebuilt_conn(cand_prebuilt)
+            if cached_entry is not None:
+                conn_ro, conn_lock, conn_key = cached_entry
+                evict = False
+                with conn_lock:
+                    try:
+                        prebuilt_candidates = _query_fts5_table(
+                            conn_ro,
+                            "kb_fts",
+                            fts_query=fts_query,
+                            mode=mode,
+                            query=query,
+                            q_tokens=q_tokens,
+                            syn_tokens=syn_tokens,
+                            exclude_tokens=excl_tokens,
+                            category=category,
+                            verified_stack=verified_stack,
+                            strict_advisory_gate=strict_advisory_gate,
+                            exclude_doc_spans=norm_excl_spans or None,
+                        )
+                        prebuilt_doc_ids = _get_prebuilt_doc_ids_cached(conn_ro, cand_prebuilt)
+                        vector_candidates = _query_vector_table(
+                            conn_ro,
+                            query=query,
+                            mode=mode,
+                            q_tokens=q_tokens,
+                            syn_tokens=syn_tokens,
+                            exclude_tokens=excl_tokens,
+                            category=category,
+                            verified_stack=verified_stack,
+                            strict_advisory_gate=strict_advisory_gate,
+                            exclude_doc_spans=norm_excl_spans or None,
+                            top_k=30,
+                        )
+                    except (sqlite3.DatabaseError, sqlite3.ProgrammingError):
+                        prebuilt_doc_ids = frozenset()
+                        prebuilt_candidates = []
+                        vector_candidates = []
+                        evict = True
+                if evict:
+                    _evict_cached_prebuilt_conn(conn_key)
+        else:
+            conn_ro_tmp: sqlite3.Connection | None = None
+            try:
+                conn_ro_tmp = sqlite3.connect(
+                    f"file:{cand_prebuilt.resolve().as_posix()}?mode=ro",
+                    uri=True,
+                )
+                prebuilt_candidates = _query_fts5_table(
+                    conn_ro_tmp,
                     "kb_fts",
                     fts_query=fts_query,
                     mode=mode,
@@ -1664,13 +2111,27 @@ def search_docs(
                     strict_advisory_gate=strict_advisory_gate,
                     exclude_doc_spans=norm_excl_spans or None,
                 )
-            )
-            prebuilt_doc_ids = _get_prebuilt_doc_ids_cached(conn_ro, cand_prebuilt)
-        except sqlite3.Error:
-            prebuilt_doc_ids = frozenset()
-        finally:
-            if conn_ro is not None:
-                conn_ro.close()
+                prebuilt_doc_ids = _get_prebuilt_doc_ids_cached(conn_ro_tmp, cand_prebuilt)
+                vector_candidates = _query_vector_table(
+                    conn_ro_tmp,
+                    query=query,
+                    mode=mode,
+                    q_tokens=q_tokens,
+                    syn_tokens=syn_tokens,
+                    exclude_tokens=excl_tokens,
+                    category=category,
+                    verified_stack=verified_stack,
+                    strict_advisory_gate=strict_advisory_gate,
+                    exclude_doc_spans=norm_excl_spans or None,
+                    top_k=30,
+                )
+            except (sqlite3.DatabaseError, sqlite3.ProgrammingError):
+                prebuilt_doc_ids = frozenset()
+                prebuilt_candidates = []
+                vector_candidates = []
+            finally:
+                if conn_ro_tmp is not None:
+                    conn_ro_tmp.close()
 
     # 2. Local markdown FTS5 index ONLY for files missing from prebuilt_kb.sqlite (cached by mtime/size)
     if mode != "experience":
@@ -1697,21 +2158,19 @@ def search_docs(
                         "source_priority, is_community, revision, is_intro) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         missing_rows,
                     )
-                all_candidates.extend(
-                    _query_fts5_table(
-                        local_conn,
-                        "kb_fts",
-                        fts_query=fts_query,
-                        mode=mode,
-                        query=query,
-                        q_tokens=q_tokens,
-                        syn_tokens=syn_tokens,
-                        exclude_tokens=excl_tokens,
-                        category=category,
-                        verified_stack=verified_stack,
-                        strict_advisory_gate=strict_advisory_gate,
-                        exclude_doc_spans=norm_excl_spans or None,
-                    )
+                local_candidates = _query_fts5_table(
+                    local_conn,
+                    "kb_fts",
+                    fts_query=fts_query,
+                    mode=mode,
+                    query=query,
+                    q_tokens=q_tokens,
+                    syn_tokens=syn_tokens,
+                    exclude_tokens=excl_tokens,
+                    category=category,
+                    verified_stack=verified_stack,
+                    strict_advisory_gate=strict_advisory_gate,
+                    exclude_doc_spans=norm_excl_spans or None,
                 )
             finally:
                 local_conn.close()
@@ -1725,24 +2184,33 @@ def search_docs(
                 evolution_db_dir=Path(evolution_db_dir),
                 exclude_challenge_id=exclude_challenge_id,
             ):
-                all_candidates.extend(
-                    _query_fts5_table(
-                        exp_conn,
-                        "experiences_fts",
-                        fts_query=fts_query,
-                        mode="all" if mode == "all" else "experience",
-                        query=query,
-                        q_tokens=q_tokens,
-                        syn_tokens=syn_tokens,
-                        exclude_tokens=excl_tokens,
-                        category=category,
-                        verified_stack=verified_stack,
-                        strict_advisory_gate=False,
-                        exclude_doc_spans=norm_excl_spans or None,
-                    )
+                exp_candidates = _query_fts5_table(
+                    exp_conn,
+                    "experiences_fts",
+                    fts_query=fts_query,
+                    mode="all" if mode == "all" else "experience",
+                    query=query,
+                    q_tokens=q_tokens,
+                    syn_tokens=syn_tokens,
+                    exclude_tokens=excl_tokens,
+                    category=category,
+                    verified_stack=verified_stack,
+                    strict_advisory_gate=False,
+                    exclude_doc_spans=norm_excl_spans or None,
                 )
         finally:
             exp_conn.close()
+
+    exp_weight = 1.0 if mode == "experience" else 0.85
+    all_candidates = _fuse_sources_rrf(
+        [
+            (1.0, prebuilt_candidates),
+            (0.90, vector_candidates),
+            (0.95, local_candidates),
+            (exp_weight, exp_candidates),
+        ],
+        k=_RRF_K,
+    )
 
     return _select_diversified_hits(
         all_candidates,
@@ -1767,7 +2235,7 @@ class DocsIndex:
     def __init__(
         self,
         *,
-        corpus_version: str = "v0.9.1",
+        corpus_version: str = "v1.0.0",
         project_root: Path | None = None,
         kb_dir: Path | None = None,
         enabled: bool = True,

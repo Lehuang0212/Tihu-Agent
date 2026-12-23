@@ -229,6 +229,45 @@ class SubagentWorker:
             if hasattr(tobj, "bind_target_health") and callable(getattr(tobj, "bind_target_health")):
                 tobj.bind_target_health(monitor)
 
+    def bind_peer_blocked_ips_getter(self, getter: Any) -> None:
+        """Forward peer challenge blocked IP getter to inner tools."""
+        for tname in self.registry.list_names():
+            tobj = self.registry.get(tname)
+            if hasattr(tobj, "bind_peer_blocked_ips_getter") and callable(
+                getattr(tobj, "bind_peer_blocked_ips_getter")
+            ):
+                tobj.bind_peer_blocked_ips_getter(getter)
+
+    @staticmethod
+    def _synthesize_wrapup_fallback(
+        messages: list[dict[str, Any]],
+        *,
+        capped_steps: int,
+        last_text: str,
+    ) -> str:
+        snippets: list[str] = []
+        for msg in reversed(messages):
+            if msg.get("role") != "tool":
+                continue
+            raw_content = str(msg.get("content") or "").strip()
+            if not raw_content:
+                continue
+            compact = " ".join(raw_content.split())
+            snippets.append(compact[:500])
+            if len(snippets) >= 3:
+                break
+        snippets.reverse()
+        parts: list[str] = [f"[Subagent wrapup fallback | max_steps={capped_steps}]"]
+        if last_text:
+            parts.append(f"Last note: {last_text[:400]}")
+        if snippets:
+            parts.append("Recent tool outputs:")
+            for i, snip in enumerate(snippets, 1):
+                parts.append(f"{i}. {snip}")
+        else:
+            parts.append("No non-empty tool output captured before wrapup.")
+        return "\n".join(parts)
+
     async def run_task(
         self,
         *,
@@ -452,6 +491,7 @@ class SubagentWorker:
                                     }
                                 ],
                                 tools=None,
+                                reasoning_effort="low",
                                 record_payload=False,
                                 scope_key=f"{self.budget.run_clock.run_id}:{challenge_id}:subagent",
                                 role="subagent",
@@ -511,6 +551,28 @@ class SubagentWorker:
                             raise
                         except Exception:
                             pass
+
+                    if tool_calls_count > 0:
+                        fallback_text = self._synthesize_wrapup_fallback(
+                            messages,
+                            capped_steps=capped_steps,
+                            last_text=last_text,
+                        )
+                        summary, _, full_log = truncate_output(
+                            fallback_text,
+                            max_chars=MAX_TOOL_SUMMARY_CHARS,
+                            log_dir=log_dir or self.settings.logs_dir,
+                            tool_name="subagent",
+                        )
+                        return SubagentResult(
+                            ok=True,
+                            status="completed_wrapup",
+                            conclusion=summary,
+                            steps_used=steps_used,
+                            tool_calls_count=tool_calls_count,
+                            cost_usd=total_cost,
+                            full_log_path=full_log,
+                        )
         except asyncio.CancelledError:
             return SubagentResult(
                 ok=False,
@@ -597,6 +659,9 @@ class SubagentTool(BaseTool):
 
     def bind_target_health(self, monitor: Any) -> None:
         self.worker.bind_target_health(monitor)
+
+    def bind_peer_blocked_ips_getter(self, getter: Any) -> None:
+        self.worker.bind_peer_blocked_ips_getter(getter)
 
     def bind_challenge_scope(self, challenge_id: str, generation: int = 0) -> None:
         self.worker.bind_challenge_scope(challenge_id, generation)

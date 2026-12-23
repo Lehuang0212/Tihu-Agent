@@ -595,7 +595,8 @@ class TestV082P0Hotfixes(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(out_b.solved)
             self.assertEqual(out_b.status, "step_slice_done")
             self.assertEqual(out_b.reason, "continuous_model_stopped")
-            self.assertEqual(turns_b, 4, "Expected initial turn + 3 nudges = 4 turns before clean yield")
+            # Case B: Persistent no-tool stops cleanly exit after v1.0.0 R-2 cap of 2 nudges (3 LLM turns), never looping forever
+            self.assertEqual(turns_b, 3, "Expected initial turn + 2 nudges (v1.0.0 R-2 cap) = 3 turns before clean yield")
 
     # ------------------------------------------------------------------
     # 5. P0-5: B-01 revisit wall-clock cooldown & early_thaw guard
@@ -1146,6 +1147,7 @@ class TestV082P0Hotfixes(unittest.IsolatedAsyncioTestCase):
             (chal_scripts / "replay.sh").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
             bb.add_artifact(str(chal_scripts / "replay.sh"))
             bb.add_fact("Verified offset", evidence="ok", evidence_refs=["tool:python_exec:1"], state="verified")
+            bb.rule_out("static_symtab", reason="stripped ELF binary has no symbol table entries", step=2)
             llm_called = 0
 
             async def _spy_llm(req: httpx.Request) -> httpx.Response:

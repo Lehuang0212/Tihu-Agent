@@ -156,6 +156,7 @@ class Blackboard(BaseModel):
     ruled_out: list[RuledOutEntry] = Field(default_factory=list)
     auth_sessions: dict[str, AuthSessionRecord] = Field(default_factory=dict)
     host_roles: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    pivot_edges: list[dict[str, Any]] = Field(default_factory=list)
     found_credentials: list[dict[str, Any]] = Field(default_factory=list)
     agent_defense_profile: AgentDefenseProfile = Field(default_factory=AgentDefenseProfile)
     discovered_artifacts: list[str] = Field(default_factory=list)
@@ -213,15 +214,12 @@ class Blackboard(BaseModel):
             return False
 
         clean_refs = [str(r).strip() for r in (evidence_refs or []) if str(r).strip()]
-        ev_lower = evidence.lower()
         if state is not None:
             target_state: ClaimState = state
         elif clean_refs:
             target_state = "verified"
-        elif "unverified" in ev_lower or "model summary" in ev_lower:
-            target_state = "candidate"
         else:
-            target_state = "verified"
+            target_state = "candidate"
 
         digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:24]
         for existing in self.verified_facts:
@@ -576,6 +574,58 @@ class Blackboard(BaseModel):
             self.found_credentials = self.found_credentials[-30:]
         return True
 
+    def add_pivot_edge(
+        self,
+        *,
+        from_role: str,
+        to_role: str,
+        service: str,
+        auth_ref: str = "",
+        gen: int | None = None,
+        verified: bool = False,
+    ) -> bool:
+        """Add or update a directed pivot edge deduped by (from_role, to_role, service)."""
+        src = str(from_role or "").strip()[:64]
+        dst = str(to_role or "").strip()[:64]
+        svc = str(service or "").strip()[:64]
+        if not src or not dst or not svc:
+            return False
+        auth = str(auth_ref or "").strip()[:120]
+        eff_gen = int(self.instance_generation if gen is None else gen)
+        is_verified = bool(verified)
+
+        for edge in self.pivot_edges:
+            if (
+                str(edge.get("from_role", "")).strip() == src
+                and str(edge.get("to_role", "")).strip() == dst
+                and str(edge.get("service", "")).strip() == svc
+            ):
+                changed = False
+                if is_verified and not bool(edge.get("verified", False)):
+                    edge["verified"] = True
+                    changed = True
+                if auth and str(edge.get("auth_ref", "")).strip() != auth:
+                    edge["auth_ref"] = auth
+                    changed = True
+                if eff_gen > int(edge.get("gen", 0) or 0):
+                    edge["gen"] = eff_gen
+                    changed = True
+                return changed
+
+        self.pivot_edges.append(
+            {
+                "from_role": src,
+                "to_role": dst,
+                "service": svc,
+                "auth_ref": auth,
+                "gen": eff_gen,
+                "verified": is_verified,
+            }
+        )
+        if len(self.pivot_edges) > 40:
+            self.pivot_edges = self.pivot_edges[-40:]
+        return True
+
     def mark_rfc1918_pivots_stale(
         self,
         *,
@@ -895,6 +945,7 @@ class Blackboard(BaseModel):
             and not candidate_items
             and not disputed_items
             and not self.attack_surface
+            and not self.pivot_edges
             and not active_hyps
             and not stale_hyps
             and not self.ruled_out
@@ -1060,6 +1111,21 @@ class Blackboard(BaseModel):
                 surface_lines.append(f"- ... （已省略 {omitted} 项低优先攻击面）")
             return "\n".join(surface_lines)
 
+        def _render_pivot_edges(limit: int = 8) -> str:
+            if not self.pivot_edges or limit <= 0:
+                return ""
+            p_lines = ["\n**横向拓扑 (pivot_edges)**"]
+            for edge in self.pivot_edges[-limit:]:
+                src = str(edge.get("from_role", "")).strip()
+                dst = str(edge.get("to_role", "")).strip()
+                svc = str(edge.get("service", "")).strip()
+                auth = str(edge.get("auth_ref", "")).strip()
+                ver = "ok" if edge.get("verified") else "?"
+                gen = int(edge.get("gen", 0) or 0)
+                auth_tag = f" auth={auth[:40]}" if auth else ""
+                p_lines.append(f"- {src} -> {dst} [{svc}] ({ver}, gen={gen}){auth_tag}")
+            return "\n".join(p_lines)
+
         def _render_hyps(limit: int = 8, stmt_cap: int = 160) -> str:
             if (not active_hyps and not stale_hyps) or limit <= 0:
                 return ""
@@ -1115,6 +1181,7 @@ class Blackboard(BaseModel):
             _render_candidates(candidate_items[-8:]),
             _render_disputed(5),
             _render_surface(limit=None, note_cap=100),
+            _render_pivot_edges(8),
             _render_hyps(8, stmt_cap=160),
             _render_dead(15, reason_cap=100),
         ]
@@ -1152,6 +1219,7 @@ class Blackboard(BaseModel):
                 _render_candidates(candidate_items[-keep_c:] if keep_c > 0 else []),
                 _render_disputed(keep_disp),
                 _render_surface(limit=keep_surf, note_cap=note_cap, target_cap=target_cap),
+                _render_pivot_edges(4 if keep_surf >= 12 else 0),
                 _render_hyps(keep_hyp, stmt_cap=min(140, stmt_cap)),
                 _render_dead(keep_dead, reason_cap=reason_cap, item_cap=item_cap),
             ]

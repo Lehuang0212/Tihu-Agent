@@ -1,4 +1,4 @@
-"""Offline authoritative SQLite FTS5 knowledge-base compiler for Tihu-Agent (v0.9.1).
+"""Offline authoritative SQLite FTS5 knowledge-base compiler for Tihu-Agent (v1.0.0).
 
 Strictly distills high-signal playbooks, advisories, payloads, and structured tool
 commands into `prebuilt_kb.sqlite` while filtering out noisy historical CTF writeups.
@@ -24,10 +24,38 @@ if str(REPO_ROOT) not in sys.path:
 
 from tihu_agent.evaluation.docs_index import (  # noqa: E402
     _SAFE_TOP_DOCS,
+    _classify_doc_group,
     _create_fts5_table,
     _infer_category_mode,
+    _quantize_embedding_int8,
     _split_markdown_chunks,
     _tokens_to_fts_text,
+)
+
+_DEFAULT_VECTOR_MODEL = "intfloat/multilingual-e5-small"
+_VECTOR_DIM = 384
+_INTRO_KEEP_KEYWORDS = (
+    "fingerprint",
+    "overview",
+    "version",
+    "cve-",
+    "banner",
+    "header",
+    "endpoint",
+    "default",
+    "auth",
+    "bypass",
+    "port",
+    "protocol",
+    "指纹",
+    "概览",
+    "概述",
+    "版本",
+    "特征",
+    "默认",
+    "接口",
+    "端口",
+    "协议",
 )
 
 _MAX_ENTRY_CHARS = 1200
@@ -211,6 +239,77 @@ def _extract_command_tool_entry(path: Path, rel_doc_id: str, source_tag: str) ->
     return (rel_doc_id, "payload", f"{source_tag}: {tool_name}", body, "YAML")
 
 
+def _intro_has_high_signal(text: str) -> bool:
+    low = text.lower()
+    return any(kw in low for kw in _INTRO_KEEP_KEYWORDS)
+
+
+def _extract_h1_heading(lines: list[str]) -> str:
+    in_fence = False
+    for line in lines:
+        stripped = line.lstrip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if line.startswith("# ") and not line.startswith("## "):
+            return line[2:].strip()
+    return ""
+
+
+def _derive_product_tags(doc_id: str, title: str = "", content: str = "") -> tuple[str, list[str]]:
+    """Deterministically derive (domain_group, product_tags) from doc path and text."""
+    base = doc_id.split("#", 1)[0].strip()
+    domain_group = _classify_doc_group(base.lower())
+    parts = [p for p in base.replace("\\", "/").split("/") if p]
+    tags: list[str] = []
+    if parts:
+        if parts[0].lower() == "community" and len(parts) > 1:
+            tags.append(parts[1])
+        stem = Path(parts[-1]).stem
+        if stem and stem.lower() not in ("readme", "index"):
+            tags.append(stem)
+        elif len(parts) >= 2:
+            tags.append(parts[-2])
+    # Extract CVE ids from title/doc_id
+    for m in re.findall(r"(?i)cve-\d{4}-\d+", f"{doc_id} {title}"):
+        tags.append(m.upper())
+    # Extract explicit product=... from nuclei-style summary
+    pm = re.search(r"\bproduct=([^|\n]+)", content)
+    if pm:
+        prod_val = pm.group(1).strip()
+        if prod_val:
+            tags.append(prod_val)
+    deduped = list(dict.fromkeys(t.strip() for t in tags if t and t.strip()))[:8]
+    return domain_group, deduped
+
+
+def _format_breadcrumb_title(
+    *,
+    domain_group: str,
+    product_label: str,
+    h1: str,
+    h2: str,
+) -> str:
+    """Build deterministic Contextual Retrieval breadcrumb title."""
+    clean_h1 = h1.lstrip("#").strip()
+    clean_h2 = h2.lstrip("#").strip()
+    if clean_h2.startswith("[") and " | " in clean_h2 and "]" in clean_h2:
+        return clean_h2
+    heading_chain = ""
+    if clean_h1 and clean_h2 and clean_h1.lower() not in clean_h2.lower():
+        heading_chain = f"{clean_h1} > {clean_h2}"
+    else:
+        heading_chain = clean_h2 or clean_h1
+    parts = [domain_group or "generic"]
+    if product_label:
+        parts.append(product_label)
+    if heading_chain:
+        parts.append(heading_chain)
+    return f"[{' | '.join(parts)}]"
+
+
 def _extract_markdown_sections(
     path: Path,
     rel_doc_id: str,
@@ -231,7 +330,7 @@ def _extract_markdown_sections(
     results: list[tuple[str, str, str, str, str]] = []
     seen_spans: set[str] = set()
     for s_line, e_line, heading, chunk, is_intro in chunks:
-        if is_intro and len(chunks) > 1:
+        if is_intro and len(chunks) > 1 and not _intro_has_high_signal(chunk):
             continue
         h_low = heading.lower()
         if any(skip in h_low for skip in _SKIP_SECTION_KEYWORDS):
@@ -266,8 +365,10 @@ def build_offline_kb(
     project_root: Path | None = None,
     prompts_dir: Path | None = None,
     sources_dir: Path | None = None,
-    corpus_version: str = "v0.9.1",
+    corpus_version: str = "v1.0.0",
     max_size_mb: float = 120.0,
+    with_vectors: bool = False,
+    vector_model: str = _DEFAULT_VECTOR_MODEL,
 ) -> dict[str, Any]:
     """Compile local KB + optional external authoritative repos into `prebuilt_kb.sqlite`."""
     root = (project_root or REPO_ROOT).resolve()
@@ -282,6 +383,9 @@ def build_offline_kb(
         tmp_out.unlink()
 
     rows: list[tuple[str, str, str, str, str, str, int, int, str, int]] = []
+    vec_meta_rows: list[tuple[str, str, str, str, str, str]] = []
+    doc_meta_map: dict[str, tuple[str, list[str]]] = {}
+    doc_headings_map: dict[str, list[str]] = {}
     mode_counts: Counter[str] = Counter()
     skipped_noisy = 0
 
@@ -296,14 +400,34 @@ def build_offline_kb(
         is_community: int,
         revision: str,
         is_intro: int = 0,
+        h1_heading: str = "",
     ) -> None:
+        domain_group, tags = _derive_product_tags(doc_id, title, content)
+        existing_meta = doc_meta_map.get(doc_id)
+        if existing_meta is None:
+            doc_meta_map[doc_id] = (domain_group, list(tags))
+        else:
+            merged_tags = list(dict.fromkeys([*existing_meta[1], *tags]))[:16]
+            doc_meta_map[doc_id] = (existing_meta[0] or domain_group, merged_tags)
+        clean_h2 = title.lstrip("#").strip()
+        if clean_h2:
+            hlist = doc_headings_map.setdefault(doc_id, [])
+            if clean_h2 not in hlist and len(hlist) < 20:
+                hlist.append(clean_h2)
+        product_label = tags[0] if tags else Path(doc_id).stem
+        breadcrumb_title = _format_breadcrumb_title(
+            domain_group=domain_group,
+            product_label=product_label,
+            h1=h1_heading,
+            h2=title,
+        )
         rows.append(
             (
                 doc_id,
                 category_mode,
-                title,
+                breadcrumb_title,
                 content,
-                _tokens_to_fts_text(f"{title} {content}"),
+                _tokens_to_fts_text(f"{breadcrumb_title} {content}", doc_id=doc_id),
                 span,
                 source_priority,
                 is_community,
@@ -311,6 +435,8 @@ def build_offline_kb(
                 is_intro,
             )
         )
+        if with_vectors:
+            vec_meta_rows.append((doc_id, span, category_mode, domain_group, breadcrumb_title, content))
         mode_counts[category_mode] += 1
 
     # 1. Self-authored authoritative KB (`tihu_agent/kb/*.md`), Prompts, and top docs
@@ -349,11 +475,13 @@ def build_offline_kb(
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
+        file_lines = text.splitlines()
+        h1_heading = _extract_h1_heading(file_lines)
         file_rev = f"{corpus_version}:{hashlib.sha256(text.encode('utf-8')).hexdigest()[:10]}"
         cat_mode = _infer_category_mode(doc_id, is_kb, is_prompt)
         src_prio = 1 if is_kb else 2
         seen_spans: set[str] = set()
-        for s_line, e_line, heading, chunk, is_intro in _split_markdown_chunks(text.splitlines()):
+        for s_line, e_line, heading, chunk, is_intro in _split_markdown_chunks(file_lines):
             span_str = f"L{s_line}-L{e_line}"
             if span_str in seen_spans:
                 continue
@@ -368,6 +496,7 @@ def build_offline_kb(
                 is_community=0,
                 revision=file_rev,
                 is_intro=1 if is_intro else 0,
+                h1_heading=h1_heading,
             )
 
     # 2. Optional distilled external authoritative repositories
@@ -477,11 +606,23 @@ def build_offline_kb(
                         revision=f"community:{corpus_version}",
                     )
 
+    vectors_built = False
+    vector_warning: str | None = None
+    vector_count = 0
+
     conn = sqlite3.connect(str(tmp_out))
     try:
         _create_fts5_table(conn, "kb_fts")
         conn.execute(
             "CREATE TABLE IF NOT EXISTS kb_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS kb_doc_meta ("
+            "doc_id TEXT PRIMARY KEY, domain_group TEXT, product_tags TEXT)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS kb_toc ("
+            "doc_id TEXT PRIMARY KEY, domain_group TEXT, summary_headings TEXT)"
         )
         if rows:
             conn.executemany(
@@ -489,13 +630,104 @@ def build_offline_kb(
                 "source_priority, is_community, revision, is_intro) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 rows,
             )
+        if doc_meta_map:
+            conn.executemany(
+                "INSERT OR REPLACE INTO kb_doc_meta (doc_id, domain_group, product_tags) VALUES (?, ?, ?)",
+                [
+                    (d_id, d_grp, json.dumps(d_tags, ensure_ascii=False))
+                    for d_id, (d_grp, d_tags) in sorted(doc_meta_map.items())
+                ],
+            )
+            conn.executemany(
+                "INSERT OR REPLACE INTO kb_toc (doc_id, domain_group, summary_headings) VALUES (?, ?, ?)",
+                [
+                    (
+                        d_id,
+                        d_grp,
+                        json.dumps(doc_headings_map.get(d_id, []), ensure_ascii=False),
+                    )
+                    for d_id, (d_grp, _) in sorted(doc_meta_map.items())
+                ],
+            )
+
+        if with_vectors and vec_meta_rows:
+            try:
+                import sqlite_vec  # type: ignore[import-untyped]
+                from fastembed import TextEmbedding  # type: ignore[import-untyped]
+            except ImportError as exc:
+                vector_warning = (
+                    f"Skipping vector index (--with-vectors): missing optional dependency ({exc}). "
+                    "Tier 1 FTS5 KB build completed normally."
+                )
+                print(f"[build_offline_kb] WARNING: {vector_warning}", file=sys.stderr)
+            else:
+                try:
+                    conn.enable_load_extension(True)
+                    try:
+                        sqlite_vec.load(conn)
+                    finally:
+                        conn.enable_load_extension(False)
+                    conn.execute(
+                        f"CREATE VIRTUAL TABLE IF NOT EXISTS kb_vec USING vec0(embedding int8[{_VECTOR_DIM}])"
+                    )
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS kb_vec_map ("
+                        "rowid INTEGER PRIMARY KEY, doc_id TEXT, span TEXT, mode TEXT, "
+                        "domain_group TEXT, title TEXT, content TEXT, challenge_id TEXT)"
+                    )
+                    embedder = TextEmbedding(model_name=vector_model)
+                    passages = [
+                        f"passage: {title}\n{content}"
+                        for _, _, _, _, title, content in vec_meta_rows
+                    ]
+                    batch_size = 64
+                    rowid_seq = 1
+                    vec_inserts: list[tuple[int, bytes]] = []
+                    map_inserts: list[tuple[int, str, str, str, str, str, str, str]] = []
+                    for start in range(0, len(passages), batch_size):
+                        batch_texts = passages[start : start + batch_size]
+                        batch_meta = vec_meta_rows[start : start + batch_size]
+                        embs = list(embedder.embed(batch_texts))
+                        for emb, meta in zip(embs, batch_meta):
+                            q_blob = _quantize_embedding_int8(emb)
+                            d_id, sp, cm, dg, ttl, cnt = meta
+                            vec_inserts.append((rowid_seq, q_blob))
+                            map_inserts.append((rowid_seq, d_id, sp, cm, dg, ttl, cnt, ""))
+                            rowid_seq += 1
+                    conn.executemany(
+                        "INSERT INTO kb_vec (rowid, embedding) VALUES (?, ?)",
+                        vec_inserts,
+                    )
+                    conn.executemany(
+                        "INSERT INTO kb_vec_map (rowid, doc_id, span, mode, domain_group, title, content, challenge_id) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        map_inserts,
+                    )
+                    vector_count = len(vec_inserts)
+                    vectors_built = True
+                except Exception as exc:
+                    vector_warning = (
+                        f"Vector index build failed ({type(exc).__name__}: {exc}); "
+                        "falling back to Tier 1 FTS5 DB."
+                    )
+                    print(f"[build_offline_kb] WARNING: {vector_warning}", file=sys.stderr)
+
+        meta_items = [
+            ("corpus_version", corpus_version),
+            ("total_entries", str(len(rows))),
+            ("mode_counts", json.dumps(dict(mode_counts), sort_keys=True)),
+        ]
+        if vectors_built:
+            meta_items.extend(
+                [
+                    ("vector_model", vector_model),
+                    ("vector_dim", str(_VECTOR_DIM)),
+                    ("vector_count", str(vector_count)),
+                ]
+            )
         conn.executemany(
             "INSERT OR REPLACE INTO kb_meta (key, value) VALUES (?, ?)",
-            [
-                ("corpus_version", corpus_version),
-                ("total_entries", str(len(rows))),
-                ("mode_counts", json.dumps(dict(mode_counts), sort_keys=True)),
-            ],
+            meta_items,
         )
         conn.execute("INSERT INTO kb_fts(kb_fts) VALUES('optimize')")
         conn.commit()
@@ -511,14 +743,19 @@ def build_offline_kb(
         )
     tmp_out.replace(out)
 
-    return {
+    result: dict[str, Any] = {
         "output": str(out),
         "corpus_version": corpus_version,
         "total_entries": len(rows),
         "size_bytes": size_bytes,
         "by_mode": dict(mode_counts),
         "skipped_noisy_files": skipped_noisy,
+        "vectors_built": vectors_built,
+        "vector_count": vector_count,
     }
+    if vector_warning is not None:
+        result["vector_warning"] = vector_warning
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -528,8 +765,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--project-root", default=str(REPO_ROOT))
     parser.add_argument("--sources-dir", default=None)
     parser.add_argument("--output", default=str(REPO_ROOT / "tihu_agent" / "kb" / "prebuilt_kb.sqlite"))
-    parser.add_argument("--corpus-version", default="v0.9.1")
+    parser.add_argument("--corpus-version", default="v1.0.0")
     parser.add_argument("--max-db-mb", "--max-size-mb", dest="max_db_mb", type=float, default=120.0)
+    parser.add_argument("--with-vectors", action="store_true", default=False)
+    parser.add_argument("--vector-model", default=_DEFAULT_VECTOR_MODEL)
     args = parser.parse_args(argv)
 
     stats = build_offline_kb(
@@ -540,6 +779,8 @@ def main(argv: list[str] | None = None) -> int:
         sources_dir=Path(args.sources_dir) if args.sources_dir else None,
         corpus_version=args.corpus_version,
         max_size_mb=args.max_db_mb,
+        with_vectors=bool(args.with_vectors),
+        vector_model=str(args.vector_model),
     )
     print(json.dumps(stats, ensure_ascii=False))
     return 0

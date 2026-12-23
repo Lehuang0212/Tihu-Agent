@@ -1,5 +1,5 @@
 # Tihu-Agent Unified Competition Runtime Image
-# Meets linux/amd64, non-root user, and < 2.5GB size constraints (TSecBench & Aliyun).
+# Meets linux/amd64, non-root user, and < 8 GiB uncompressed / < 3.6 GiB compressed size constraints.
 
 FROM --platform=linux/amd64 python:3.12-slim-bookworm AS r2_builder
 
@@ -145,7 +145,7 @@ FROM --platform=linux/amd64 python:3.12-slim-bookworm
 ARG USE_CN_MIRROR=1
 ARG R2_VERSION=6.0.8
 ARG GIT_COMMIT=unknown
-ARG APP_VERSION=0.9.1
+ARG APP_VERSION=1.0.0
 
 LABEL org.opencontainers.image.revision="${GIT_COMMIT}" \
       org.opencontainers.image.version="${APP_VERSION}"
@@ -266,11 +266,35 @@ RUN pip install --no-cache-dir \
     "pillow>=10.0.0" \
     "pytesseract>=0.3.10" \
     "playwright>=1.48.0" \
+    "sqlite-vec" \
+    "fastembed" \
+    "pymysql" \
+    "psycopg2-binary" \
+    "redis" \
+    "paramiko" \
+    "boto3" \
+    "lxml" \
+    "sympy" \
     && python -m playwright --version \
     && python -m playwright install-deps chromium \
     && (python -m playwright install chromium --only-shell || python -m playwright install chromium) \
     && chmod -R a+rX /ms-playwright \
     && rm -rf /var/lib/apt/lists/*
+
+# Pre-bake CPU-only multilingual ONNX embedding model for 100% offline hybrid RAG
+RUN bash -c ' \
+    set -euo pipefail; \
+    mkdir -p /opt/fastembed_cache; \
+    if [ "${USE_CN_MIRROR}" = "1" ] || [ "${USE_CN_MIRROR}" = "true" ]; then \
+        export HF_ENDPOINT="https://hf-mirror.com"; \
+        echo "Using HuggingFace mirror: ${HF_ENDPOINT}"; \
+    fi; \
+    FASTEMBED_CACHE_PATH=/opt/fastembed_cache python -c "from fastembed import TextEmbedding; m = TextEmbedding(model_name=\"intfloat/multilingual-e5-small\", cache_dir=\"/opt/fastembed_cache\"); v = list(m.embed([\"warmup\"])); print(\"fastembed_warmup_dim=\", len(v[0]))"; \
+    chmod -R a+rX /opt/fastembed_cache \
+'
+
+ENV FASTEMBED_CACHE_PATH=/opt/fastembed_cache \
+    HF_HUB_OFFLINE=1
 
 COPY pyproject.toml README.md CHALLENGES_API.md SDK_API.md ./
 COPY config/ ./config/
@@ -278,8 +302,8 @@ COPY tihu_agent/ ./tihu_agent/
 COPY wordlists/ ./wordlists/
 COPY scripts/ ./scripts/
 
-RUN if [ ! -s tihu_agent/kb/prebuilt_kb.sqlite ]; then \
-        python scripts/build_offline_kb.py --kb-dir tihu_agent/kb --output tihu_agent/kb/prebuilt_kb.sqlite; \
+RUN if [ ! -s /app/tihu_agent/kb/prebuilt_kb.sqlite ]; then \
+        python /app/scripts/build_offline_kb.py --kb-dir /app/tihu_agent/kb --output /app/tihu_agent/kb/prebuilt_kb.sqlite --with-vectors; \
     fi \
     && pip install --no-cache-dir --no-deps --no-build-isolation . \
     && useradd -m -u 10001 -s /bin/bash tihu \
@@ -295,12 +319,12 @@ USER tihu
 
 RUN bash -c ' \
     set -euo pipefail; \
-    echo "[tihu-check 1/7] radare2 version & plugin/sleigh paths"; \
+    echo "[tihu-check 1/8] radare2 version & plugin/sleigh paths"; \
     r2 -v; \
     R2_BIN="$(command -v r2)"; \
     SYS_PLUGDIR="$(readlink -f "$(r2 -H R2_LIBR_PLUGINS 2>/dev/null || echo /usr/local/lib/radare2/last)")"; \
     echo "r2=${R2_BIN} R2_LIBR_PLUGINS=${SYS_PLUGDIR} SLEIGHHOME=${SLEIGHHOME:-}"; \
-    echo "[tihu-check 2/7] runtime shared libraries (ldd) & SLEIGHHOME files"; \
+    echo "[tihu-check 2/8] runtime shared libraries (ldd) & SLEIGHHOME files"; \
     ldd "${R2_BIN}" | tee /tmp/tihu_r2_ldd.txt; \
     ! grep -qi "not found" /tmp/tihu_r2_ldd.txt; \
     test -r "${SYS_PLUGDIR}/core_ghidra.so"; \
@@ -308,20 +332,24 @@ RUN bash -c ' \
     ! grep -qi "not found" /tmp/tihu_ghidra_ldd.txt; \
     test -d "${SLEIGHHOME}"; \
     test -n "$(find "${SLEIGHHOME}" -name "*.sla" -o -name "*.ldefs" 2>/dev/null | head -n 1)"; \
-    echo "[tihu-check 3/7] core_ghidra plugin load under r2 -N (Lc)"; \
+    echo "[tihu-check 3/8] core_ghidra plugin load under r2 -N (Lc)"; \
     r2 -N -q -c "Lc" /bin/ls 2>&1 | tee /tmp/tihu_lc.txt; \
     grep -qi "ghidra" /tmp/tihu_lc.txt; \
-    echo "[tihu-check 4/7] pdg help command"; \
+    echo "[tihu-check 4/8] pdg help command"; \
     r2 -N -q -c "pdg?" /bin/ls 2>&1 | tee /tmp/pdg_tihu_help.txt; \
     grep -qi "pdg" /tmp/pdg_tihu_help.txt; \
     ! grep -qi "invalid command\|unknown command" /tmp/pdg_tihu_help.txt; \
-    echo "[tihu-check 5/7] real CLI decompilation (s entry0; af; pdg)"; \
+    echo "[tihu-check 5/8] real CLI decompilation (s entry0; af; pdg)"; \
     r2 -N -q -c "s entry0; af; pdg" /bin/ls 2>&1 | tee /tmp/pdg_tihu_real.txt; \
     test -s /tmp/pdg_tihu_real.txt; \
     ! grep -qi "invalid command\|unknown command\|no languages available\|r2ghidra.sleighhome" /tmp/pdg_tihu_real.txt; \
-    echo "[tihu-check 6/7] real r2pipe decompilation (flags=[\"-N\"], without duplicate -q)"; \
+    echo "[tihu-check 6/8] real r2pipe decompilation (flags=[\"-N\"], without duplicate -q)"; \
     python -c "import r2pipe; r=r2pipe.open(\"/bin/ls\", flags=[\"-N\"]); r.cmd(\"s entry0\"); r.cmd(\"af\"); out=r.cmd(\"pdg\"); r.quit(); low=(out or \"\").lower(); print(\"r2pipe_pdg_len=\", len(out or \"\"), \"preview=\", repr((out or \"\")[:120])); assert out and \"invalid command\" not in low and \"no languages\" not in low and \"r2ghidra.sleighhome\" not in low"; \
-    echo "[tihu-check 7/7] cleanup"; \
+    echo "[tihu-check 7/8] offline RAG cache & v1.0.0 pure-wheel imports"; \
+    test -d /opt/fastembed_cache && test -r /opt/fastembed_cache; \
+    test -n "$(find /opt/fastembed_cache -type f -readable 2>/dev/null | head -n 1)"; \
+    python -c "import sqlite_vec, fastembed, pymysql, psycopg2, redis, paramiko, boto3, lxml, sympy; print(\"v1_deps_ok\")"; \
+    echo "[tihu-check 8/8] cleanup"; \
     rm -f /tmp/tihu_r2_ldd.txt /tmp/tihu_ghidra_ldd.txt /tmp/tihu_lc.txt /tmp/pdg_tihu_help.txt /tmp/pdg_tihu_real.txt; \
     echo "[tihu-check] ALL PASSED" \
 '

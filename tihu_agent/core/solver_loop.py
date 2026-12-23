@@ -7,6 +7,7 @@ import contextvars
 from contextlib import contextmanager
 import hashlib
 import inspect
+import ipaddress
 import json
 import re
 import secrets
@@ -445,6 +446,71 @@ def _is_placeholder_flag(answer: str) -> bool:
     return False
 
 
+_LOOPBACK_IPS_SL: frozenset[str] = frozenset({"127.0.0.1", "0.0.0.0", "::1"})
+_IPV4_LITERAL_SL_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
+_RFC1918_SL_RE = re.compile(
+    r"\b(?:10\.(?:\d{1,3}\.){2}\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})\b"
+)
+_GEN_RFC1918_WARNING = (
+    "[代际变更警告: 检测到 STATE.md/脚本含旧代际内网地址，请先复核当前存活主机与隧道并清理 /tmp 残留进程]"
+)
+
+
+def _extract_ipv4_literals_sl(item: Any) -> set[str]:
+    """Extract non-loopback IPv4 literals from URLs, strings, lists, tuples, or dicts."""
+    found: set[str] = set()
+    if item is None:
+        return found
+    if isinstance(item, dict):
+        for v in item.values():
+            found.update(_extract_ipv4_literals_sl(v))
+        return found
+    if isinstance(item, (list, tuple, set, frozenset)):
+        for v in item:
+            found.update(_extract_ipv4_literals_sl(v))
+        return found
+    text = str(item).strip()
+    if not text:
+        return found
+    candidates: list[str] = []
+    if "://" in text:
+        try:
+            host = urlparse(text).hostname
+            if host:
+                candidates.append(host)
+        except Exception:
+            pass
+    for m in _IPV4_LITERAL_SL_RE.finditer(text):
+        candidates.append(m.group(1))
+    for cand in candidates:
+        if cand in _LOOPBACK_IPS_SL:
+            continue
+        try:
+            ip = ipaddress.ip_address(cand)
+        except ValueError:
+            continue
+        if ip.version != 4 or ip.is_loopback or ip.is_unspecified or str(ip) in _LOOPBACK_IPS_SL:
+            continue
+        found.add(str(ip))
+    return found
+
+
+def _has_rfc1918_in_solve_scripts(scripts_dir: Path | None) -> bool:
+    """Return True if solve_scripts/STATE.md or manifest.json contains an RFC1918 IPv4 address."""
+    if scripts_dir is None or not scripts_dir.exists():
+        return False
+    for fname in ("STATE.md", "manifest.json"):
+        fpath = scripts_dir / fname
+        if fpath.is_file():
+            try:
+                content = fpath.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                continue
+            if _RFC1918_SL_RE.search(content):
+                return True
+    return False
+
+
 class _SolverRuntimeContext:
     """Mutable per-challenge runtime binding; scoped via ContextVar for safe concurrency."""
 
@@ -460,6 +526,10 @@ class _SolverRuntimeContext:
         effective_step_limit: int | None = None,
         scripts_dir: Path | None = None,
         max_failed_flag_submits_per_slice: int = 3,
+        challenge: ChallengeSpec | None = None,
+        state: ChallengeCheckpoint | None = None,
+        peer_blocked_ips_getter: Callable[[], set[str]] | None = None,
+        on_container_ips_change: Callable[[set[str]], None] | None = None,
     ) -> None:
         self.adapter = adapter
         self.logger = logger
@@ -469,6 +539,10 @@ class _SolverRuntimeContext:
         self.current_step: int = current_step
         self.effective_step_limit: int | None = effective_step_limit
         self.scripts_dir: Path | None = scripts_dir
+        self.challenge: ChallengeSpec | None = challenge
+        self.state: ChallengeCheckpoint | None = state
+        self.peer_blocked_ips_getter: Callable[[], set[str]] | None = peer_blocked_ips_getter
+        self.on_container_ips_change: Callable[[set[str]], None] | None = on_container_ips_change
         self.solved_result: SubmitResult | None = None
         self.blackboard_progressed: bool = False
         self.rule_out_recorded: bool = False
@@ -903,6 +977,41 @@ class SolverLoop:
         def _get_active_blackboard() -> Blackboard | None:
             return (_ACTIVE_SOLVER_CTX.get() or self._ctx).blackboard
 
+        def _get_active_peer_blocked_ips() -> set[str]:
+            act = _ACTIVE_SOLVER_CTX.get() or self._ctx
+            getter = getattr(act, "peer_blocked_ips_getter", None)
+            if callable(getter):
+                try:
+                    return set(getter() or ())
+                except Exception:
+                    return set()
+            return set()
+
+        def _get_active_verified_stack() -> list[str]:
+            act = _ACTIVE_SOLVER_CTX.get() or self._ctx
+            bb = act.blackboard
+            if bb is None:
+                return []
+            ch_spec = getattr(act, "challenge", None)
+            st_cp = getattr(act, "state", None)
+            if ch_spec is not None and st_cp is not None:
+                try:
+                    return self.extract_verified_stack_fingerprints(ch_spec, st_cp)
+                except Exception:
+                    pass
+            try:
+                dummy_ch = ChallengeSpec(
+                    challenge_id=act.challenge_id or bb.challenge_id or "unknown",
+                    title="",
+                    category=act.category or getattr(bb, "category", "") or "web",
+                    description="",
+                    target_url="",
+                )
+                dummy_st = ChallengeCheckpoint(challenge_id=dummy_ch.challenge_id, blackboard=bb)
+                return self.extract_verified_stack_fingerprints(dummy_ch, dummy_st)
+            except Exception:
+                return []
+
         class _ScopedTargetHealthProxy:
             """ContextVar-scoped facade forwarding tool health signals to the active challenge's TargetHealthMonitor."""
 
@@ -976,6 +1085,10 @@ class SolverLoop:
                 tool.bind_blackboard_getter(_get_active_blackboard)
             if hasattr(tool, "bind_evidence_store") and callable(getattr(tool, "bind_evidence_store")):
                 tool.bind_evidence_store(self.evidence_store)
+            if hasattr(tool, "bind_peer_blocked_ips_getter") and callable(getattr(tool, "bind_peer_blocked_ips_getter")):
+                tool.bind_peer_blocked_ips_getter(_get_active_peer_blocked_ips)
+            if hasattr(tool, "bind_verified_stack_getter") and callable(getattr(tool, "bind_verified_stack_getter")):
+                tool.bind_verified_stack_getter(_get_active_verified_stack)
             self.registry.register(tool)
         if self.registry.get("update_blackboard") is None:
             self.registry.register(UpdateBlackboardTool(self._ctx))
@@ -1023,10 +1136,22 @@ class SolverLoop:
                 wt_obj.bind_challenge_getter(_get_active_challenge_id)
             if hasattr(wt_obj, "bind_category_getter") and callable(getattr(wt_obj, "bind_category_getter")):
                 wt_obj.bind_category_getter(_get_active_category)
+            if hasattr(wt_obj, "bind_step_limit_getter") and callable(getattr(wt_obj, "bind_step_limit_getter")):
+                wt_obj.bind_step_limit_getter(_get_active_step_limit)
+            if hasattr(wt_obj, "bind_scripts_dir_getter") and callable(getattr(wt_obj, "bind_scripts_dir_getter")):
+                wt_obj.bind_scripts_dir_getter(_get_active_scripts_dir)
             if hasattr(wt_obj, "bind_cwd_getter") and callable(getattr(wt_obj, "bind_cwd_getter")):
                 wt_obj.bind_cwd_getter(_get_active_cwd)
             if hasattr(wt_obj, "bind_target_health") and callable(getattr(wt_obj, "bind_target_health")):
                 wt_obj.bind_target_health(self.target_health_proxy)
+            if hasattr(wt_obj, "bind_blackboard_getter") and callable(getattr(wt_obj, "bind_blackboard_getter")):
+                wt_obj.bind_blackboard_getter(_get_active_blackboard)
+            if hasattr(wt_obj, "bind_evidence_store") and callable(getattr(wt_obj, "bind_evidence_store")):
+                wt_obj.bind_evidence_store(self.evidence_store)
+            if hasattr(wt_obj, "bind_peer_blocked_ips_getter") and callable(getattr(wt_obj, "bind_peer_blocked_ips_getter")):
+                wt_obj.bind_peer_blocked_ips_getter(_get_active_peer_blocked_ips)
+            if hasattr(wt_obj, "bind_verified_stack_getter") and callable(getattr(wt_obj, "bind_verified_stack_getter")):
+                wt_obj.bind_verified_stack_getter(_get_active_verified_stack)
 
     @staticmethod
     def _extract_runtime_signals(blackboard: Blackboard) -> str:
@@ -2051,6 +2176,13 @@ class SolverLoop:
                 state.previous_target_url = state.instance_target_url
             state.instance_target_url = None
             state.instance_connection_info = {}
+            act_ctx = _ACTIVE_SOLVER_CTX.get() or self._ctx
+            ip_cb = getattr(act_ctx, "on_container_ips_change", None)
+            if callable(ip_cb):
+                try:
+                    ip_cb(set())
+                except Exception:
+                    pass
             if on_lifecycle_event is not None:
                 on_lifecycle_event("closed", close_ok)
             for tool_name in self.registry.list_names():
@@ -2111,6 +2243,34 @@ class SolverLoop:
             self._ctx.effective_step_limit = effective_steps
         return effective_steps, cost_mult
 
+    def _effective_pro_takeover_max(
+        self,
+        challenge: ChallengeSpec,
+        state: ChallengeCheckpoint,
+        *,
+        stall_slices_since_last_takeover: int = 0,
+    ) -> int:
+        """Compute effective Pro Takeover quota with bounded multi-stage (total_flags >= 4) extension."""
+        cfg_takeover_max = int(self.settings.budget.pro_takeover_max_per_challenge)
+        eff_total = _bb_effective_total_flags(state.blackboard, challenge.total_flags)
+        max_mult = float(getattr(self.settings.budget, "multi_flag_max_multiplier", 6.0) or 6.0)
+        if cfg_takeover_max > 0 and (state.multi_flag_detected or eff_total > 1):
+            base_eff_max = min(max(1, int(max_mult)), max(cfg_takeover_max, eff_total))
+        else:
+            base_eff_max = cfg_takeover_max
+        if cfg_takeover_max > 0 and eff_total >= 4:
+            eff_correct = max(
+                int(getattr(challenge, "correct_flags", 0) or 0),
+                _bb_effective_correct_flags(state.blackboard),
+            )
+            stage_bonus = min(
+                3,
+                max(0, eff_correct) + (1 if stall_slices_since_last_takeover >= 2 else 0),
+            )
+            hard_cap = max(base_eff_max + 3, eff_total + 2)
+            return min(hard_cap, base_eff_max + stage_bonus)
+        return base_eff_max
+
     async def solve_challenge(
         self,
         challenge: ChallengeSpec,
@@ -2130,6 +2290,8 @@ class SolverLoop:
         on_lifecycle_event: Callable[[str, bool], None] | None = None,
         on_category_refined: Callable[[str, str], None] | None = None,
         solved_challenges_count: int | None = None,
+        peer_blocked_ips_getter: Callable[[], set[str]] | None = None,
+        on_container_ips_change: Callable[[set[str]], None] | None = None,
     ) -> SolveOutcome:
         """Run or resume solving a single challenge via Cairn DAG or legacy ReAct."""
         loaded: ChallengeCheckpoint | None = self.checkpoints.load_challenge_state(
@@ -2249,6 +2411,20 @@ class SolverLoop:
             state.instance_close_unknown = False
             state.instance_target_url = new_url
             state.instance_connection_info = dict(instance.connection_info or {})
+            if callable(on_container_ips_change):
+                ip_sources: list[Any] = [new_url, instance.connection_info]
+                if isinstance(getattr(instance, "metadata", None), dict):
+                    for mk in ("extra_targets", "service_urls", "connection_info"):
+                        if mk in instance.metadata:
+                            ip_sources.append(instance.metadata[mk])
+                if isinstance(challenge.metadata, dict):
+                    for mk in ("extra_targets", "service_urls", "connection_info"):
+                        if mk in challenge.metadata:
+                            ip_sources.append(challenge.metadata[mk])
+                try:
+                    on_container_ips_change(_extract_ipv4_literals_sl(ip_sources))
+                except Exception:
+                    pass
             state.container_started_mono = time.monotonic()
             inst_rem_raw = (
                 instance.metadata.get("remaining_sec")
@@ -2346,12 +2522,18 @@ class SolverLoop:
             challenge_id=challenge.challenge_id,
             category=str(challenge.category or ""),
             blackboard=state.blackboard,
+            current_step=state.global_step,
             effective_step_limit=eff_step_limit,
             scripts_dir=scripts_dir_active,
             max_failed_flag_submits_per_slice=max_failed_slice,
+            challenge=challenge,
+            state=state,
+            peer_blocked_ips_getter=peer_blocked_ips_getter,
+            on_container_ips_change=on_container_ips_change,
         )
         self._ctx.challenge_id = challenge.challenge_id
         self._ctx.blackboard = state.blackboard
+        self._ctx.current_step = state.global_step
         self._ctx.effective_step_limit = eff_step_limit
         self._ctx.scripts_dir = scripts_dir_active
         self._ctx.failed_flag_submits_this_slice = 0
@@ -2431,6 +2613,11 @@ class SolverLoop:
                 self._save_checkpoint(state)
                 raise
             finally:
+                if not state.instance_started and callable(on_container_ips_change):
+                    try:
+                        on_container_ips_change(set())
+                    except Exception:
+                        pass
                 for reg in (self.registry, self.intent_worker.registry):
                     for t_name in reg.list_names():
                         tobj = reg.get(t_name)
@@ -2813,6 +3000,18 @@ class SolverLoop:
         state.previous_target_url = new_url
         state.instance_target_url = new_url
         state.instance_connection_info = dict(new_inst.connection_info or {})
+        act_ctx_rot = _ACTIVE_SOLVER_CTX.get() or self._ctx
+        ip_cb_rot = getattr(act_ctx_rot, "on_container_ips_change", None)
+        if callable(ip_cb_rot):
+            try:
+                rot_sources: list[Any] = [new_url, new_inst.connection_info]
+                if isinstance(getattr(new_inst, "metadata", None), dict):
+                    for mk in ("extra_targets", "service_urls", "connection_info"):
+                        if mk in new_inst.metadata:
+                            rot_sources.append(new_inst.metadata[mk])
+                ip_cb_rot(_extract_ipv4_literals_sl(rot_sources))
+            except Exception:
+                pass
         state.instance_generation += 1
         state.container_started_mono = time.monotonic()
         if hasattr(state.blackboard, "invalidate_stale_sessions"):
@@ -3494,6 +3693,47 @@ class SolverLoop:
         force_wrapup_on_exhaust: bool = False,
     ) -> tuple[bool, str | None, str]:
         """Execute a bounded clean-window ReAct sequence (used by Bootstrap, Deep Pro & Pro Takeover)."""
+        if ctx.blackboard is None:
+            ctx.blackboard = state.blackboard
+        if not ctx.challenge_id:
+            ctx.challenge_id = challenge.challenge_id
+        ctx.current_step = state.global_step
+        ctx.challenge = challenge
+        ctx.state = state
+        with _scoped_solver_ctx(ctx):
+            return await self._run_react_window_inner(
+                challenge=challenge,
+                state=state,
+                tier=tier,
+                role=role,
+                messages=messages,
+                max_steps=max_steps,
+                round_deadline=round_deadline,
+                phase=phase,
+                global_step_limit=global_step_limit,
+                scope_key=scope_key,
+                ctx=ctx,
+                steps_executed_ref=steps_executed_ref,
+                force_wrapup_on_exhaust=force_wrapup_on_exhaust,
+            )
+
+    async def _run_react_window_inner(
+        self,
+        *,
+        challenge: ChallengeSpec,
+        state: ChallengeCheckpoint,
+        tier: ModelTier,
+        role: str,
+        messages: list[dict[str, Any]],
+        max_steps: int,
+        round_deadline: float | None,
+        phase: SchedulePhase,
+        global_step_limit: int | None,
+        scope_key: str,
+        ctx: _SolverRuntimeContext,
+        steps_executed_ref: list[int],
+        force_wrapup_on_exhaust: bool = False,
+    ) -> tuple[bool, str | None, str]:
         tool_schemas = self.registry.openai_schemas()
         local_steps = 0
         window_progressed = False
@@ -4465,6 +4705,9 @@ class SolverLoop:
             t_cur_r = _bb_effective_total_flags(state.blackboard, challenge.total_flags)
             r_cur_r = _bb_remaining_flags(state.blackboard, challenge.total_flags)
             pivot_note_r = ""
+            gen_rfc1918_warn = ""
+            if state.instance_generation > 1 and _has_rfc1918_in_solve_scripts(scripts_dir_path):
+                gen_rfc1918_warn = f"{_GEN_RFC1918_WARNING}\n"
             if state.instance_generation > 1 and stale_pivots_marked:
                 pivot_note_r = (
                     f"\n- 内网跳板提醒: 检测到 {len(stale_pivots_marked)} 条 RFC1918 内网线索已标记 `[需重探]`；"
@@ -4476,6 +4719,7 @@ class SolverLoop:
                 {
                     "role": "user",
                     "content": (
+                        f"{gen_rfc1918_warn}"
                         f"[容器 TTL 轮换/切片恢复通知 gen={state.instance_generation}]\n"
                         f"- 新靶机目标地址: {challenge.target_url or '暂无'}\n"
                         f"- 当前连接信息: {conn_str_r}\n"
@@ -4543,6 +4787,9 @@ class SolverLoop:
         progress_seen_in_slice = False
         no_tool_nudge_count = 0
         early_stop_nudge_count = 0
+        continue_nudge_count_in_slice = 0
+        last_continue_nudge_progress: tuple[int, int, int] | None = None
+        last_continue_nudge_tool_calls: int | None = None
         sole_task_soft_continues = 0
         supervisor_grace_steps = max(
             1, int(getattr(self.settings.budget, "continuous_supervisor_grace_steps", 5) or 5)
@@ -4563,13 +4810,11 @@ class SolverLoop:
             nonlocal pending_supervisor_eval, pending_supervisor_grace_steps
             nonlocal progress_seen_in_slice, rule_out_credit_streak
 
-            cfg_takeover_max = int(self.settings.budget.pro_takeover_max_per_challenge)
-            eff_total_tk = _bb_effective_total_flags(state.blackboard, challenge.total_flags)
-            max_mult_tk = float(getattr(self.settings.budget, "multi_flag_max_multiplier", 6.0) or 6.0)
-            if cfg_takeover_max > 0 and (state.multi_flag_detected or eff_total_tk > 1):
-                eff_takeover_max = min(max(1, int(max_mult_tk)), max(cfg_takeover_max, eff_total_tk))
-            else:
-                eff_takeover_max = cfg_takeover_max
+            eff_takeover_max = self._effective_pro_takeover_max(
+                challenge,
+                state,
+                stall_slices_since_last_takeover=consecutive_zero_progress_reviews,
+            )
             pro_cooldown_steps = max(0, int(self.settings.budget.pro_takeover_cooldown_steps))
             pro_cooldown_ok = (
                 state.pro_takeover_used == 0
@@ -5106,24 +5351,45 @@ class SolverLoop:
                     self._save_checkpoint(state)
                     continue
 
-                if (early_stop_nudge_count + no_tool_nudge_count) < 3:
-                    no_tool_nudge_count += 1
-                    total_nudges_disp = early_stop_nudge_count + no_tool_nudge_count
-                    stagnant_steps_in_slice += 1
-                    mode_tag = (
-                        "[单题流式继续深挖]"
-                        if effective_schedule_mode == "single_challenge_stream"
-                        else "[继续实证推进]"
-                    )
-                    _append_user_message_folding(
-                        state.messages,
-                        (
-                            f"{mode_tag} 禁止提前无工具停止（第 {total_nudges_disp}/3 次提醒），"
-                            "请重新审视黑板线索并换路调用工具继续推进。"
+                if (early_stop_nudge_count + no_tool_nudge_count) < 3 and continue_nudge_count_in_slice < 2:
+                    cur_cont_snap = (
+                        sum(
+                            len(getattr(f, "evidence_refs", None) or ())
+                            for f in state.blackboard.verified_only()
                         ),
+                        len(state.blackboard.attack_surface)
+                        + len(getattr(state.blackboard, "found_credentials", None) or ()),
+                        _bb_effective_correct_flags(state.blackboard),
                     )
-                    self._save_checkpoint(state)
-                    continue
+                    zero_delta_since_prev = (
+                        last_continue_nudge_progress is not None
+                        and last_continue_nudge_tool_calls is not None
+                        and tool_calls_in_slice > last_continue_nudge_tool_calls
+                        and cur_cont_snap[0] <= last_continue_nudge_progress[0]
+                        and cur_cont_snap[1] <= last_continue_nudge_progress[1]
+                        and cur_cont_snap[2] <= last_continue_nudge_progress[2]
+                    )
+                    if not zero_delta_since_prev:
+                        continue_nudge_count_in_slice += 1
+                        last_continue_nudge_progress = cur_cont_snap
+                        last_continue_nudge_tool_calls = tool_calls_in_slice
+                        no_tool_nudge_count += 1
+                        total_nudges_disp = early_stop_nudge_count + no_tool_nudge_count
+                        stagnant_steps_in_slice += 1
+                        mode_tag = (
+                            "[单题流式继续深挖]"
+                            if effective_schedule_mode == "single_challenge_stream"
+                            else "[继续实证推进]"
+                        )
+                        _append_user_message_folding(
+                            state.messages,
+                            (
+                                f"{mode_tag} 禁止提前无工具停止（第 {total_nudges_disp}/3 次提醒），"
+                                "请重新审视黑板线索并换路调用工具继续推进。"
+                            ),
+                        )
+                        self._save_checkpoint(state)
+                        continue
 
                 if _try_sole_task_inplace_continue("continuous_model_stopped"):
                     continue
@@ -6341,13 +6607,11 @@ class SolverLoop:
                         "is_small_suite": is_small_suite,
                     },
                 )
-            cfg_takeover_max = int(self.settings.budget.pro_takeover_max_per_challenge)
-            eff_total_cairn_tk = _bb_effective_total_flags(state.blackboard, challenge.total_flags)
-            max_mult_cairn_tk = float(getattr(self.settings.budget, "multi_flag_max_multiplier", 6.0) or 6.0)
-            if cfg_takeover_max > 0 and (state.multi_flag_detected or eff_total_cairn_tk > 1):
-                eff_takeover_max = min(max(1, int(max_mult_cairn_tk)), max(cfg_takeover_max, eff_total_cairn_tk))
-            else:
-                eff_takeover_max = cfg_takeover_max
+            eff_takeover_max = self._effective_pro_takeover_max(
+                challenge,
+                state,
+                stall_slices_since_last_takeover=state.stagnant_rounds,
+            )
             pro_cooldown_steps = max(0, int(self.settings.budget.pro_takeover_cooldown_steps))
             pro_cooldown_ok = (
                 state.pro_takeover_used == 0

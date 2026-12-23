@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 import httpx
@@ -20,6 +20,12 @@ from tihu_agent.tools.base import (
     set_active_tool_scope,
     truncate_output,
 )
+from tihu_agent.tools.bash_tool import (
+    CROSS_CHALLENGE_IP_BLOCKED_SUMMARY,
+    CROSS_CHALLENGE_IP_ERROR,
+)
+
+_LOOPBACK_HOSTS_EXCLUDE = frozenset({"127.0.0.1", "0.0.0.0", "::1", "localhost"})
 
 
 class HttpTool(BaseTool):
@@ -93,10 +99,40 @@ class HttpTool(BaseTool):
         self._lru_seq: int = 0
         # Optional TargetHealthMonitor binding (duck typing; unset = behaviour unchanged).
         self._target_health: Any = None
+        self._peer_blocked_ips_getter: Callable[[], set[str]] | None = None
 
     def bind_target_health(self, monitor: Any | None) -> None:
         """Optionally mount a TargetHealthMonitor-like object (hasattr duck typing)."""
         self._target_health = monitor
+
+    def bind_peer_blocked_ips_getter(self, getter: Callable[[], set[str]] | None) -> None:
+        """Optionally bind a getter returning peer challenge container IPs to hard-block."""
+        self._peer_blocked_ips_getter = getter
+
+    def _is_peer_blocked_url(self, url: str) -> bool:
+        getter = self._peer_blocked_ips_getter
+        if getter is None:
+            return False
+        try:
+            raw = getter()
+        except Exception:
+            return False
+        if not raw:
+            return False
+        blocked = {
+            str(ip or "").strip().lower().strip("[]")
+            for ip in raw
+            if str(ip or "").strip()
+        } - _LOOPBACK_HOSTS_EXCLUDE
+        if not blocked:
+            return False
+        try:
+            host = (urlsplit(url).hostname or "").strip().lower().strip("[]")
+        except ValueError:
+            return False
+        if not host or host in _LOOPBACK_HOSTS_EXCLUDE:
+            return False
+        return host in blocked
 
     @staticmethod
     def _extract_host_port(url: str) -> str | None:
@@ -315,6 +351,12 @@ class HttpTool(BaseTool):
             return ToolResult(ok=False, summary="Empty URL.", error="empty_url")
         if not (url.startswith("http://") or url.startswith("https://")):
             return ToolResult(ok=False, summary=f"Invalid HTTP URL scheme: {url}", error="invalid_url")
+        if self._is_peer_blocked_url(url):
+            return ToolResult(
+                ok=False,
+                summary=CROSS_CHALLENGE_IP_BLOCKED_SUMMARY,
+                error=CROSS_CHALLENGE_IP_ERROR,
+            )
 
         method = str(kwargs.get("method", "GET")).upper()
         if self.read_only and method not in self._READ_ONLY_METHODS:

@@ -1,4 +1,4 @@
-"""Aliyun Agent Challenge Appendix A/B/C static & container preflight verifier (v0.9.0-rc2)."""
+"""Aliyun Agent Challenge Appendix A/B/C static & container preflight verifier (v1.0.0)."""
 
 from __future__ import annotations
 
@@ -72,6 +72,54 @@ def run_static_checks(project_root: Path = PROJECT_ROOT) -> list[dict[str, Any]]
 
     sleigh_ok = "SLEIGHHOME=/usr/local/share/radare2/r2ghidra_sleigh" in df_text
     results.append(_check("dockerfile_sleighhome", sleigh_ok, "SLEIGHHOME env present"))
+
+    # Offline RAG cache & pure-wheel deps declared in Dockerfile
+    fastembed_env_ok = "FASTEMBED_CACHE_PATH=/opt/fastembed_cache" in df_text
+    hf_offline_ok = "HF_HUB_OFFLINE=1" in df_text
+    with_vectors_ok = "--with-vectors" in df_text
+    results.append(
+        _check(
+            "dockerfile_offline_rag_env_and_vectors",
+            fastembed_env_ok and hf_offline_ok and with_vectors_ok,
+            (
+                f"FASTEMBED_CACHE_PATH={fastembed_env_ok}, "
+                f"HF_HUB_OFFLINE={hf_offline_ok}, --with-vectors={with_vectors_ok}"
+            ),
+        )
+    )
+
+    expected_pure_wheel_deps = (
+        "sqlite-vec",
+        "fastembed",
+        "pymysql",
+        "psycopg2-binary",
+        "redis",
+        "paramiko",
+        "boto3",
+        "lxml",
+        "sympy",
+    )
+    missing_deps = [dep for dep in expected_pure_wheel_deps if f'"{dep}"' not in df_text]
+    results.append(
+        _check(
+            "dockerfile_v1_pure_wheel_deps",
+            not missing_deps,
+            f"checked={len(expected_pure_wheel_deps)}, missing={missing_deps}",
+        )
+    )
+
+    # CI image size gates (< 8 GiB uncompressed, < 3.6 GiB compressed)
+    ci_workflow = project_root / ".github" / "workflows" / "build-image.yml"
+    ci_text = ci_workflow.read_text(encoding="utf-8") if ci_workflow.is_file() else ""
+    uncompressed_gate_ok = "8589934592" in ci_text
+    compressed_gate_ok = "3865470566" in ci_text
+    results.append(
+        _check(
+            "ci_image_size_gates_v1",
+            uncompressed_gate_ok and compressed_gate_ok,
+            f"uncompressed_8gib={uncompressed_gate_ok}, compressed_3_6gib={compressed_gate_ok}",
+        )
+    )
 
     chmod_idx = df_text.find("chmod 0755 /app/scripts/entrypoint_supervisor.sh")
     ro_idx = df_text.find("chmod -R a-w")
@@ -267,6 +315,17 @@ def run_container_checks(project_root: Path = PROJECT_ROOT) -> list[dict[str, An
     sup_bin = Path("/app/scripts/entrypoint_supervisor.sh")
     sup_exec_ok = sup_bin.is_file() and os.access(sup_bin, os.X_OK)
     results.append(_check("container_supervisor_executable", sup_exec_ok, str(sup_bin)))
+
+    fastembed_dir = Path(os.environ.get("FASTEMBED_CACHE_PATH", "/opt/fastembed_cache"))
+    fastembed_readable = fastembed_dir.is_dir() and os.access(fastembed_dir, os.R_OK)
+    hf_offline = os.environ.get("HF_HUB_OFFLINE", "")
+    results.append(
+        _check(
+            "container_offline_fastembed_cache",
+            fastembed_readable and hf_offline == "1",
+            f"cache_dir={fastembed_dir}, readable={fastembed_readable}, HF_HUB_OFFLINE={hf_offline!r}",
+        )
+    )
 
     return results
 

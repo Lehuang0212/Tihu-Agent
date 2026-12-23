@@ -331,6 +331,7 @@ class TestV070CoreUpgrade(unittest.IsolatedAsyncioTestCase):
             bb_a.add_fact(
                 "Detected Werkzeug/3.0 Jinja2 SSTI on /render from http://10.0.50.12:8080/render flag{secret_leak} sk-1234567890abcdef",
                 evidence="server header + {{7*7}} -> 49",
+                evidence_refs=["http_client:step1"],
                 step=1,
             )
             bb_a.rule_out("/admin", reason="403 Forbidden from 192.168.10.22:9000", step=2)
