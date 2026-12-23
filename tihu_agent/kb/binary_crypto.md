@@ -21,7 +21,7 @@
 静态分析 3~5 步仍无符号/字符串线索 → 转 `strace`/`ltrace` 动态观察系统调用与库调用；同一校验函数逆向 2 步无进展 → `rule_out` 当前猜想换入口（如从 check 函数转向输入解析）。同一报错连续 2 次立即终止该 exploit 路线；单函数深析外包 `run_subagent`（含 binary_inspect/python_exec/code_inspect）。
 
 ## 密码类题型速查（crypto quick reference rsa aes hash extension prng lcg）
-常见题型：对称加密已知明文推密钥（AES/XOR 复用）、RSA 小 e/共模/p 与 q 相邻（`pycryptodome` + `z3` 求解）、哈希长度扩展、PRNG 种子可预测（恢复种子重放）、编码嵌套（base64/hex/rot 多层解包）。一律 `python_exec` 脚本化并 `save_name` 复用；验证输出格式符合 Flag 规律后再 `submit_flag`。
+常见题型：对称加密已知明文推密钥（AES/XOR 复用）、RSA 小 e/共模/p 与 q 相邻（`pycryptodome` + `z3` 求解）、哈希长度扩展、PRNG 种子可预测（恢复种子重放）、编码嵌套（base64/hex/rot 多层解包）。代数/数论求解**已装 `sympy`**：`python_exec` `from sympy import symbols, solve; from sympy.ntheory.residue_ntheory import discrete_log; x=symbols('x'); solve(eq_list, [x,...])` 解方程组/LCG 恢复种子/求逆元（`sympy.mod_inverse(a, n)`），小模数离散对数用 `discrete_log(<n>, <a>, <g>)`；判定：solve 返回整数解即候选密钥/种子，代入原式验证后再 `submit_flag`。一律 `python_exec` 脚本化并 `save_name` 复用；验证输出格式符合 Flag 规律后再 `submit_flag`。
 
 ## Tsecbench v1 高频 Crypto 算法快速识别与脚本模板索引（crypto identification RSA AES LCG z3）
 按「识别信号 → 最小脚本入口（`python_exec`，`save_name` 存模板）」索引；通用脚手架见「密码类题型速查」「算法逆向与 z3 约束求解」节，不重复展开。RSA：① e=3 且明文低熵 → 直接开立方（**未装 gmpy2/yafu，无外网 factordb，禁止调用**，用标准库整数开 k 次方 helper）；② 共模（同 N 不同 e、gcd(e1,e2)=1）→ 扩展欧几里得合并指数；③ d 过小（e 大、N 与 e 差悬殊）→ Wiener 连分数逼近；④ 分解：pycryptodome 读 N 后——`math.isqrt` 小因子/费马法（p、q 相邻素数）试探 + Pollard p−1（B1 从 1e4 起步翻倍）+ z3 建 `p*q==N` 约束求解小参数量场景。开立方可执行脚本（`python_exec`，`save_name` 复用）：
