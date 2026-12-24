@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -32,7 +33,7 @@ from tihu_agent.evaluation.docs_index import (  # noqa: E402
     _tokens_to_fts_text,
 )
 
-_DEFAULT_VECTOR_MODEL = "intfloat/multilingual-e5-small"
+_DEFAULT_VECTOR_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 _VECTOR_DIM = 384
 _INTRO_KEEP_KEYWORDS = (
     "fingerprint",
@@ -675,24 +676,38 @@ def build_offline_kb(
                         "rowid INTEGER PRIMARY KEY, doc_id TEXT, span TEXT, mode TEXT, "
                         "domain_group TEXT, title TEXT, content TEXT, challenge_id TEXT)"
                     )
-                    embedder = TextEmbedding(model_name=vector_model)
+                    cache_dir = os.environ.get("FASTEMBED_CACHE_PATH", "").strip() or None
+                    embed_kwargs: dict[str, Any] = {
+                        "model_name": vector_model,
+                        "threads": max(1, os.cpu_count() or 2),
+                    }
+                    if cache_dir:
+                        embed_kwargs["cache_dir"] = cache_dir
+                    if os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in ("1", "true"):
+                        embed_kwargs["local_files_only"] = True
+                    try:
+                        embedder = TextEmbedding(**embed_kwargs)
+                    except TypeError:
+                        embed_kwargs.pop("local_files_only", None)
+                        embedder = TextEmbedding(**embed_kwargs)
+                    use_e5_prefix = "e5" in vector_model.lower()
                     passages = [
-                        f"passage: {title}\n{content}"
+                        (f"passage: {title}\n{content[:1000]}" if use_e5_prefix else f"{title}\n{content[:1000]}")
                         for _, _, _, _, title, content in vec_meta_rows
                     ]
-                    batch_size = 64
+                    batch_size = 128
                     rowid_seq = 1
                     vec_inserts: list[tuple[int, bytes]] = []
                     map_inserts: list[tuple[int, str, str, str, str, str, str, str]] = []
                     for start in range(0, len(passages), batch_size):
                         batch_texts = passages[start : start + batch_size]
                         batch_meta = vec_meta_rows[start : start + batch_size]
-                        embs = list(embedder.embed(batch_texts))
+                        embs = list(embedder.embed(batch_texts, batch_size=batch_size))
                         for emb, meta in zip(embs, batch_meta):
                             q_blob = _quantize_embedding_int8(emb)
                             d_id, sp, cm, dg, ttl, cnt = meta
                             vec_inserts.append((rowid_seq, q_blob))
-                            map_inserts.append((rowid_seq, d_id, sp, cm, dg, ttl, cnt, ""))
+                            map_inserts.append((rowid_seq, d_id, sp, cm, dg, ttl, cnt[:1600], ""))
                             rowid_seq += 1
                     conn.executemany(
                         "INSERT INTO kb_vec (rowid, embedding) VALUES (?, ?)",

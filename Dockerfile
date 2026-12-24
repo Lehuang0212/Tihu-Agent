@@ -289,7 +289,7 @@ RUN bash -c ' \
         export HF_ENDPOINT="https://hf-mirror.com"; \
         echo "Using HuggingFace mirror: ${HF_ENDPOINT}"; \
     fi; \
-    FASTEMBED_CACHE_PATH=/opt/fastembed_cache python -c "from fastembed import TextEmbedding; m = TextEmbedding(model_name=\"intfloat/multilingual-e5-small\", cache_dir=\"/opt/fastembed_cache\"); v = list(m.embed([\"warmup\"])); print(\"fastembed_warmup_dim=\", len(v[0]))"; \
+    FASTEMBED_CACHE_PATH=/opt/fastembed_cache python -c "from fastembed import TextEmbedding; m = TextEmbedding(model_name=\"sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2\", cache_dir=\"/opt/fastembed_cache\"); v = list(m.embed([\"warmup\"])); print(\"fastembed_warmup_dim=\", len(v[0]))"; \
     chmod -R a+rX /opt/fastembed_cache \
 '
 
@@ -348,7 +348,7 @@ RUN bash -c ' \
     echo "[tihu-check 7/8] offline RAG cache & v1.0.0 pure-wheel imports"; \
     test -d /opt/fastembed_cache && test -r /opt/fastembed_cache; \
     test -n "$(find /opt/fastembed_cache -type f -readable 2>/dev/null | head -n 1)"; \
-    python -c "import sqlite_vec, fastembed, pymysql, psycopg2, redis, paramiko, boto3, lxml, sympy; print(\"v1_deps_ok\")"; \
+    python -c "import sqlite_vec, fastembed, pymysql, psycopg2, redis, paramiko, boto3, lxml, sympy; m = fastembed.TextEmbedding(model_name=\"sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2\", cache_dir=\"/opt/fastembed_cache\", local_files_only=True); v = list(m.embed([\"offline_check\"])); assert len(v[0]) == 384; print(\"v1_deps_and_offline_embed_ok dim=\", len(v[0]))"; \
     echo "[tihu-check 8/8] cleanup"; \
     rm -f /tmp/tihu_r2_ldd.txt /tmp/tihu_ghidra_ldd.txt /tmp/tihu_lc.txt /tmp/pdg_tihu_help.txt /tmp/pdg_tihu_real.txt; \
     echo "[tihu-check] ALL PASSED" \

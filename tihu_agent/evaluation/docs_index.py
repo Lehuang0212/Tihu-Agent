@@ -419,7 +419,7 @@ _ADVISORY_GENERIC_NON_PRODUCT_TOKENS: frozenset[str] = frozenset(
 _COMMUNITY_PREFIX = "[参考假设·须结合靶机实证] "
 _MAX_QUERY_CHARS = 512
 _RRF_K = 60.0
-_DEFAULT_VECTOR_MODEL = "intfloat/multilingual-e5-small"
+_DEFAULT_VECTOR_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 _VECTOR_DIM = 384
 _CACHE_LOCK = threading.RLock()
 _PREBUILT_CONN_CACHE: dict[tuple[str, int, int], tuple[sqlite3.Connection, threading.Lock]] = {}
@@ -1714,6 +1714,7 @@ def _quantize_embedding_int8(vec: Sequence[float]) -> bytes:
 def _find_local_fastembed_cache(model_name: str) -> str | None:
     """Return an existing local cache directory containing the model (strictly offline)."""
     model_slug = model_name.replace("/", "--").lower()
+    repo_slug = model_name.rsplit("/", 1)[-1].lower()
     env_cache = os.environ.get("FASTEMBED_CACHE_PATH", "").strip()
     candidates: list[Path] = []
     if env_cache:
@@ -1729,7 +1730,7 @@ def _find_local_fastembed_cache(model_name: str) -> str | None:
         try:
             for child in base.iterdir():
                 c_low = child.name.lower()
-                if model_slug in c_low and child.is_dir():
+                if (model_slug in c_low or (repo_slug and repo_slug in c_low)) and child.is_dir():
                     if any(child.rglob("*.onnx")) or any(child.rglob("model.safetensors")):
                         return str(base)
         except OSError:
@@ -1749,35 +1750,32 @@ def _get_offline_embedder(model_name: str) -> Any | None:
         cached = _EMBEDDER_CACHE.get(emb_key)
         if cached is not None:
             return cached
-    try:
-        from fastembed import TextEmbedding  # type: ignore[import-untyped]
-    except Exception:
-        with _CACHE_LOCK:
-            _EMBEDDER_FAILED_KEYS.add(emb_key)
-        return None
-    prev_hf_offline = os.environ.get("HF_HUB_OFFLINE")
-    os.environ["HF_HUB_OFFLINE"] = "1"
-    try:
         try:
-            embedder = TextEmbedding(
-                model_name=model_name,
-                cache_dir=cache_dir,
-                local_files_only=True,
-            )
-        except TypeError:
-            embedder = TextEmbedding(model_name=model_name, cache_dir=cache_dir)
-    except Exception:
-        with _CACHE_LOCK:
+            from fastembed import TextEmbedding  # type: ignore[import-untyped]
+        except Exception:
             _EMBEDDER_FAILED_KEYS.add(emb_key)
-        return None
-    finally:
-        if prev_hf_offline is None:
-            os.environ.pop("HF_HUB_OFFLINE", None)
-        else:
-            os.environ["HF_HUB_OFFLINE"] = prev_hf_offline
-    with _CACHE_LOCK:
+            return None
+        prev_hf_offline = os.environ.get("HF_HUB_OFFLINE")
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        try:
+            try:
+                embedder = TextEmbedding(
+                    model_name=model_name,
+                    cache_dir=cache_dir,
+                    local_files_only=True,
+                )
+            except TypeError:
+                embedder = TextEmbedding(model_name=model_name, cache_dir=cache_dir)
+        except Exception:
+            _EMBEDDER_FAILED_KEYS.add(emb_key)
+            return None
+        finally:
+            if prev_hf_offline is None:
+                os.environ.pop("HF_HUB_OFFLINE", None)
+            else:
+                os.environ["HF_HUB_OFFLINE"] = prev_hf_offline
         _EMBEDDER_CACHE[emb_key] = embedder
-    return embedder
+        return embedder
 
 
 def _query_vector_table(
@@ -1835,7 +1833,8 @@ def _query_vector_table(
         return []
 
     try:
-        raw_vecs = list(embedder.embed([f"query: {query}"]))
+        q_input = f"query: {query}" if "e5" in model_name.lower() else query
+        raw_vecs = list(embedder.embed([q_input]))
         if not raw_vecs:
             return []
         q_blob = _quantize_embedding_int8(raw_vecs[0])
@@ -1846,9 +1845,12 @@ def _query_vector_table(
         raw_rows = conn.execute(
             """
             SELECT m.doc_id, m.span, m.mode, m.domain_group, m.title, m.content, v.distance
-            FROM kb_vec v
+            FROM (
+                SELECT rowid, distance
+                FROM kb_vec
+                WHERE embedding MATCH ? AND k = ?
+            ) v
             JOIN kb_vec_map m ON m.rowid = v.rowid
-            WHERE v.embedding MATCH ? AND k = ?
             ORDER BY v.distance ASC
             """,
             (q_blob, int(top_k)),

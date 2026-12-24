@@ -84,7 +84,7 @@ jobs:
             --sources-dir "${KB_SRC}" \
             --output tihu_agent/kb/prebuilt_kb.sqlite \
             --corpus-version "${IMAGE_TAG}" \
-            --max-db-mb 120 \
+            --max-db-mb 200 \
             --with-vectors
           ls -lh tihu_agent/kb/prebuilt_kb.sqlite
           rm -rf "${KB_SRC}"
@@ -145,7 +145,7 @@ jobs:
 
           with contextlib.closing(sqlite3.connect("file:/app/tihu_agent/kb/prebuilt_kb.sqlite?mode=ro", uri=True)) as conn:
               meta = dict(conn.execute("SELECT key, value FROM kb_meta").fetchall())
-          print("kb_meta=", meta.get("total_entries"), meta.get("mode_counts"))
+          print("kb_meta=", meta.get("total_entries"), "vector_count=", meta.get("vector_count"), meta.get("mode_counts"))
           h1 = search_docs("suid find", mode="payload")
           h2 = search_docs("cve", mode="advisory")
           h3 = search_docs("impacket", mode="payload")
@@ -153,6 +153,7 @@ jobs:
           h_zh = search_docs("权限提升 suid")
           print("kb_hits=", len(h1), len(h2), len(h3), len(h4), "kb_zh_hits=", len(h_zh))
           assert int(meta.get("total_entries", 0)) > 0
+          assert int(meta.get("vector_count", 0)) > 0, f"Expected baked vectors, got meta={meta}"
           assert len(h1) >= 1 and len(h2) >= 1 and len(h3) >= 1 and len(h4) >= 1
           assert len(h_zh) >= 1
           PY
