@@ -151,11 +151,12 @@ jobs:
           h3 = search_docs("impacket", mode="payload")
           h4 = search_docs("r2ghidra")
           h_zh = search_docs("权限提升 suid")
-          print("kb_hits=", len(h1), len(h2), len(h3), len(h4), "kb_zh_hits=", len(h_zh))
+          h_zh_pure = search_docs("特权升级 提权")
+          print("kb_hits=", len(h1), len(h2), len(h3), len(h4), "kb_zh_hits=", len(h_zh), len(h_zh_pure))
           assert int(meta.get("total_entries", 0)) > 0
           assert int(meta.get("vector_count", 0)) > 0, f"Expected baked vectors, got meta={meta}"
           assert len(h1) >= 1 and len(h2) >= 1 and len(h3) >= 1 and len(h4) >= 1
-          assert len(h_zh) >= 1
+          assert len(h_zh) >= 1 and len(h_zh_pure) >= 1
           PY
           python scripts/aliyun_preflight.py --mode container
           EOF

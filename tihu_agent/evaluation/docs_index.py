@@ -1848,7 +1848,7 @@ def _query_vector_table(
             FROM (
                 SELECT rowid, distance
                 FROM kb_vec
-                WHERE embedding MATCH ? AND k = ?
+                WHERE embedding MATCH vec_int8(?) AND k = ?
             ) v
             JOIN kb_vec_map m ON m.rowid = v.rowid
             ORDER BY v.distance ASC

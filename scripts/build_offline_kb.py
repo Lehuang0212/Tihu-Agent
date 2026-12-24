@@ -692,33 +692,35 @@ def build_offline_kb(
                         embedder = TextEmbedding(**embed_kwargs)
                     use_e5_prefix = "e5" in vector_model.lower()
                     passages = [
-                        (f"passage: {title}\n{content[:1000]}" if use_e5_prefix else f"{title}\n{content[:1000]}")
+                        (f"passage: {title}\n{content[:512]}" if use_e5_prefix else f"{title}\n{content[:512]}")
                         for _, _, _, _, title, content in vec_meta_rows
                     ]
                     batch_size = 128
                     rowid_seq = 1
-                    vec_inserts: list[tuple[int, bytes]] = []
-                    map_inserts: list[tuple[int, str, str, str, str, str, str, str]] = []
+                    total_inserted = 0
                     for start in range(0, len(passages), batch_size):
                         batch_texts = passages[start : start + batch_size]
                         batch_meta = vec_meta_rows[start : start + batch_size]
                         embs = list(embedder.embed(batch_texts, batch_size=batch_size))
+                        vec_batch: list[tuple[int, bytes]] = []
+                        map_batch: list[tuple[int, str, str, str, str, str, str, str]] = []
                         for emb, meta in zip(embs, batch_meta):
                             q_blob = _quantize_embedding_int8(emb)
                             d_id, sp, cm, dg, ttl, cnt = meta
-                            vec_inserts.append((rowid_seq, q_blob))
-                            map_inserts.append((rowid_seq, d_id, sp, cm, dg, ttl, cnt[:1600], ""))
+                            vec_batch.append((rowid_seq, q_blob))
+                            map_batch.append((rowid_seq, d_id, sp, cm, dg, ttl, cnt[:1600], ""))
                             rowid_seq += 1
-                    conn.executemany(
-                        "INSERT INTO kb_vec (rowid, embedding) VALUES (?, ?)",
-                        vec_inserts,
-                    )
-                    conn.executemany(
-                        "INSERT INTO kb_vec_map (rowid, doc_id, span, mode, domain_group, title, content, challenge_id) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                        map_inserts,
-                    )
-                    vector_count = len(vec_inserts)
+                        conn.executemany(
+                            "INSERT INTO kb_vec (rowid, embedding) VALUES (?, vec_int8(?))",
+                            vec_batch,
+                        )
+                        conn.executemany(
+                            "INSERT INTO kb_vec_map (rowid, doc_id, span, mode, domain_group, title, content, challenge_id) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                            map_batch,
+                        )
+                        total_inserted += len(vec_batch)
+                    vector_count = total_inserted
                     vectors_built = True
                 except Exception as exc:
                     vector_warning = (
