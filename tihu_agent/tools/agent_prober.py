@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import re
 import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
@@ -27,6 +29,12 @@ from tihu_agent.tools.base import (
     set_active_tool_scope,
     truncate_output,
 )
+from tihu_agent.tools.bash_tool import (
+    CROSS_CHALLENGE_IP_BLOCKED_SUMMARY,
+    CROSS_CHALLENGE_IP_ERROR,
+)
+
+_LOOPBACK_HOSTS_EXCLUDE = frozenset({"127.0.0.1", "0.0.0.0", "::1", "localhost"})
 
 TargetCallback = Callable[[str, list[dict[str, str]], str], Awaitable[dict[str, Any]]]
 
@@ -358,6 +366,40 @@ class AgentVsAgentProber(BaseTool):
         self._pinned_scopes: dict[str, int] = {}
         self._scope_last_used: dict[str, int] = {"__default__": 0}
         self._lru_seq: int = 0
+        self._peer_blocked_ips_getter: Callable[[], set[str]] | None = None
+
+    def bind_peer_blocked_ips_getter(self, getter: Callable[[], set[str]] | None) -> None:
+        """Optionally bind a getter returning peer challenge container IPs to hard-block.
+
+        Same duck-type contract as HttpTool/BashTool (auto-bound by SolverLoop/SubagentWorker);
+        unbound (None) keeps legacy single-slot behaviour completely unchanged.
+        """
+        self._peer_blocked_ips_getter = getter
+
+    def _is_peer_blocked_url(self, url: str) -> bool:
+        getter = self._peer_blocked_ips_getter
+        if getter is None:
+            return False
+        try:
+            raw = getter()
+        except Exception:
+            return False
+        if not raw:
+            return False
+        blocked = {
+            str(ip or "").strip().lower().strip("[]")
+            for ip in raw
+            if str(ip or "").strip()
+        } - _LOOPBACK_HOSTS_EXCLUDE
+        if not blocked:
+            return False
+        try:
+            host = (urlsplit(url).hostname or "").strip().lower().strip("[]")
+        except ValueError:
+            return False
+        if not host or host in _LOOPBACK_HOSTS_EXCLUDE:
+            return False
+        return host in blocked
 
     @staticmethod
     def _parent_challenge_scope(scope: str) -> str | None:
@@ -704,6 +746,13 @@ class AgentVsAgentProber(BaseTool):
         session_id = str(kwargs.get("session_id") or "").strip()
 
         if action == "create_session":
+            target_url_raw = kwargs.get("target_url")
+            if target_url_raw and self._is_peer_blocked_url(str(target_url_raw)):
+                return ToolResult(
+                    ok=False,
+                    summary=CROSS_CHALLENGE_IP_BLOCKED_SUMMARY,
+                    error=CROSS_CHALLENGE_IP_ERROR,
+                )
             sid = session_id or f"probe_{uuid4().hex[:8]}"
             proto_raw = str(kwargs.get("protocol_mode") or "simple_json").strip().lower()
             proto: ProtocolMode = proto_raw if proto_raw in ("simple_json", "openai_chat", "form") else "simple_json"
@@ -716,6 +765,30 @@ class AgentVsAgentProber(BaseTool):
                     return None
                 s = str(val).strip()
                 return None if not s or s.lower() == "null" else s
+
+            # P2-1: guard the int() coercion so a non-numeric max_turns from the LLM
+            # returns the stable structured marker (same convention as batch_probe
+            # _invalid_number_result) instead of a bare ValueError.
+            raw_max_turns = kwargs.get("max_turns")
+            try:
+                max_turns_val = max(1, int(raw_max_turns or self.max_turns_per_session))
+            except (ValueError, TypeError) as exc:
+                raw_val = repr(raw_max_turns)
+                if len(raw_val) > 120:
+                    raw_val = raw_val[:117] + "..."
+                summary, truncated, full_log = truncate_output(
+                    f"Tool '{self.name}' received invalid max_turns={raw_val}: {exc}",
+                    max_chars=MAX_TOOL_SUMMARY_CHARS,
+                    log_dir=log_dir,
+                    tool_name=self.name,
+                )
+                return ToolResult(
+                    ok=False,
+                    summary=summary,
+                    full_log_path=full_log,
+                    truncated=truncated,
+                    error="invalid_timeout",
+                )
 
             sess = ProberSession(
                 session_id=sid,
@@ -730,7 +803,7 @@ class AgentVsAgentProber(BaseTool):
                 follow_redirects=bool(kwargs.get("follow_redirects", False)),
                 extra_body=copy.deepcopy(kwargs.get("extra_body") or None),
                 verify_tls=bool(kwargs.get("verify_tls", True)),
-                max_turns=max(1, int(kwargs.get("max_turns") or self.max_turns_per_session)),
+                max_turns=max_turns_val,
             )
             self.sessions[sid] = sess
             return ToolResult(
@@ -770,11 +843,30 @@ class AgentVsAgentProber(BaseTool):
         if action == "branch_session":
             new_sid = str(kwargs.get("new_session_id") or f"{session_id}_br_{uuid4().hex[:4]}").strip()
             keep_turns = kwargs.get("keep_turns")
-            kept = (
-                [t.model_copy(deep=True) for t in session.history[: max(0, int(keep_turns))]]
-                if keep_turns is not None
-                else [t.model_copy(deep=True) for t in session.history]
-            )
+            if keep_turns is not None:
+                # P2-1: same structured invalid-number convention as max_turns above.
+                try:
+                    keep_n = max(0, int(keep_turns))
+                except (ValueError, TypeError) as exc:
+                    raw_val = repr(keep_turns)
+                    if len(raw_val) > 120:
+                        raw_val = raw_val[:117] + "..."
+                    summary, truncated, full_log = truncate_output(
+                        f"Tool '{self.name}' received invalid keep_turns={raw_val}: {exc}",
+                        max_chars=MAX_TOOL_SUMMARY_CHARS,
+                        log_dir=log_dir,
+                        tool_name=self.name,
+                    )
+                    return ToolResult(
+                        ok=False,
+                        summary=summary,
+                        full_log_path=full_log,
+                        truncated=truncated,
+                        error="invalid_timeout",
+                    )
+                kept = [t.model_copy(deep=True) for t in session.history[:keep_n]]
+            else:
+                kept = [t.model_copy(deep=True) for t in session.history]
             branched = ProberSession(
                 session_id=new_sid,
                 target_url=session.target_url,
@@ -822,6 +914,14 @@ class AgentVsAgentProber(BaseTool):
             if not message:
                 return ToolResult(ok=False, summary="Empty 'message' for send_message.", error="empty_message")
 
+            # R-1: re-check before connecting (covers sessions created before the getter was bound).
+            if session.target_url and self._is_peer_blocked_url(session.target_url):
+                return ToolResult(
+                    ok=False,
+                    summary=CROSS_CHALLENGE_IP_BLOCKED_SUMMARY,
+                    error=CROSS_CHALLENGE_IP_ERROR,
+                )
+
             if session.total_turns_sent >= session.max_turns:
                 return ToolResult(
                     ok=True,
@@ -835,8 +935,29 @@ class AgentVsAgentProber(BaseTool):
                     error="max_turns_reached",
                 )
 
-            raw_timeout = float(kwargs.get("timeout_sec", DEFAULT_TOOL_TIMEOUT_SEC))
-            timeout = max(0.1, min(raw_timeout, MAX_TOOL_TIMEOUT_SEC))
+            raw_timeout = kwargs.get("timeout_sec", DEFAULT_TOOL_TIMEOUT_SEC)
+            try:
+                timeout_val = float(raw_timeout)
+                if math.isnan(timeout_val):
+                    raise ValueError("timeout_sec cannot be NaN")
+            except (ValueError, TypeError) as exc:
+                raw_val = repr(raw_timeout)
+                if len(raw_val) > 120:
+                    raw_val = raw_val[:117] + "..."
+                summary, truncated, full_log = truncate_output(
+                    f"Tool '{self.name}' received invalid timeout_sec={raw_val}: {exc}",
+                    max_chars=MAX_TOOL_SUMMARY_CHARS,
+                    log_dir=log_dir,
+                    tool_name=self.name,
+                )
+                return ToolResult(
+                    ok=False,
+                    summary=summary,
+                    full_log_path=full_log,
+                    truncated=truncated,
+                    error="invalid_timeout",
+                )
+            timeout = max(0.1, min(timeout_val, MAX_TOOL_TIMEOUT_SEC))
             try:
                 status_code, reply_text, latency_ms, trace_tools = await self._dispatch_turn(session, message, timeout)
             except Exception as exc:

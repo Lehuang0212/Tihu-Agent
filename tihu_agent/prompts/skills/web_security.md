@@ -6,6 +6,8 @@
 
 **路由口诀**：鉴权越权→多角色罐交叉重放；盲注→脚本二分禁手猜；XSS/SSTI/LFI→先 `batch_probe` 扫变体再精准突破；上传/包含→查 LFI 上传链手册；隐藏入口→`robots.txt`/JS 端点/注释/Cookie 序列。
 
+**无凭据/无注入点路由（B-02/B-03）**：先按「默认配置与备份导出文件路径矩阵」扫 `.git/`/`web.config`/`settings.py`/`.env`/`/backup`/`*.bak`/导出接口（先建软 404 基线只看差异），命中即挖凭据进复用矩阵并同轮做鉴权逻辑排查清单；查 `search_docs(query="web_patterns 默认配置 备份 web.config settings.py .git export")`。
+
 **三铁律**：①组件/版本先查手册：发现具体第三方组件名/插件/框架小版本/路由特征 → 第一步 `search_docs(query="cve_advisories <组件名>")`，严禁凭猜测盲探上百步；②`python_exec`/`bash_exec` 禁止超 2000 次无证据的密钥/HMAC/密码本地暴力枚举，无证据直接剪枝换路；③条件竞争、盲注二分、多步串联验证优先 `python_exec` 写完整紧凑脚本一次性并发/循环验证并直读关键输出，禁止手工逐次试探（历史细节用 `read_context(archive_id=...)` 回查）。
 
 **分工边界**：单跳 Web 层（含单点 SSRF 探测/参数级注入）归本卡；确认多层内网隧道/嵌套 SSRF/AD 域（88/135/139/389/445）即移交 `pentest_lateral_cloud` 路由，不重复搭隧道。

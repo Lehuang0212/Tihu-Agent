@@ -23,6 +23,9 @@ from tihu_agent.tools.base import (
     truncate_output,
 )
 from tihu_agent.tools.bash_tool import (
+    _IPV4_LITERAL_RE,
+    _LOOPBACK_IPV4_EXCLUDE,
+    build_cross_challenge_ip_blocked_result,
     build_harness_introspection_blocked_result,
     detect_harness_introspection,
     is_blocked_harness_path,
@@ -72,6 +75,40 @@ class PythonTool(BaseTool):
         self._blackboard_getter: Callable[[], Any] | None = blackboard_getter
         self._cwd_getter: Callable[[], Any] | None = None
         self._challenge_getter: Callable[[], Any] | None = None
+        self._peer_blocked_ips_getter: Callable[[], set[str]] | None = None
+
+    def bind_peer_blocked_ips_getter(self, getter: Callable[[], set[str]] | None) -> None:
+        """Optionally bind a getter returning peer challenge container IPs to hard-block.
+
+        Same duck-type contract as BashTool/HttpTool (auto-bound by SolverLoop/SubagentWorker);
+        unbound (None) keeps legacy single-slot behaviour completely unchanged.
+        """
+        self._peer_blocked_ips_getter = getter
+
+    def _get_peer_blocked_ips(self) -> set[str]:
+        if self._peer_blocked_ips_getter is None:
+            return set()
+        try:
+            raw = self._peer_blocked_ips_getter()
+        except Exception:
+            return set()
+        if not raw:
+            return set()
+        out: set[str] = set()
+        for item in raw:
+            ip = str(item or "").strip().lower().strip("[]")
+            if ip and ip not in _LOOPBACK_IPV4_EXCLUDE:
+                out.add(ip)
+        return out
+
+    def _text_hits_peer_blocked_ip(self, text: str) -> bool:
+        blocked = self._get_peer_blocked_ips()
+        if not blocked:
+            return False
+        for ip in _IPV4_LITERAL_RE.findall(text):
+            if ip not in _LOOPBACK_IPV4_EXCLUDE and ip in blocked:
+                return True
+        return False
 
     def bind_cwd_getter(self, getter: Callable[[], Any] | None) -> None:
         """Bind a per-challenge CWD getter.
@@ -281,6 +318,12 @@ class PythonTool(BaseTool):
                 arg, base_dir=self.default_cwd, allow_tool_log_file=False
             ):
                 return build_harness_introspection_blocked_result()
+
+        # R-1 cross-slot hard isolation: same IPv4-literal scan contract as bash_exec.
+        if self._text_hits_peer_blocked_ip(code) or any(
+            self._text_hits_peer_blocked_ip(arg) for arg in cli_args
+        ):
+            return build_cross_challenge_ip_blocked_result()
 
         with tempfile.TemporaryDirectory(prefix="tihu_py_") as tmpdir:
             tmp_path = Path(tmpdir)

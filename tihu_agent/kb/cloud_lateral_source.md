@@ -58,10 +58,55 @@ Pod 内部：`env | grep KUBERNETES`，读 `/var/run/secrets/kubernetes.io/servi
 ## 4. Flags: flag1 sub / flag2 sub / flag3 missing <- internal_oa /admin/export SSRF
 ## 5. Replay: bash solve_scripts/pivot.sh && python3 solve_scripts/stage2.py --target $TARGET --token $TOKEN
 ```
-**manifest.json 可选约定（向后兼容，由工具维护，本手册只写约定不写实现）**：多阶段题允许 manifest 增补 `replay_order`（字符串数组，按序排列的 stage 脚本文件名，如 `["pivot.sh","stage2.py","stage3.py"]`）与 `target_url_arg`（字符串，各脚本统一吃的目标参数名，如 `"--target"`）；未写这两个字段的旧 manifest 行为完全不变，旧脚本无需改写；容器重建后重放即按 `replay_order` 顺序、以 `target_url_arg` 注入当前 gen 地址执行。
+**manifest.json 实际 Schema（manifest schema python_exec rebuild entries replay_order integer auto detect）**：`solve_scripts/manifest.json` 由 `python_exec` 每次执行后自动重建（`python_tool.py` 的 `_update_solve_scripts_manifest`，扫描 `*.py`/`*.sh` 原子写回），**顶层固定仅四字段**：`challenge_id` / `updated_utc` / `scripts`（脚本文件名列表）/ `entries`——不存在顶层 `replay_order`/`target_url_arg`。每个 `entries[]` 条目为 `{"name": <文件名>, "replay_order": <整数序号>, "target_url_arg": <str>}`：`replay_order` 是**整数序号**（重放顺序靠它表达），`target_url_arg` 为**按脚本源码自动探测**的目标参数名——按 `--base-url`→`--target`→`--url` 优先级匹配，否则 `.py` 取 `sys.argv[1]`、`.sh` 取 `$1`，探测不到为空串。**勿手改顶层字段**：每次 execute 从零重建 payload，手写的顶层字段会被静默抹掉；要固定重放顺序，只改（或首建前预置）`entries[].replay_order` 整数——重建时读取旧 manifest 的 `entries[].replay_order` 原样保留，新脚本默认取按文件名排序的位次序号，可能与保留的旧 replay_order 重复或插前；需固定重放顺序时请显式预置 entries[].replay_order。容器重建后重放即按 `entries[].replay_order` 升序、以各条目自身 `target_url_arg` 注入当前 gen 地址执行。
 
 ## 内网端口指纹与服务路由（port fingerprint winrm 5985 rdp 3389 mssql 1433 mysql 3306 redis 6379 8443 tomcat）
 内网扫到端口先按指纹定打法再动手，全部非交互短超时（curl/`python_exec` socket `--max-time 5`）。5985 WinRM：`python_exec` 验证头 `POST /wsman` SOAP 返回 `w:MustUnderstand` 或空 → impacket 无 winrm 时，`crackmapexec`/`xfreerdp` 均未装镜像、勿尝试，WinRM 直接走凭据记录待 AD 节复测；3389 RDP：Banner `\x03\x00\x00\x0b\x06\xd0\x00\x00\x124\x00`（socket recv 首 9 字节）→ `xfreerdp` 未装镜像、勿尝试，只走凭证复用路线（`impacket` 系不覆盖 RDP）。1433 MSSQL：socket 发 `\x12\x01\x00\x34\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00` 探针收回应即 MSSQL → `impacket-mssqlclient "sa:<pass>@<ip>"`（凭据来自配置挖掘）；3306 MySQL：握手 banner 在第 2 字节起（首字节为协议版本 `0x0a`），随后读出 version 字符串 `5.7.x`/`8.0.x`（`nc <ip> 3306` 或 `python_exec` socket 读首包 banner）→ **镜像无 mysql 客户端 CLI 二进制，禁止调 `mysql -h`；已装 `pymysql`**：`python_exec` `import pymysql; pymysql.connect(host=<ip>, user=<u>, password=<p>, connect_timeout=5, read_timeout=5)` 弱口令短列表探测（≤2000 次），命中后 `cursor.execute("SHOW DATABASES")`/`SELECT ...` 拉数据，或把凭据记 `fact` 交上层服务/其他跳复用；socket 原生协议构造法保留为备选。6379 Redis：`PING`→`+PONG` 未授权即打 Gopher 链（见嵌套 SSRF 节）；已装 python `redis` 库——`python_exec` `import redis; redis.Redis(<ip>, 6379, socket_timeout=3).ping()` 同法判定，收 `AuthenticationError`/`NOAUTH` 则从配置挖 `requirepass`。8443 Tomcat/管理面：`curl -sk https://ip:8443` 看 `Apache Tomcat` 页面 → 按 cve_advisories Tomcat 节打 manager 弱口令或部署；8443 也常见 WAF/面板（`/api`）。445/88/389/135 走 AD 节流程；本节所有命中均登记 `TargetNode` 并记录指纹 byte/报错原文为 `fact`。
+
+## 默认凭据与弱口令短词表（default credentials weak password wordlist spray lockout）
+- **触发信号**：拿到登录面（Web 控制台/SSH/SMB/MySQL/中间件管理端口）且配置挖掘（`.env`/GPP `Groups.xml`/`authorized_keys`/源码/配置文件，见「主机足迹」与「内网/AD 多 Flag 推进检查点」节）未出凭据；或 AS-REP/Kerberoast 票据需本地弱口令比对。**前置优先**：真实用户清单先于通用词表——`ldapsearch -x -H ldap://<ip> -b "DC=x,DC=y" "(objectClass=person)" sAMAccountName` 或 `rpcclient -U "" -N <ip> -c enumdomusers` 匿名拉用户表，与 `USERNAMES` 取交集后再喷（真实用户名命中率高一个量级）；产品名/版本先按「内网服务身份识别启发式」节确定再取对应出厂凭据。
+- **词表**（通用出厂/安装默认值，全参数化非真实靶机凭据；`python_exec` 直接消费，总计约 175 条 ≤200）：
+```python
+DEFAULT_CREDS = {
+    "tomcat": ["tomcat:s3cret", "admin:admin", "tomcat:tomcat", "manager:manager", "role1:role1"],
+    "jenkins": ["jenkins:jenkins", "admin:admin"],
+    "weblogic": ["weblogic:welcome1", "weblogic:weblogic", "admin:welcome1"],
+    "glassfish": ["admin:adminadmin"], "jboss/wildfly": ["admin:admin"],
+    "nacos": ["nacos:nacos"], "druid-console": ["druid:druid", "admin:admin"],
+    "harbor": ["admin:Harbor12345"], "minio": ["minioadmin:minioadmin"],
+    "grafana": ["admin:admin"], "zabbix": ["Admin:zabbix"], "nexus": ["admin:admin123"],
+    "solr": ["solr:SolrRocks"], "rabbitmq-mgmt": ["guest:guest"],
+    "mongodb": ["root:root", "admin:admin", "mongoadmin:mongoadmin"],
+    "elasticsearch": ["elastic:changeme"], "neo4j": ["neo4j:neo4j"],
+    "clickhouse": ["default:"], "gitlab": ["root:password"],
+    "geoserver": ["admin:geoserver"], "activemq": ["admin:admin"], "websphere": ["wasadmin:wasadmin"],
+}
+USERNAMES = ["root", "admin", "administrator", "admin1", "test", "test01", "guest", "service",
+    "sysadmin", "operator", "deploy", "dev", "developer", "devops", "qa", "stage", "staging",
+    "prod", "backup", "monitor", "app", "api", "web", "www", "ftp", "svn", "git", "gitlab",
+    "ci", "jenkins", "tomcat", "java", "jboss", "weblogic", "glassfish", "manager", "oracle",
+    "mysql", "postgres", "sa", "dbadmin", "mongo", "redis", "elastic", "kibana", "nacos",
+    "harbor", "minioadmin", "registry", "grafana", "prometheus", "zabbix", "ubuntu", "centos",
+    "ec2-user", "azureuser", "docker", "hadoop", "hive", "spark", "airflow", "superadmin",
+    "supervisor", "system", "user", "user01"]
+WEAK_PASSWORDS = ["", "password", "123456", "123456789", "12345678", "1234567890", "1234567",
+    "admin", "admin123", "Admin123", "Admin@123", "root", "toor", "P@ssw0rd", "P@ssword1",
+    "Passw0rd", "Password1", "Password123", "password123", "passwd", "123123", "121212",
+    "112233", "123321", "111111", "000000", "666666", "888888", "654321", "1qaz2wsx",
+    "1q2w3e4r", "qazwsx", "qwe123", "123qwe", "abc123", "abcd1234", "a123456", "Aa123456",
+    "qwerty", "test", "test123", "guest", "welcome", "welcome1", "monkey", "dragon", "letmein",
+    "secret", "changeme", "default", "master", "iloveyou", "trustno1", "admin@123",
+    "mysql", "postgres", "oracle", "sa", "tomcat", "jenkins", "redis", "mongo"]
+```
+- **消费方式**：产品控制台先按指纹定产品，逐对试 `DEFAULT_CREDS[<产品>]`（Web 面 `curl --max-time 5`/`http_client`；SSH `paramiko connect(timeout=5)`；SMB `smbclient //<ip>/NETLOGON -U '<u>%<p>' -c 'ls'`，失败报 `NT_STATUS_LOGON_FAILURE`；MySQL 走 pymysql 见「内网端口指纹」节）。喷洒 = 真实用户交集 × `WEAK_PASSWORDS`，`python_exec` 脚本内显式 `if attempts > 2000: break` 硬上限；词表按上列顺序即优先级（高频在前），交集用户多时先喷前 20 个口令再降级。
+- **成功 oracle**（按面）：Web 控制台返回 200 管理页（与 401/302 失败基线有状态码或长度差异）；SSH `exec_command('id')` 收 stdout；SMB 收到共享列表；`pymysql.connect` 后 `SELECT 1` 成功；AS-REP/Kerberoast 票据比对命中即得明文口令。命中立即记 `fact`（凭据|来源|适用面）并入「状态持续管理」凭据作用域表逐格复测。
+- **喷洒纪律与停损（B-02/B-03）**：① **先 oracle 后喷洒**——未建立「失败 vs 成功」响应基线差异前禁止字典尝试；② 总量 ≤2000 次，每批 ≤10 次停 10s 降噪；③ 锁定防护——收到任何锁定信号（`NT_STATUS_ACCOUNT_LOCKED_OUT`/`account is locked`/`too many attempts`/`429`）立即全局面停喷该用户并转非爆破路径（配置/备份/导出文件，见 web_patterns「默认配置与备份导出文件路径矩阵」节）；④ 同一凭据两次失败换用户/换攻击面，不在同一格死磕；⑤ 全词表打完无命中即 `rule_out` 该登录面，禁扩表重试。
+
+## 内网服务身份识别启发式（service identification banner error page port heuristic default console）
+- **触发信号**：内网扫到开放端口但 `nmap -sV -Pn --open -p <port> <ip>` 版本未知/探测被降级，或应用端口（80/443/8000~9000 段/4848/7001/8848 等）需定产品后才能选打法；全部非交互短超时（`curl --max-time 5`、socket `timeout 5`）。
+- **启发式三源**（每源 1~2 步收敛）：① **banner**：`curl -skI http(s)://<ip>:<port>/` 看 `Server`/`X-Powered-By`/`Set-Cookie`（`rememberMe=deleteMe`=Shiro、`/manager/html` 401=Tomcat）；非 HTTP 端口 `python_exec` 裸 socket `recv(256)` 比对协议指纹（MySQL 首包/`SSH-2.0-`/SMB NTLMSSP/Redis `+PONG`）。② **错误页**：请求不存在路径看 404/500——`Apache Tomcat/<版本>`、`Whitelabel Error Page`=Spring Boot、Nginx/Apache 默认页。③ **端口组合**：7001→WebLogic、4848→GlassFish、8080/8443→Tomcat/JBoss/泛 Java 中间件、8848→Nacos、15672→RabbitMQ 管理台、9200/5601→ES/Kibana、2375/2376→Docker API、10250→kubelet、9001→supervisord、1433/3306/5432/6379 按数据库节（见「内网端口指纹」）。
+- **定产品 → 默认配置面路径**：Tomcat `/manager/html`；JBoss `/jmx-console/`；WebLogic `/console`；Nacos `/nacos/v1/console/`；Druid `/druid/index.html`；Spring `/actuator/env|heapdump|mappings`；Docker API `curl http://<ip>:2375/version`；kubelet `curl -k https://<ip>:10250/pods`。命中后顺序：产品+版本先 `search_docs(query="cve_advisories <产品> <版本>", mode="advisory")` 匹配已知利用 → 控制台按「默认凭据与弱口令短词表」节喷出厂凭据 → 登记 `TargetNode` 并记指纹原文（banner/错误页节选）为 `fact`。
+- **成功 oracle**：配置面路径返回 200/401（区别于软 404 基线）= 存在可打攻击面。**失败停损**：三源 2 步内定不了产品 → 该端口记 `fact`（保留 banner 原文）暂挂换下一端口；同一端口 3 次探测无新信息即 `rule_out`，禁对未知服务盲发漏洞利用与凭据喷洒。
 
 ## 跨槽隔离与 R-1 阻断处置（cross_challenge_ip_blocked cross slot isolation stale_paths switch surface）
 - **触发信号**：`error="cross_challenge_ip_blocked"` 或 summary 含 `[BLOCKED: 该地址属于其他并行题目槽位，严禁跨题探测]`。**动作**：立即放弃该目标地址，回核本题下发入口与 STATE.md 拓扑（只打本题槽位下发的地址与实证可达的本题内网角色）——最小复核探针：`ip route`、`cat /proc/net/arp`、`nmap -sn <本机网段前缀>.0/24 --max-retries 1`、`curl --max-time 10 <入口>`（复核顺序详见「有界命令纪律」节 gen>1 恢复链）；**严禁**重写地址/加代理改写/批量探测等任何绕过隔离的手段——隔离是硬边界，绕过即违禁。**判定**：可达性结论只来自本题入口与本机路由实测（`ip route`/ARP/端口探针），不含任何其他题槽地址。**止损**：命中字面后 0 步犹豫，直接换本题下一攻击面。

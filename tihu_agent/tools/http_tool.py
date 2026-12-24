@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
@@ -372,8 +373,29 @@ class HttpTool(BaseTool):
         json_body = kwargs.get("json_body")
         follow_redirects = bool(kwargs.get("follow_redirects", False))
         verify_tls = bool(kwargs.get("verify_tls", True))
-        raw_timeout = float(kwargs.get("timeout_sec", DEFAULT_TOOL_TIMEOUT_SEC))
-        timeout = max(0.1, min(raw_timeout, MAX_TOOL_TIMEOUT_SEC))
+        raw_timeout = kwargs.get("timeout_sec", DEFAULT_TOOL_TIMEOUT_SEC)
+        try:
+            timeout_val = float(raw_timeout)
+            if math.isnan(timeout_val):
+                raise ValueError("timeout_sec cannot be NaN")
+        except (ValueError, TypeError) as exc:
+            raw_val = repr(raw_timeout)
+            if len(raw_val) > 120:
+                raw_val = raw_val[:117] + "..."
+            summary, truncated, full_log = truncate_output(
+                f"Tool '{self.name}' received invalid timeout_sec={raw_val}: {exc}",
+                max_chars=MAX_TOOL_SUMMARY_CHARS,
+                log_dir=log_dir,
+                tool_name=self.name,
+            )
+            return ToolResult(
+                ok=False,
+                summary=summary,
+                full_log_path=full_log,
+                truncated=truncated,
+                error="invalid_timeout",
+            )
+        timeout = max(0.1, min(timeout_val, MAX_TOOL_TIMEOUT_SEC))
 
         session_name = str(kwargs.get("session_name") or "").strip()
         if session_name and kwargs.get("reset_session"):
@@ -421,6 +443,16 @@ class HttpTool(BaseTool):
                     resp_headers = list(resp.headers.items())
                     resp_encoding = resp.encoding or "utf-8"
                     resp_cookies = resp.cookies
+                    # P2-2: follow_redirects can land on a peer challenge IP after the
+                    # initial-URL gate passed; re-check the final URL before reading or
+                    # returning any body (early return also skips persisting peer cookies
+                    # into the session jar). Unbound getter -> always False, zero change.
+                    if self._is_peer_blocked_url(final_url):
+                        return ToolResult(
+                            ok=False,
+                            summary=CROSS_CHALLENGE_IP_BLOCKED_SUMMARY,
+                            error=CROSS_CHALLENGE_IP_ERROR,
+                        )
                     async for chunk in resp.aiter_bytes(65536):
                         if not chunk:
                             continue
@@ -467,7 +499,11 @@ class HttpTool(BaseTool):
                 summary=f"HTTP {method} {url} 连接失败: {type(exc).__name__}: {exc_str[:300]}\n[诊断] {hint}",
                 error=type(exc).__name__,
             )
-        except httpx.TLSException as exc:
+        # httpx (0.28.x) has no TLSException attribute; referencing it directly would raise
+        # AttributeError during exception matching and mask the real error (e.g. ReadError).
+        # getattr fallback () = never matches on such versions; TLS failures surface via the
+        # ConnectError branch above, all other HTTPError types keep structured diagnostics.
+        except getattr(httpx, "TLSException", ()) as exc:
             self._record_target_health(ok=False, error=type(exc).__name__, host_port=target_host_port)
             return ToolResult(
                 ok=False,

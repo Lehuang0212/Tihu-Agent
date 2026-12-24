@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
+import sys
 import tempfile
 import threading
 import time
@@ -120,6 +120,61 @@ class TestDocsToolBindings(unittest.IsolatedAsyncioTestCase):
             await tool.execute(query="sqli", category="pwn", exclude_challenge_id="direct_id")
         self.assertEqual(captured[0]["category"], "pwn")
         self.assertEqual(captured[0]["exclude_challenge_id"], "direct_id")
+
+
+class TestDocsToolVerifiedStackGetter(unittest.IsolatedAsyncioTestCase):
+    """F-4: bind_verified_stack_getter injection / raising-getter fallback / direct-param override."""
+
+    @staticmethod
+    def _capturing_search(captured: list[dict[str, Any]]) -> Any:
+        def fake_search(
+            query: str,
+            *,
+            verified_stack: list[str] | None = None,
+            **kw: Any,
+        ) -> list[Any]:
+            captured.append({"verified_stack": verified_stack})
+            return []
+
+        return fake_search
+
+    async def test_getter_injected_when_param_unset(self) -> None:
+        captured: list[dict[str, Any]] = []
+        tool = DocsSearchTool()
+        tool.bind_verified_stack_getter(lambda: ["nginx", " Spring ", ""])
+        with patch("tihu_agent.tools.docs_tool.search_docs", new=self._capturing_search(captured)):
+            res = await tool.execute(query="CVE-2024-38816")
+        self.assertTrue(res.ok)
+        self.assertEqual(captured[0]["verified_stack"], ["nginx", "Spring"])
+
+    async def test_raising_getter_falls_back_to_none(self) -> None:
+        captured: list[dict[str, Any]] = []
+
+        def boom() -> list[str]:
+            raise RuntimeError("getter exploded")
+
+        tool = DocsSearchTool()
+        tool.bind_verified_stack_getter(boom)
+        with patch("tihu_agent.tools.docs_tool.search_docs", new=self._capturing_search(captured)):
+            res = await tool.execute(query="sqli")
+        self.assertTrue(res.ok)
+        self.assertIsNone(captured[0]["verified_stack"])
+
+    async def test_direct_param_overrides_getter(self) -> None:
+        captured: list[dict[str, Any]] = []
+        getter_calls: list[int] = []
+
+        def getter() -> list[str]:
+            getter_calls.append(1)
+            return ["from_getter"]
+
+        tool = DocsSearchTool()
+        tool.bind_verified_stack_getter(getter)
+        with patch("tihu_agent.tools.docs_tool.search_docs", new=self._capturing_search(captured)):
+            res = await tool.execute(query="sqli", verified_stack=["direct_stack"])
+        self.assertTrue(res.ok)
+        self.assertEqual(captured[0]["verified_stack"], ["direct_stack"])
+        self.assertEqual(getter_calls, [])  # direct param wins without consulting the getter
 
 
 # ---------------------------------------------------------------------------
@@ -504,7 +559,8 @@ class TestPerChallengeCwdAndManifest(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tool = BashTool(default_cwd=Path(tmp))
             tool.bind_cwd_getter(lambda: "chalB")
-            command = "cd" if os.name == "nt" else "pwd"
+            # F-9: cross-platform CWD oracle via sys.executable (no OS-divergent cd/pwd).
+            command = f'"{sys.executable}" -c "import os;print(os.getcwd())"'
             res = await tool.execute(command=command)
             self.assertTrue(res.ok, res.summary)
             self.assertIn("chalB", res.summary)
@@ -515,7 +571,10 @@ class TestPerChallengeCwdAndManifest(unittest.IsolatedAsyncioTestCase):
     async def test_unbound_bash_tool_legacy_cwd(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tool = BashTool(default_cwd=Path(tmp))
-            res = await tool.execute(command="cd" if os.name == "nt" else "pwd")
+            # F-9: cross-platform CWD oracle via sys.executable (no OS-divergent cd/pwd).
+            res = await tool.execute(
+                command=f'"{sys.executable}" -c "import os;print(os.getcwd())"'
+            )
             self.assertIn(str(Path(tmp)), res.summary)
 
     async def test_explicit_cwd_param_wins_over_getter(self) -> None:

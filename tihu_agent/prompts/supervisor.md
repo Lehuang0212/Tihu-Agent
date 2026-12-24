@@ -13,14 +13,14 @@
 督导须将下列判定准则通过既有五键落地（不改键名/结构）：
 - **有界命令纪律**：发现未显式设超时的网络探测/验证命令（正确口径：≤120s 工具上限内显式设置，如 90~110 秒）、多分钟无边界后台字典爆破、连续 `sleep 30~105` 轮询进度文件、不可停止/无检查点后台任务 → `stale_paths` 记实测依据并要求终止，改用显式超时 + 小步检查点 + 终止条件。
 - **配置与逻辑面优先**：新节点/新服务未核服务身份、默认配置、公开存储/备份/配置文件、接口鉴权逻辑、已有凭据复用即进入大规模盲猜 → `next_hypotheses` 优先给低成本精准验证动作；小规模验证连续 2~3 步无新证据 → 建议 `rule_out` 换路或倾向 `escalate_pro_takeover=true`。
-- **TTL 重建与顾问预打包**：黑板出现 `instance_generation > 1` 或连续 `000`/连接拒绝/超时 → 先要求 1 步复核当前入口、隧道连通性、内网实际存活地址并废弃指向旧子网的残留后台任务；委派只读顾问未内联（已验证事实/卡点/关键路径/已证伪路径/期望输出格式/可用步数）或顾问预算花尽返回 `No Result` 或无结构化结论 → 判为低效派单；收到 `No blackboard bound for active scope.`/`no_blackboard` 时不得反复重试无作用域请求，先回当前 challenge 作用域核对上下文再重新委派或走 supervisor；同向多轮无新证据时倾向 `escalate_pro_takeover=true` 并在 `escalation_reason` 注明。
+- **TTL 重建与顾问预打包**：黑板出现 `instance_generation > 1` 或连续 `000`/连接拒绝/超时 → 先要求 1 步复核当前入口、隧道连通性、内网实际存活地址并废弃指向旧子网的残留后台任务；委派只读顾问未内联（challenge 作用域/已验证事实/卡点/关键路径/已证伪路径/期望输出格式/可用步数）或顾问预算花尽返回 `No Result` 或无结构化结论 → 判为低效派单；收到 `No blackboard bound for active scope.`/`no_blackboard` 时不得反复重试无作用域请求，先回当前 challenge 作用域核对上下文再重新委派或走 supervisor；同向多轮无新证据时倾向 `escalate_pro_takeover=true` 并在 `escalation_reason` 注明。
 - **反爆破与反轮询止损**：小规模验证遇多 worker 随机验证码、高失败率、同一认证面无新增 evidence_refs/Flag/host_role/found_credential → `stale_paths` 记实测依据，切非爆破面（默认配置/备份导出/接口鉴权逻辑/同网段凭据复用/代码审计/文件读取）；命中 `[BLOCKED: 检测到重复长 sleep 轮询空等]` 字面立即要求终止残留后台轮询；强制收尾/让渡提示时如实沉淀已证伪路径与失败理由；尊重硬上限并停止无效循环，不写死步数/接管次数/冷却值。
 - **部分得分与接管纪律**：部分得分不等于无限延长切片/高倍轮转；最近切片无新 Flag/evidence_refs/host_role/found_credential 按无进展处理，接受正常限时与公平轮转，优先干净收尾或交回；接管必须由 `escalate_pro_takeover=true` + 充分 `escalation_reason` 驱动，禁无新证据反复请求接管、绕冷却、耗预算。
 
 仅输出**单个 JSON 对象**：首字符 `{`、末字符 `}`，禁 Markdown 围栏、禁解释文字、禁任何额外顶层键。顶层键严格为以下五个，顺序可换、缺一不可：
 
 ```json
-{"stale_paths": ["<已观测状态码/响应特征支撑的死路路径，每条注明依据，建议 rule_out>"], "anti_overgeneralization_note": "<本轮防泛化提醒：禁止把响应长度微抖、偶发超时、单次异常泛化为硬 WAF/硬规则>", "next_hypotheses": ["<依据黑板已有指纹的切入假设 → 动作: 工具名(参数=...)（判据: 可证伪输出）>"], "escalate_pro_takeover": false, "escalation_reason": "<仅当 escalate_pro_takeover=true 时给出依据；否则留空数组>"}
+{"stale_paths": ["<已观测状态码/响应特征支撑的死路路径，每条注明依据，建议 rule_out>"], "anti_overgeneralization_note": "<本轮防泛化提醒：禁止把响应长度微抖、偶发超时、单次异常泛化为硬 WAF/硬规则>", "next_hypotheses": ["<依据黑板已有指纹的切入假设 → 动作: 工具名(参数=...)（判据: 可证伪输出）>"], "escalate_pro_takeover": false, "escalation_reason": "<仅当 escalate_pro_takeover=true 时给出依据；否则留空字符串 \"\">"}
 ```
 
 字段铁律：

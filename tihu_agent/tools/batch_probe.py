@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -321,6 +322,32 @@ class BatchProbeTool(BaseTool):
         except OSError:
             return None
 
+    def _invalid_number_result(
+        self,
+        param: str,
+        raw_value: Any,
+        exc: Exception,
+        *,
+        log_dir: Path | None,
+    ) -> ToolResult:
+        """Structured invalid_timeout diagnostic (same stable marker as bash_exec/python_exec)."""
+        raw_val = repr(raw_value)
+        if len(raw_val) > 120:
+            raw_val = raw_val[:117] + "..."
+        summary, truncated, full_log = truncate_output(
+            f"Tool '{self.name}' received invalid {param}={raw_val}: {exc}",
+            max_chars=MAX_TOOL_SUMMARY_CHARS,
+            log_dir=log_dir,
+            tool_name=self.name,
+        )
+        return ToolResult(
+            ok=False,
+            summary=summary,
+            full_log_path=full_log,
+            truncated=truncated,
+            error="invalid_timeout",
+        )
+
     async def execute(self, *, log_dir: Path | None = None, **kwargs: Any) -> ToolResult:
         action = str(kwargs.get("action", "")).strip()
         url = resolve_scoped_url(str(kwargs.get("url", "")).strip(), self._get_default_base_url())
@@ -343,7 +370,14 @@ class BatchProbeTool(BaseTool):
         base_data = kwargs.get("data")
         base_json = kwargs.get("json_body")
         follow_redirects = bool(kwargs.get("follow_redirects", False))
-        total_timeout = max(0.5, min(float(kwargs.get("timeout_sec") or _MAX_TOTAL_TIMEOUT_SEC), _MAX_TOTAL_TIMEOUT_SEC))
+        raw_timeout = kwargs.get("timeout_sec") or _MAX_TOTAL_TIMEOUT_SEC
+        try:
+            timeout_val = float(raw_timeout)
+            if math.isnan(timeout_val):
+                raise ValueError("timeout_sec cannot be NaN")
+        except (ValueError, TypeError) as exc:
+            return self._invalid_number_result("timeout_sec", raw_timeout, exc, log_dir=log_dir)
+        total_timeout = max(0.5, min(timeout_val, _MAX_TOTAL_TIMEOUT_SEC))
         per_req_timeout = min(_DEFAULT_PER_REQ_TIMEOUT_SEC, total_timeout)
 
         if action == "fuzz_payloads":
@@ -351,7 +385,12 @@ class BatchProbeTool(BaseTool):
             if not isinstance(raw_payloads, list) or not raw_payloads:
                 return ToolResult(ok=False, summary="Non-empty 'payloads' list required.", error="empty_payloads")
             payloads = [str(p) for p in raw_payloads[:_MAX_PAYLOADS]]
-            concurrency = max(1, min(int(kwargs.get("concurrency") or 8), _MAX_CONCURRENCY))
+            raw_concurrency = kwargs.get("concurrency") or 8
+            try:
+                concurrency_val = int(raw_concurrency)
+            except (ValueError, TypeError) as exc:
+                return self._invalid_number_result("concurrency", raw_concurrency, exc, log_dir=log_dir)
+            concurrency = max(1, min(concurrency_val, _MAX_CONCURRENCY))
             param_name = str(kwargs.get("param_name") or "").strip()
             param_in = str(kwargs.get("param_in") or "query").strip()
 
@@ -374,7 +413,12 @@ class BatchProbeTool(BaseTool):
                 log_dir=log_dir,
             )
 
-        burst = max(2, min(int(kwargs.get("burst") or 15), _MAX_PAYLOADS))
+        raw_burst = kwargs.get("burst") or 15
+        try:
+            burst_val = int(raw_burst)
+        except (ValueError, TypeError) as exc:
+            return self._invalid_number_result("burst", raw_burst, exc, log_dir=log_dir)
+        burst = max(2, min(burst_val, _MAX_PAYLOADS))
         if self._is_target_degraded():
             # Overload gate: zero HTTP while the target health monitor is degraded.
             return ToolResult(

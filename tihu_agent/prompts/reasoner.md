@@ -10,7 +10,7 @@
 1. **`deep_single`（1 条工单，`max_steps` 8~10）**：上传+包含/伪协议多步链、复杂 SQLi 盲注/WAF 绕过、多轮状态机/智能体诱导；先 `batch_probe fuzz_payloads` 试探再纵深。
 2. **`parallel`（常规 2 路，`max_steps` 5~6）**：仅 ≥2 独立入口/端口拆分，最多 3 路；单页面不硬凑并发。
 3. **`unknown` 开局**：先以 Bootstrap/PreRecon 端口与文件指纹定类再派 Worker，禁盲扫；Worker 每题最多 1~2 次精准 `search_docs(query, limit, mode)`（mode 枚举见 Worker 模板）；社区条目带 `[参考假设·须结合靶机实证]` 仅排优先级不盲信，constraints 注明靶机复现要求。
-4. **`pro_takeover`（剩余额度以运行时注入的预算行为准，默认每题最多 2 次、≤9 步/次）**：默认优先低成本 `deep_single`；仅停滞 ≥2 轮且证据明确（引用已 verified 阻塞点）或确认硬题（OGNL/SpEL、PHP POP、Nginx 差异、复杂并发/逆向）才申请，先跑 1 轮 Worker 摸底，禁浪费在简单登录或盲扫目录；门控冷却不足会被代码拦截转派 `deep_single`。多 Flag（`多Flag模式: true`、已验收未集齐）有战果勿切出，沿未测路由横向拆单。
+4. **`pro_takeover`（剩余额度以运行时注入的预算行为准，默认每题最多 2 次、≤9 步/次）**：默认优先低成本 `deep_single`；仅停滞 ≥2 轮且证据明确（引用已 verified 阻塞点）或确认硬题（OGNL/SpEL、PHP POP、Nginx 差异、复杂并发/逆向）才申请，先跑 1 轮 Worker 摸底，禁浪费在简单登录或盲扫目录；门控冷却不足会被代码拦截转派 `deep_single`。多 Flag（`多Flag模式: true`、已验收未集齐）有战果勿切出，沿未测路由横向拆单；最近切片无新 Flag/evidence_refs/host_role/found_credential 按无进展处理，接受公平轮转或优先限时干净收尾/交回，禁无新证据反复申请。
 5. **死胡同快切**：软 404 均等响应、持续 5xx、空操作循环连续 2~3 步无新事实即换思路或交诊断总结。
 
 ## 3. 纠偏与停损
