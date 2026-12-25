@@ -59,6 +59,7 @@ class LLMConfig(BaseModel):
     strict_aliyun_gateway_shield: bool | None = None
     send_reasoning_effort: Literal["auto", "always", "never"] = "auto"
     strict_role_alternation: bool | None = None
+    vendor_profile: Literal["default", "deepseek_flash", "minimax_m31_flash"] = "default"
 
     def resolve_tier_endpoint(self, tier: Literal["fast", "pro"]) -> tuple[str, str, str, str | None]:
         """Return (base_url, api_key, model, reasoning_effort) for the requested tier."""
@@ -168,6 +169,13 @@ class BudgetConfig(BaseModel):
     stream_wait_evolution_max_cost_usd: float = 0.05
     aliyun_profile: bool = False
 
+    # v1.1.0 M3 / M10 adaptive exploration, park-and-revive, observer & submit backoff
+    multi_flag_min_explore_sec: float = 600.0
+    solo_branch_park_sec: float = 600.0
+    observer_stagnation_sec: float = 480.0
+    submit_wrong_backoff_base_sec: float = 1.0
+    submit_wrong_backoff_max_sec: float = 30.0
+
     def local_session_timeout_enabled(self) -> bool:
         """Gate local SESSION_HOURS timeout: False by default in single_challenge_stream, True in multi_slot_coverage."""
         if self.enforce_local_session_timeout is not None:
@@ -260,6 +268,31 @@ class Settings(BaseSettings):
             self.platform_adapter == "aliyun"
             or self.budget.schedule_mode == "single_challenge_stream"
         )
+
+    def apply_vendor_profile(self) -> None:
+        """Apply dual-vendor LLM profile defaults (deepseek_flash / minimax_m31_flash).
+
+        Always enforces max_inflight_requests <= 5 in Aliyun/stream mode.
+        """
+        profile = self.llm.vendor_profile
+        if profile == "deepseek_flash":
+            self.llm.base_url = "https://api.deepseek.com/v1"
+            self.llm.fast_model = "deepseek-flash"
+            self.llm.pro_model = "deepseek-v4-pro"
+            self.llm.fast_reasoning_effort = "medium"
+            self.llm.pro_reasoning_effort = "high"
+        elif profile == "minimax_m31_flash":
+            self.llm.base_url = "https://api.minimax.chat/v1"
+            self.llm.fast_model = "MiniMax-M3.1-Flash"
+            self.llm.pro_model = "MiniMax-M3.1-Flash"
+            self.llm.strict_role_alternation = True
+
+        if (
+            self.platform_adapter == "aliyun"
+            or self.budget.schedule_mode == "single_challenge_stream"
+        ):
+            if self.llm.max_inflight_requests <= 0 or self.llm.max_inflight_requests > 5:
+                self.llm.max_inflight_requests = 5
 
     @property
     def checkpoints_dir(self) -> Path:

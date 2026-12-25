@@ -5,6 +5,7 @@ from __future__ import annotations
 import atexit
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -421,8 +422,12 @@ _MAX_QUERY_CHARS = 512
 _RRF_K = 60.0
 _DEFAULT_VECTOR_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 _VECTOR_DIM = 384
+_MIN_VEC_COSINE_SIM = 0.28
+_RAG_LOGGER = logging.getLogger("tihu_agent.docs_index")
 _CACHE_LOCK = threading.RLock()
 _PREBUILT_CONN_CACHE: dict[tuple[str, int, int], tuple[sqlite3.Connection, threading.Lock]] = {}
+_SQLITE_VEC_LOADED_CONNS: set[int] = set()
+_LAST_RAG_DIAGNOSTIC: dict[str, Any] = {}
 _EMBEDDER_CACHE: dict[tuple[str, str], Any] = {}
 _EMBEDDER_FAILED_KEYS: set[tuple[str, str]] = set()
 _PREBUILT_DOC_IDS_CACHE: dict[tuple[str, int, int], frozenset[str]] = {}
@@ -436,11 +441,28 @@ _LOCAL_FTS_BYTES_CACHE: dict[
 ] = {}
 
 
+def get_last_rag_diagnostic() -> dict[str, Any]:
+    """Return a shallow copy of the most recent RAG diagnostic event (if any)."""
+    with _CACHE_LOCK:
+        return dict(_LAST_RAG_DIAGNOSTIC)
+
+
+def _record_rag_diagnostic(event: str, *, model: str = "", reason: str = "") -> None:
+    """Record and log a structured RAG fallback/load diagnostic without silently swallowing."""
+    payload = {"event": event, "model": model, "reason": reason}
+    with _CACHE_LOCK:
+        _LAST_RAG_DIAGNOSTIC.clear()
+        _LAST_RAG_DIAGNOSTIC.update(payload)
+    _RAG_LOGGER.warning("%s: %s (model=%s)", event, reason, model)
+
+
 def close_cached_kb_connections() -> None:
     """Close all cached read-only prebuilt_kb.sqlite connections cleanly."""
     with _CACHE_LOCK:
         items = list(_PREBUILT_CONN_CACHE.values())
         _PREBUILT_CONN_CACHE.clear()
+        for conn, _ in items:
+            _SQLITE_VEC_LOADED_CONNS.discard(id(conn))
     for conn, conn_lock in items:
         with conn_lock:
             try:
@@ -1664,6 +1686,8 @@ def _get_cached_prebuilt_conn(
             oldest_key = next(iter(_PREBUILT_CONN_CACHE))
             to_close.append(_PREBUILT_CONN_CACHE.pop(oldest_key))
     for old_conn, old_lock in to_close:
+        with _CACHE_LOCK:
+            _SQLITE_VEC_LOADED_CONNS.discard(id(old_conn))
         with old_lock:
             try:
                 old_conn.close()
@@ -1694,6 +1718,8 @@ def _get_cached_prebuilt_conn(
 def _evict_cached_prebuilt_conn(cache_key: tuple[str, int, int]) -> None:
     with _CACHE_LOCK:
         item = _PREBUILT_CONN_CACHE.pop(cache_key, None)
+        if item is not None:
+            _SQLITE_VEC_LOADED_CONNS.discard(id(item[0]))
     if item is not None:
         old_conn, old_lock = item
         with old_lock:
@@ -1816,21 +1842,42 @@ def _query_vector_table(
 
     try:
         import sqlite_vec  # type: ignore[import-untyped]
-    except Exception:
+    except Exception as exc:
+        _record_rag_diagnostic(
+            "embedder_load_failed",
+            model=model_name,
+            reason=f"sqlite_vec_import_error:{type(exc).__name__}:{exc}",
+        )
         return []
 
     embedder = _get_offline_embedder(model_name)
     if embedder is None:
+        _record_rag_diagnostic(
+            "embedder_load_failed",
+            model=model_name,
+            reason="embedder_unavailable_or_cache_missing",
+        )
         return []
 
-    try:
-        conn.enable_load_extension(True)
+    conn_id = id(conn)
+    with _CACHE_LOCK:
+        vec_loaded = conn_id in _SQLITE_VEC_LOADED_CONNS
+    if not vec_loaded:
         try:
-            sqlite_vec.load(conn)
-        finally:
-            conn.enable_load_extension(False)
-    except Exception:
-        return []
+            conn.enable_load_extension(True)
+            try:
+                sqlite_vec.load(conn)
+            finally:
+                conn.enable_load_extension(False)
+            with _CACHE_LOCK:
+                _SQLITE_VEC_LOADED_CONNS.add(conn_id)
+        except Exception as exc:
+            _record_rag_diagnostic(
+                "embedder_load_failed",
+                model=model_name,
+                reason=f"sqlite_vec_load_error:{type(exc).__name__}:{exc}",
+            )
+            return []
 
     try:
         q_input = f"query: {query}" if "e5" in model_name.lower() else query
@@ -1838,9 +1885,16 @@ def _query_vector_table(
         if not raw_vecs:
             return []
         q_blob = _quantize_embedding_int8(raw_vecs[0])
-    except Exception:
+    except Exception as exc:
+        _record_rag_diagnostic(
+            "embedder_load_failed",
+            model=model_name,
+            reason=f"query_embed_error:{type(exc).__name__}:{exc}",
+        )
         return []
 
+    # Fix Bug 3: expand KNN candidate pool before post-filtering when category or mode is constrained
+    knn_k = max(int(top_k), 120) if (category or mode != "all") else max(1, int(top_k))
     try:
         raw_rows = conn.execute(
             """
@@ -1853,7 +1907,7 @@ def _query_vector_table(
             JOIN kb_vec_map m ON m.rowid = v.rowid
             ORDER BY v.distance ASC
             """,
-            (q_blob, int(top_k)),
+            (q_blob, knn_k),
         ).fetchall()
     except sqlite3.Error:
         return []
@@ -1899,8 +1953,11 @@ def _query_vector_table(
         c_tokens = _tokenize(f"{heading}\n{chunk}")
         core_matched = q_tokens & c_tokens
         matched = core_matched | (syn_tokens & c_tokens)
-        sim_score = max(0.05, 1.0 / (1.0 + max(0.0, dist)))
-        score = sim_score * 2.5
+        # Fix Bug 1: sqlite-vec cosine distance is (1 - cos_sim) in [0, 2]
+        sim = max(0.0, 1.0 - float(dist))
+        if sim < _MIN_VEC_COSINE_SIM:
+            continue
+        score = min(2.0, sim * 2.0)
         if excl_toks:
             excl_overlap = len(excl_toks & c_tokens)
             if excl_overlap > 0:
@@ -1966,10 +2023,9 @@ def _fuse_sources_rrf(
         rkey, sec_key, cmode, hit = item
         rrf_val = rrf_scores[uniq]
         scount = source_hits[uniq]
-        if hit.revision == "vec":
-            cal_score = round(max(rkey[0], rrf_val * 150.0), 4)
-        else:
-            cal_score = round(hit.score * (1.0 + 0.12 * float(max(0, scount - 1))), 4)
+        # Fix Bug 2: ground score in calibrated cosine similarity / BM25, never rrf_val * 150.0
+        base_score = rkey[0] if hit.revision == "vec" else hit.score
+        cal_score = round(base_score * (1.0 + 0.12 * float(max(0, scount - 1))), 4)
         fused_rank_key = (
             round(rrf_val, 8),
             rkey[1],
@@ -1986,6 +2042,52 @@ def _fuse_sources_rrf(
         )
     fused.sort(key=lambda it: it[0], reverse=True)
     return fused
+
+
+def _rerank_experience_with_vectors(
+    query: str,
+    exp_candidates: list[tuple[tuple[float, int, int, int], str, str, DocSearchHit]],
+) -> list[tuple[tuple[float, int, int, int], str, str, DocSearchHit]]:
+    """Optional cosine-similarity vector re-ranking for mode='experience' with graceful fallback."""
+    if len(exp_candidates) < 2:
+        return exp_candidates
+    embedder = _get_offline_embedder(_DEFAULT_VECTOR_MODEL)
+    if embedder is None:
+        return exp_candidates
+    try:
+        texts = [f"{query}"] + [item[3].snippet[:512] for item in exp_candidates]
+        embs = list(embedder.embed(texts))
+        if len(embs) != len(texts):
+            return exp_candidates
+        q_vec = [float(x) for x in embs[0]]
+        q_norm = math.sqrt(sum(x * x for x in q_vec))
+        if q_norm <= 0.0:
+            return exp_candidates
+        q_vec = [x / q_norm for x in q_vec]
+        vec_ranked: list[tuple[tuple[float, int, int, int], str, str, DocSearchHit]] = []
+        for item, c_raw in zip(exp_candidates, embs[1:]):
+            c_vec = [float(x) for x in c_raw]
+            c_norm = math.sqrt(sum(x * x for x in c_vec))
+            if c_norm <= 0.0:
+                continue
+            sim = max(0.0, sum(a * (b / c_norm) for a, b in zip(q_vec, c_vec)))
+            if sim < _MIN_VEC_COSINE_SIM:
+                continue
+            rkey, sec_key, cmode, hit = item
+            v_score = min(2.0, sim * 2.0)
+            vec_ranked.append(
+                (
+                    (round(v_score, 6), rkey[1], rkey[2], rkey[3]),
+                    sec_key,
+                    cmode,
+                    hit.model_copy(update={"score": round(v_score, 4)}),
+                )
+            )
+        if not vec_ranked:
+            return exp_candidates
+        return _fuse_sources_rrf([(1.0, exp_candidates), (0.65, vec_ranked)], k=_RRF_K)
+    except Exception:
+        return exp_candidates
 
 
 def search_docs(
@@ -2133,6 +2235,8 @@ def search_docs(
                 vector_candidates = []
             finally:
                 if conn_ro_tmp is not None:
+                    with _CACHE_LOCK:
+                        _SQLITE_VEC_LOADED_CONNS.discard(id(conn_ro_tmp))
                     conn_ro_tmp.close()
 
     # 2. Local markdown FTS5 index ONLY for files missing from prebuilt_kb.sqlite (cached by mtime/size)
@@ -2200,6 +2304,8 @@ def search_docs(
                     strict_advisory_gate=False,
                     exclude_doc_spans=norm_excl_spans or None,
                 )
+                if mode == "experience" and exp_candidates:
+                    exp_candidates = _rerank_experience_with_vectors(query, exp_candidates)
         finally:
             exp_conn.close()
 

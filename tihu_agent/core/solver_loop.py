@@ -13,7 +13,8 @@ import re
 import secrets
 import time
 from pathlib import Path
-from typing import Any, Callable, Iterator, Literal
+import random
+from typing import Any, Awaitable, Callable, Iterator, Literal, Sequence
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field
@@ -72,6 +73,57 @@ from tihu_agent.utils.logger import TraceLogger
 from tihu_agent.workers.subagent import IntentObservation, IntentTicket, IntentWorker
 
 CloseKind = Literal["ttl_renewal", "slice_yield", "final_close", "no_tool_stop"]
+EffortRole = Literal["small", "execute", "decide", "execute_high", "judge"]
+
+_EFFORT_ROLE_MAP: dict[str, str] = {
+    "small": "low",
+    "execute": "medium",
+    "decide": "high",
+    "execute_high": "high",
+    "judge": "high",
+}
+
+
+def resolve_role_reasoning_effort(effort_role: str | None) -> str | None:
+    """Resolve M9 EffortRole to concrete reasoning_effort tier."""
+    if not effort_role:
+        return None
+    return _EFFORT_ROLE_MAP.get(str(effort_role).strip().lower())
+
+
+def verify_exploit_claim_gate(
+    candidate: str,
+    *,
+    evidence_refs: Sequence[str] | None = None,
+    observed_outputs: Sequence[str] | None = None,
+) -> tuple[bool, str]:
+    """Mechanical 'No exploit, no report' verification gate (M6).
+
+    Returns (True, "ok") ONLY when backed by non-empty hard evidence_refs OR
+    candidate appears verbatim in observed_outputs.
+    """
+    cand = str(candidate or "").strip()
+    if not cand:
+        return False, "mechanical_gate_missing_evidence"
+    if evidence_refs:
+        for ref in evidence_refs:
+            if str(ref or "").strip():
+                return True, "ok"
+    if observed_outputs:
+        for out in observed_outputs:
+            if out and cand in str(out):
+                return True, "ok"
+    return False, "mechanical_gate_missing_evidence"
+
+
+def _reset_poll_streak_safe(scope: str) -> None:
+    """Safely invoke reset_poll_streak(scope) from tihu_agent.tools.base if available."""
+    try:
+        fn = getattr(_tools_base_mod, "reset_poll_streak", None)
+        if callable(fn):
+            fn(scope)
+    except Exception:
+        pass
 
 
 def _extract_host_port(url: str | None) -> str | None:
@@ -551,6 +603,9 @@ class _SolverRuntimeContext:
         self.failed_flag_submits_this_slice: int = 0
         self.max_failed_flag_submits_per_slice: int = max(1, int(max_failed_flag_submits_per_slice or 3))
         self.last_flag_submit_mono: float = 0.0
+        self.backoff_sleep_fn: Callable[[float], Awaitable[None]] | None = None
+        self.backoff_base_sec: float = 1.0
+        self.backoff_max_sec: float = 30.0
 
 
 _ACTIVE_SOLVER_CTX: contextvars.ContextVar[_SolverRuntimeContext | None] = contextvars.ContextVar(
@@ -664,6 +719,13 @@ class SubmitFlagTool(BaseTool):
             elapsed_since_last = now_mono - ctx.last_flag_submit_mono
             if elapsed_since_last < 0.5:
                 await asyncio.sleep(0.5 - elapsed_since_last)
+        if ctx.failed_flag_submits_this_slice > 0 and ctx.backoff_sleep_fn is not None:
+            delay_b = min(
+                ctx.backoff_max_sec,
+                ctx.backoff_base_sec * (2 ** (ctx.failed_flag_submits_this_slice - 1)),
+            )
+            if delay_b > 0.0:
+                await ctx.backoff_sleep_fn(delay_b)
         ctx.last_flag_submit_mono = time.monotonic()
 
         res = await ctx.adapter.submit_answer(ctx.challenge_id, answer)
@@ -2830,6 +2892,8 @@ class SolverLoop:
                 challenge_id=challenge.challenge_id,
                 data={"jump_sec": round(jump_delta, 2), "step": state.global_step},
             )
+            _reset_poll_streak_safe(challenge.challenge_id)
+            _reset_poll_streak_safe(f"{challenge.challenge_id}::gen={state.instance_generation}")
             reset_fn = getattr(self.adapter, "reset_client", None)
             if callable(reset_fn):
                 try:
@@ -3169,13 +3233,74 @@ class SolverLoop:
         role: str,
         temperature: float | None = None,
         record_payload: bool = False,
+        reasoning_effort: str | None = None,
+        effort_role: str | None = None,
     ) -> tuple[Any, ModelTier, float]:
-        """Call LLMRouter with 1 retry + graceful fallback to 'fast' on Pro 0-token/error failure."""
+        """Call LLMRouter with role-aware reasoning_effort, 1 retry & Pro/decide graceful fallback."""
         extra_kwargs: dict[str, Any] = {}
         if temperature is not None:
             extra_kwargs["temperature"] = temperature
+        eff_effort = reasoning_effort or resolve_role_reasoning_effort(effort_role)
+        if eff_effort is not None:
+            extra_kwargs["reasoning_effort"] = eff_effort
 
         if tier != "pro":
+            if effort_role == "decide":
+                total_decide_cost = 0.0
+                decide_fail_reason = ""
+                for attempt in range(2):
+                    try:
+                        resp = await self.llm_router.chat(
+                            tier=tier,
+                            messages=messages,
+                            tools=tools,
+                            record_payload=record_payload,
+                            scope_key=f"{scope_key}:try{attempt}" if attempt > 0 else scope_key,
+                            role=role,  # type: ignore[arg-type]
+                            challenge_id=challenge_id,
+                            **extra_kwargs,
+                        )
+                        c = self._settle_llm_response_usage(resp, challenge_id=challenge_id, tier=tier, role=role)
+                        total_decide_cost = round(total_decide_cost + c, 8)
+                        if not self._is_zero_token_empty_response(resp) and (
+                            bool(getattr(resp, "content", "").strip())
+                            or bool(getattr(resp, "tool_calls", None))
+                        ):
+                            return resp, tier, total_decide_cost
+                        decide_fail_reason = "decide_fast_empty_response"
+                    except asyncio.CancelledError:
+                        raise
+                    except LLMRouterError as exc:
+                        decide_fail_reason = f"decide_fast_router_error:{exc.error_category}"
+                    except Exception as exc:
+                        decide_fail_reason = f"decide_fast_exception:{type(exc).__name__}"
+                # Fallback to pro tier if budget permits
+                can_global_fb, _ = self.budget.can_continue_global(self.settings.budget)
+                if can_global_fb:
+                    self.logger.log_event(
+                        "decide_fast_fallback_pro",
+                        challenge_id=challenge_id,
+                        tier="pro",
+                        data={"role": role, "reason": decide_fail_reason, "scope_key": scope_key},
+                    )
+                    pro_resp = await self.llm_router.chat(
+                        tier="pro",
+                        messages=messages,
+                        tools=tools,
+                        record_payload=record_payload,
+                        scope_key=f"{scope_key}:fallback_pro",
+                        role=role,  # type: ignore[arg-type]
+                        challenge_id=challenge_id,
+                        **extra_kwargs,
+                    )
+                    pc = self._settle_llm_response_usage(pro_resp, challenge_id=challenge_id, tier="pro", role=role)
+                    return pro_resp, "pro", round(total_decide_cost + pc, 8)
+                raise LLMRouterError(
+                    f"decide fast tier failed twice ({decide_fail_reason}) and budget disallows pro fallback",
+                    error_category="budget_limit",
+                    attempts=2,
+                )
+
             resp = await self.llm_router.chat(
                 tier=tier,
                 messages=messages,
@@ -3636,16 +3761,23 @@ class SolverLoop:
         trigger: str,
         is_fatal_error: bool = False,
     ) -> bool:
-        """Minimum-Effort Stop Guard (v0.8.0): block premature give-up before minimal exploration floor."""
+        """Minimum-Effort Stop Guard (v0.8.0 + M3 multi-flag scaling): block premature give-up."""
         if is_fatal_error:
             return False
         min_steps = int(self.settings.budget.continuous_min_steps_before_stop or 0)
         if min_steps <= 0:
             return False
         cstats = self.budget.get_challenge_stats(challenge.challenge_id)
-        if cstats.steps_used >= min_steps:
+        eff_total_flags = _bb_effective_total_flags(state.blackboard, challenge.total_flags)
+        cost_floor = 0.15 * min(3.0, float(eff_total_flags)) if eff_total_flags > 1 else 0.15
+        multi_flag_min_sec = float(
+            getattr(self.settings.budget, "multi_flag_min_explore_sec", 600.0) or 600.0
+        )
+        elapsed_on_chal = float(getattr(cstats, "elapsed_sec", 0.0) or 0.0)
+        under_multi_flag_time_floor = eff_total_flags > 1 and elapsed_on_chal < multi_flag_min_sec
+        if cstats.steps_used >= min_steps and not under_multi_flag_time_floor:
             return False
-        if cstats.cost_usd >= 0.15:
+        if cstats.cost_usd >= cost_floor:
             return False
         rem_session_sec = (
             (self.settings.budget.session_hours * 3600.0) - self.budget.effective_elapsed_sec()
@@ -3670,10 +3802,212 @@ class SolverLoop:
                 "steps_used": cstats.steps_used,
                 "min_steps": min_steps,
                 "cost_usd": round(cstats.cost_usd, 6),
+                "cost_floor": round(cost_floor, 6),
+                "eff_total_flags": eff_total_flags,
+                "elapsed_on_chal_sec": round(elapsed_on_chal, 1),
                 "rem_session_sec": round(rem_session_sec, 1),
             },
         )
         return True
+
+    def _park_and_revive_solo_branch(
+        self,
+        *,
+        challenge: ChallengeSpec,
+        state: ChallengeCheckpoint,
+        branch_id: str,
+        reason: str,
+        skill_content: str = "",
+        experiences_md: str = "",
+    ) -> str | None:
+        """M3 Park & Revive for stagnant solo/single-branch challenges preserving messages[:2]."""
+        bb = state.blackboard
+        park_fn = getattr(bb, "park_branch", None)
+        if callable(park_fn):
+            try:
+                park_fn(branch_key=branch_id, reason=reason, step=state.global_step)
+            except TypeError:
+                try:
+                    park_fn(branch_id, reason=reason, step=state.global_step)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        if hasattr(state, "_session_id"):
+            try:
+                setattr(state, "_session_id", None)
+            except Exception:
+                pass
+        tsg_fn = getattr(bb, "to_tsg_projection", None)
+        tsg_text = ""
+        if callable(tsg_fn):
+            try:
+                raw_tsg = tsg_fn()
+                tsg_text = str(raw_tsg or "").strip()
+            except Exception:
+                tsg_text = ""
+        if not tsg_text:
+            tsg_text = self._ensure_clean_blackboard_snapshot(challenge, state)
+
+        next_branch: str | None = None
+        revive_fn = getattr(bb, "select_revive_branch", None)
+        if callable(revive_fn):
+            try:
+                picked = revive_fn()
+                if isinstance(picked, str):
+                    next_branch = picked
+                elif isinstance(picked, dict):
+                    next_branch = (
+                        str(picked.get("branch_key") or picked.get("branch_id") or picked.get("id") or "")
+                        or None
+                    )
+                elif picked is not None:
+                    next_branch = str(
+                        getattr(picked, "branch_key", None)
+                        or getattr(picked, "branch_id", None)
+                        or getattr(picked, "id", None)
+                        or picked
+                    )
+            except Exception:
+                next_branch = None
+
+        handoff_note = (
+            f"[Park & Revive] 分支 `{branch_id}` 因停滞挂起 ({reason})。"
+            + (f" 切换至高 EVSI 分支: `{next_branch}`。" if next_branch else " 请从剩余未探索攻击面切换新视角。")
+        )
+        fresh_msgs = self._call_build_epoch_initial_messages(
+            challenge=challenge,
+            skill_content=skill_content,
+            blackboard_snapshot=tsg_text,
+            experiences_md=experiences_md,
+            handoff_summary=handoff_note,
+            solve_scripts_summary=self._build_solve_scripts_summary(challenge.challenge_id),
+        )
+        state.messages = self._rebuild_messages_preserving_prefix(state.messages, fresh_msgs)
+        self.logger.log_event(
+            "solo_branch_parked_and_revived",
+            challenge_id=challenge.challenge_id,
+            data={"branch_id": branch_id, "next_branch": next_branch, "reason": reason},
+        )
+        return next_branch
+
+    async def run_adversarial_observer(
+        self,
+        *,
+        challenge: ChallengeSpec,
+        state: ChallengeCheckpoint,
+        scope_key: str,
+    ) -> list[str]:
+        """M6 strictly ZERO-HISTORY lightweight adversarial observer."""
+        bb = state.blackboard
+        tsg_fn = getattr(bb, "to_tsg_projection", None)
+        tsg_block = ""
+        if callable(tsg_fn):
+            try:
+                tsg_block = str(tsg_fn() or "").strip()
+            except Exception:
+                tsg_block = ""
+        if not tsg_block:
+            try:
+                tsg_block = bb.to_snapshot_markdown()
+            except Exception:
+                tsg_block = ""
+
+        deadends = list(getattr(bb, "ruled_out", None) or [])[-12:]
+        deadends_str = "\n".join(f"- {d}" for d in deadends) if deadends else "- 无"
+        surfaces = getattr(bb, "attack_surface", None) or {}
+        unexplored: list[str] = []
+        if isinstance(surfaces, dict):
+            for k, node in surfaces.items():
+                st = getattr(node, "status", "") if not isinstance(node, dict) else node.get("status", "")
+                if st in ("untested", "pending", ""):
+                    unexplored.append(str(k))
+        unexplored_str = ", ".join(unexplored[:20]) if unexplored else "无"
+
+        # Strictly 2 messages: ZERO conversation history from state.messages!
+        observer_messages: list[dict[str, Any]] = [
+            {
+                "role": "system",
+                "content": (
+                    "你是零历史对抗观察员（Adversarial Observer）。基于结构化黑板投影、已证伪死路和未探索攻击面，"
+                    "提出最多 3 条与现有死路完全正交的新突破假设。"
+                    '仅返回 JSON：{"hypotheses": ["...", "...", "..."]}'
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"题目: {challenge.challenge_id} ({challenge.category})\n"
+                    f"### TSG / 黑板投影\n{tsg_block[:4000]}\n\n"
+                    f"### 已证伪死路 (deadends)\n{deadends_str}\n\n"
+                    f"### 未探索攻击面 (unexplored_surfaces)\n{unexplored_str}"
+                ),
+            },
+        ]
+        resp, used_tier, _cost = await self._chat_with_pro_fallback(
+            tier="fast",
+            messages=observer_messages,
+            tools=None,
+            challenge_id=challenge.challenge_id,
+            scope_key=f"{scope_key}:adversarial_observer",
+            role="advisor",
+            temperature=0.3,
+            record_payload=False,
+            reasoning_effort="low",
+            effort_role="small",
+        )
+        raw_content = str(getattr(resp, "content", "") or "")
+        hypotheses: list[str] = []
+        parsed = _extract_json_dict(raw_content)
+        if isinstance(parsed, dict) and isinstance(parsed.get("hypotheses"), list):
+            for item in parsed["hypotheses"]:
+                s = str(item or "").strip()
+                if s:
+                    hypotheses.append(s)
+        if not hypotheses:
+            for line in raw_content.splitlines():
+                stripped = line.strip()
+                if stripped.startswith(("- ", "* ", "1.", "2.", "3.")):
+                    cleaned = re.sub(r"^(?:[-*]|\d+[.)])\s*", "", stripped).strip()
+                    if cleaned:
+                        hypotheses.append(cleaned)
+        hypotheses = hypotheses[:3]
+
+        add_hyp_fn = getattr(bb, "add_hypothesis", None)
+        for hyp in hypotheses:
+            if callable(add_hyp_fn):
+                try:
+                    add_hyp_fn(hyp, step=state.global_step, priority="high")
+                except TypeError:
+                    try:
+                        add_hyp_fn(hyp)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+            else:
+                try:
+                    bb.add_fact(
+                        f"[Observer假设] {hyp}",
+                        evidence="adversarial_observer_zero_history",
+                        evidence_refs=[],
+                        step=state.global_step,
+                        state="candidate",
+                    )
+                except Exception:
+                    pass
+
+        self.logger.log_event(
+            "adversarial_observer_invoked",
+            challenge_id=challenge.challenge_id,
+            tier=used_tier,
+            data={
+                "step": state.global_step,
+                "hypotheses_count": len(hypotheses),
+                "hypotheses": hypotheses,
+            },
+        )
+        return hypotheses
 
     async def _run_react_window(
         self,
@@ -4044,6 +4378,14 @@ class SolverLoop:
                 snap = state.blackboard.to_snapshot_markdown()
         except Exception:
             snap = state.blackboard.to_snapshot_markdown()
+        tsg_fn = getattr(state.blackboard, "to_tsg_projection", None)
+        if callable(tsg_fn):
+            try:
+                tsg_block = str(tsg_fn() or "").strip()
+                if tsg_block and tsg_block not in snap:
+                    snap = f"{snap}\n\n{tsg_block}"
+            except Exception:
+                pass
         header_lines: list[str] = []
         if challenge.target_url:
             header_lines.append(f"**当前活跃靶机基准 URL：{challenge.target_url}**")
@@ -4800,6 +5142,8 @@ class SolverLoop:
         rule_out_credits_in_slice = 0
         force_pro_takeover_pending = bool(initial_force_pro_takeover)
         last_status_sync_mono = time.monotonic()
+        stagnation_start_mono = time.monotonic()
+        observer_invoked_this_cycle = False
         consecutive_conn_errors = 0
         last_hint_poll_step = -999
 
@@ -5204,6 +5548,22 @@ class SolverLoop:
                     state.messages, f"[Human Guidance]: {pre_injected_msg}"
                 )
 
+            # 4.55 M2 Inject completed async background job digests cleanly at step boundary
+            try:
+                _job_reg = getattr(_tools_base_mod, "SHARED_ASYNC_JOB_REGISTRY", None)
+                _pop_fn = getattr(_job_reg, "pop_completed_digests", None) if _job_reg is not None else None
+                if callable(_pop_fn):
+                    _job_digests = _pop_fn(chal_scope)
+                    if _job_digests:
+                        _digest_lines = [str(d) for d in _job_digests if str(d or "").strip()]
+                        if _digest_lines:
+                            _append_user_message_folding(
+                                state.messages,
+                                "[后台异步任务完成摘要]\n" + "\n".join(f"- {ln}" for ln in _digest_lines),
+                            )
+            except Exception:
+                pass
+
             # 4.6 A4 Dynamic in-game Hint Chest evaluation in continuous mode (0-HTTP when HINT_MODE=disabled)
             cstats_hint = self.budget.get_challenge_stats(challenge.challenge_id)
             if (
@@ -5531,12 +5891,57 @@ class SolverLoop:
             if made_progress:
                 progress_seen_in_slice = True
                 stagnant_steps_in_slice = 0
+                stagnation_start_mono = time.monotonic()
+                observer_invoked_this_cycle = False
                 consecutive_zero_progress_reviews = 0
                 pending_supervisor_eval = False
                 pending_supervisor_grace_steps = 0
                 rule_out_credit_streak = 0
                 state.stagnant_rounds = 0
             else:
+                # M6 zero-history adversarial observer when wall-clock stagnation exceeds observer_stagnation_sec
+                _obs_sec = float(
+                    getattr(self.settings.budget, "observer_stagnation_sec", 480.0) or 480.0
+                )
+                _stag_wall_sec = time.monotonic() - stagnation_start_mono
+                if (
+                    _obs_sec > 0.0
+                    and not observer_invoked_this_cycle
+                    and _stag_wall_sec >= _obs_sec
+                ):
+                    observer_invoked_this_cycle = True
+                    try:
+                        _new_hyps = await self.run_adversarial_observer(
+                            challenge=challenge,
+                            state=state,
+                            scope_key=scope_key,
+                        )
+                        if _new_hyps:
+                            _append_user_message_folding(
+                                state.messages,
+                                "[对抗观察员·零历史新假设]\n"
+                                + "\n".join(f"- {h}" for h in _new_hyps),
+                            )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        pass
+
+                # M3 Park & Revive when solo/single-branch challenge stagnates >= solo_branch_park_sec
+                _park_sec = float(
+                    getattr(self.settings.budget, "solo_branch_park_sec", 600.0) or 600.0
+                )
+                if _park_sec > 0.0 and _stag_wall_sec >= _park_sec:
+                    self._park_and_revive_solo_branch(
+                        challenge=challenge,
+                        state=state,
+                        branch_id=f"continuous:e{state.chap_epoch}:s{state.global_step}",
+                        reason=f"stagnant_{int(_stag_wall_sec)}s",
+                        skill_content=skill_content,
+                        experiences_md=experiences_md,
+                    )
+                    stagnation_start_mono = time.monotonic()
+                    observer_invoked_this_cycle = False
                 # P0-1: Partial anti-stagnation signal for legitimate update_blackboard(entry_type="rule_out")
                 # Bounded (<=2 consecutive, <=4 per slice) so pure rule_out spam still converges.
                 if ctx.rule_out_recorded and rule_out_credit_streak < 2 and rule_out_credits_in_slice < 4:

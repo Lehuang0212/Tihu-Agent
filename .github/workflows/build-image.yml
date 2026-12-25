@@ -6,13 +6,13 @@ on:
       tag:
         description: "Release tag / image version (e.g. v0.9.1, v1.0.0)"
         required: true
-        default: "v1.0.0"
+        default: "v1.1.0"
 
 permissions:
   contents: write
 
 env:
-  IMAGE_TAG: ${{ inputs.tag || 'v1.0.0' }}
+  IMAGE_TAG: ${{ inputs.tag || 'v1.1.0' }}
 
 jobs:
   build-and-release:
@@ -113,6 +113,7 @@ jobs:
           test "${SIZE_BYTES}" -lt 8589934592
           docker run -i --rm --network none -e HF_HUB_OFFLINE=1 --entrypoint bash "tihu-agent:${IMAGE_TAG}" -s <<'EOF'
           set -euo pipefail
+          test ! -e /app/scripts/gepa_lite_eval.py
           ffuf -V
           sqlmap --version
           tesseract --version

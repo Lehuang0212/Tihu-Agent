@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr, model_validator
@@ -263,3 +264,104 @@ class ReceiptLedger(BaseModel):
             sum_in = int(b["sum_input_tokens"])
             b["cache_hit_rate"] = round(int(b["sum_cached_tokens"]) / sum_in, 6) if sum_in > 0 else None
         return buckets
+
+
+OutboxState = Literal["pending", "sent", "acked", "failed"]
+
+
+class OutboxEntry(BaseModel):
+    """Idempotent durable outbox entry for crash-safe external side effects (M13)."""
+
+    idempotency_key: str
+    event_type: str
+    challenge_id: str = ""
+    payload: dict[str, Any] = Field(default_factory=dict)
+    state: OutboxState = "pending"
+    attempts: int = 0
+    created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    updated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    ack_ref: str = ""
+
+
+class RuntimeOutbox:
+    """Atomically persisted idempotent outbox backed by save_json_atomic (temp + fsync + os.replace)."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self._entries: dict[str, OutboxEntry] = {}
+        self._load()
+
+    def _load(self) -> None:
+        from tihu_agent.utils.checkpoint import load_json_safe
+
+        raw = load_json_safe(self.path, default=None)
+        if not isinstance(raw, dict):
+            return
+        entries_raw = raw.get("entries")
+        if not isinstance(entries_raw, dict):
+            return
+        for key, item in entries_raw.items():
+            try:
+                entry = OutboxEntry.model_validate(item)
+                self._entries[str(key)] = entry
+            except Exception:
+                continue
+
+    def _persist(self) -> None:
+        from tihu_agent.utils.checkpoint import save_json_atomic
+
+        data = {"entries": {k: v.model_dump(mode="json") for k, v in self._entries.items()}}
+        save_json_atomic(self.path, data)
+
+    def enqueue(
+        self,
+        idempotency_key: str,
+        event_type: str,
+        challenge_id: str,
+        payload: dict[str, Any] | None = None,
+    ) -> tuple[OutboxEntry, bool]:
+        """Enqueue a new entry if idempotency_key does not exist; return (entry, created)."""
+        existing = self._entries.get(idempotency_key)
+        if existing is not None:
+            return existing, False
+        now_iso = datetime.now(timezone.utc).isoformat()
+        entry = OutboxEntry(
+            idempotency_key=idempotency_key,
+            event_type=event_type,
+            challenge_id=challenge_id,
+            payload=dict(payload or {}),
+            state="pending",
+            attempts=0,
+            created_at=now_iso,
+            updated_at=now_iso,
+            ack_ref="",
+        )
+        self._entries[idempotency_key] = entry
+        self._persist()
+        return entry, True
+
+    def mark_sent(self, idempotency_key: str) -> bool:
+        entry = self._entries.get(idempotency_key)
+        if entry is None:
+            return False
+        entry.state = "sent"
+        entry.attempts += 1
+        entry.updated_at = datetime.now(timezone.utc).isoformat()
+        self._persist()
+        return True
+
+    def mark_acked(self, idempotency_key: str, ack_ref: str = "") -> bool:
+        entry = self._entries.get(idempotency_key)
+        if entry is None:
+            return False
+        entry.state = "acked"
+        entry.ack_ref = str(ack_ref or "")
+        entry.updated_at = datetime.now(timezone.utc).isoformat()
+        self._persist()
+        return True
+
+    def pending_entries(self) -> list[OutboxEntry]:
+        return [e for e in self._entries.values() if e.state == "pending"]
+
+    def get(self, idempotency_key: str) -> OutboxEntry | None:
+        return self._entries.get(idempotency_key)

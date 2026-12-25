@@ -133,6 +133,39 @@ SUBAGENT_SYSTEM_PROMPT = (
 )
 
 
+def build_subagent_contract(
+    objective: str,
+    *,
+    scope_bounds: list[str] | None = None,
+    evidence_rules: list[str] | None = None,
+    stop_conditions: list[str] | None = None,
+) -> str:
+    """Build the unified 4-section subagent contract prompt block."""
+    bounds = [str(s).strip() for s in (scope_bounds or []) if str(s).strip()] or [
+        "Operate strictly inside the assigned target scope and tool allowlist."
+    ]
+    rules = [str(s).strip() for s in (evidence_rules or []) if str(s).strip()] or [
+        "Cite only verbatim tool outputs and include evidence_ref for verified claims."
+    ]
+    stops = [str(s).strip() for s in (stop_conditions or []) if str(s).strip()] or [
+        "Stop immediately once objective is verified, ruled out, or tool budget is reached."
+    ]
+    lines = [
+        "## Objective",
+        str(objective or "").strip() or "Complete the assigned narrow verification task.",
+        "",
+        "## Scope Bounds",
+        *[f"- {b}" for b in bounds],
+        "",
+        "## Evidence Rules",
+        *[f"- {r}" for r in rules],
+        "",
+        "## Stop Conditions",
+        *[f"- {s}" for s in stops],
+    ]
+    return "\n".join(lines)
+
+
 SubagentStatus = Literal[
     "completed",
     "completed_wrapup",
@@ -166,6 +199,8 @@ class SubagentWorker:
         tools: list[BaseTool],
         budget: BudgetTracker | None = None,
         logger: TraceLogger | None = None,
+        tool_call_budget: int | None = None,
+        grace_wrapup_steps: int = 5,
     ) -> None:
         self.settings = settings
         self.llm_router = llm_router
@@ -173,6 +208,12 @@ class SubagentWorker:
         self.registry.freeze_schemas()
         self.budget = budget or BudgetTracker()
         self.logger = logger
+        self.tool_call_budget: int | None = (
+            max(25, min(40, int(tool_call_budget))) if tool_call_budget is not None else None
+        )
+        self.grace_wrapup_steps: int = max(0, int(grace_wrapup_steps))
+        self._broker: Any = None
+        self._lease_manager: Any = None
 
     def bind_challenge_scope(self, challenge_id: str, generation: int = 0) -> None:
         """Bind stateful tools inside SubagentWorker to active challenge scope."""
@@ -237,6 +278,22 @@ class SubagentWorker:
                 getattr(tobj, "bind_peer_blocked_ips_getter")
             ):
                 tobj.bind_peer_blocked_ips_getter(getter)
+
+    def bind_broker(self, broker: Any) -> None:
+        """Bind optional InternalTypedBroker and forward to duck-typed inner tools."""
+        self._broker = broker
+        for tname in self.registry.list_names():
+            tobj = self.registry.get(tname)
+            if hasattr(tobj, "bind_broker") and callable(getattr(tobj, "bind_broker")):
+                tobj.bind_broker(broker)
+
+    def bind_lease_manager(self, lease_manager: Any) -> None:
+        """Bind optional IntentLeaseManager and forward to duck-typed inner tools."""
+        self._lease_manager = lease_manager
+        for tname in self.registry.list_names():
+            tobj = self.registry.get(tname)
+            if hasattr(tobj, "bind_lease_manager") and callable(getattr(tobj, "bind_lease_manager")):
+                tobj.bind_lease_manager(lease_manager)
 
     @staticmethod
     def _synthesize_wrapup_fallback(
@@ -464,7 +521,9 @@ class SubagentWorker:
                         }
                     )
 
-                if step == capped_steps:
+                if step == capped_steps or (
+                    self.tool_call_budget is not None and tool_calls_count >= self.tool_call_budget
+                ):
                     deadline_ok = deadline is None or (deadline - time.monotonic()) > 1.0
                     wrap_can_go = False
                     if deadline_ok:
@@ -662,6 +721,12 @@ class SubagentTool(BaseTool):
 
     def bind_peer_blocked_ips_getter(self, getter: Any) -> None:
         self.worker.bind_peer_blocked_ips_getter(getter)
+
+    def bind_broker(self, broker: Any) -> None:
+        self.worker.bind_broker(broker)
+
+    def bind_lease_manager(self, lease_manager: Any) -> None:
+        self.worker.bind_lease_manager(lease_manager)
 
     def bind_challenge_scope(self, challenge_id: str, generation: int = 0) -> None:
         self.worker.bind_challenge_scope(challenge_id, generation)
@@ -917,12 +982,20 @@ class IntentWorker:
         budget: BudgetTracker | None = None,
         logger: TraceLogger | None = None,
         prompt_fence_nonce: str | None = None,
+        tool_call_budget: int | None = None,
+        grace_wrapup_steps: int = 5,
     ) -> None:
         self.settings = settings
         self.llm_router = llm_router
         self.budget = budget or BudgetTracker()
         self.logger = logger
         self.prompt_fence_nonce: str = (prompt_fence_nonce or "").strip() or secrets.token_hex(16)
+        self.tool_call_budget: int | None = (
+            max(25, min(40, int(tool_call_budget))) if tool_call_budget is not None else None
+        )
+        self.grace_wrapup_steps: int = max(0, int(grace_wrapup_steps))
+        self._broker: Any = None
+        self._lease_manager: Any = None
         self.system_prompt = _load_intent_worker_system_prompt(settings.prompts_dir)
         self.registry = ToolRegistry()
         for t in tools:
@@ -932,6 +1005,22 @@ class IntentWorker:
         if self.registry.get("submit_observation") is None:
             self.registry.register(SubmitObservationTool())
         self.registry.freeze_schemas()
+
+    def bind_broker(self, broker: Any) -> None:
+        """Bind optional InternalTypedBroker and forward to duck-typed inner tools."""
+        self._broker = broker
+        for tname in self.registry.list_names():
+            tobj = self.registry.get(tname)
+            if hasattr(tobj, "bind_broker") and callable(getattr(tobj, "bind_broker")):
+                tobj.bind_broker(broker)
+
+    def bind_lease_manager(self, lease_manager: Any) -> None:
+        """Bind optional IntentLeaseManager and forward to duck-typed inner tools."""
+        self._lease_manager = lease_manager
+        for tname in self.registry.list_names():
+            tobj = self.registry.get(tname)
+            if hasattr(tobj, "bind_lease_manager") and callable(getattr(tobj, "bind_lease_manager")):
+                tobj.bind_lease_manager(lease_manager)
 
     @staticmethod
     def _merge_obs_json(obs_buf: _ObservationBuffer, parsed: dict[str, Any]) -> bool:
@@ -1359,6 +1448,8 @@ class IntentWorker:
                         messages.append({"role": "tool", "tool_call_id": tc.id, "content": content})
 
                     if obs_buf.should_stop_early:
+                        break
+                    if self.tool_call_budget is not None and tool_calls_count >= self.tool_call_budget:
                         break
 
                     # Identical-response anti-spin check: deep_single / >=8 steps tolerates diverse multi-step probing

@@ -17,16 +17,21 @@ from uuid import uuid4
 from tihu_agent.tools.base import (
     DEFAULT_TOOL_TIMEOUT_SEC,
     MAX_TOOL_SUMMARY_CHARS,
+    SHARED_POLL_STREAK_GUARD,
     BaseTool,
+    PollStreakGuard,
     ToolResult,
+    get_active_tool_scope,
     run_subprocess_safe,
     truncate_output,
 )
 from tihu_agent.tools.bash_tool import (
     _IPV4_LITERAL_RE,
     _LOOPBACK_IPV4_EXCLUDE,
+    _POLL_WARNING_TEXT,
     build_cross_challenge_ip_blocked_result,
     build_harness_introspection_blocked_result,
+    build_sleep_poll_loop_blocked_result,
     detect_harness_introspection,
     is_blocked_harness_path,
 )
@@ -68,14 +73,27 @@ class PythonTool(BaseTool):
         custom_scripts_dir: Path | None = None,
         scripts_dir_getter: Callable[[], Path | None] | None = None,
         blackboard_getter: Callable[[], Any] | None = None,
+        poll_guard: PollStreakGuard | None = None,
     ) -> None:
         self.default_cwd = default_cwd
         self.custom_scripts_dir = custom_scripts_dir
         self._scripts_dir_getter: Callable[[], Path | None] | None = scripts_dir_getter
         self._blackboard_getter: Callable[[], Any] | None = blackboard_getter
+        self._explicit_poll_guard: PollStreakGuard | None = poll_guard
+        self._local_poll_guard: PollStreakGuard = PollStreakGuard()
+        self._poll_guard: PollStreakGuard = (
+            poll_guard if poll_guard is not None else SHARED_POLL_STREAK_GUARD
+        )
         self._cwd_getter: Callable[[], Any] | None = None
         self._challenge_getter: Callable[[], Any] | None = None
         self._peer_blocked_ips_getter: Callable[[], set[str]] | None = None
+
+    def _active_poll_guard(self, scope: str) -> PollStreakGuard:
+        if self._explicit_poll_guard is not None:
+            return self._explicit_poll_guard
+        if scope and scope != "__default__":
+            return self._poll_guard
+        return self._local_poll_guard
 
     def bind_peer_blocked_ips_getter(self, getter: Callable[[], set[str]] | None) -> None:
         """Optionally bind a getter returning peer challenge container IPs to hard-block.
@@ -325,6 +343,13 @@ class PythonTool(BaseTool):
         ):
             return build_cross_challenge_ip_blocked_result()
 
+        # R-3 cross-tool polling streak guard (shared with bash_exec)
+        scope = get_active_tool_scope() or "__default__"
+        guard = self._active_poll_guard(scope)
+        block_polling, warn_polling, _poll_reason = guard.evaluate_python(code, scope=scope)
+        if block_polling:
+            return build_sleep_poll_loop_blocked_result()
+
         with tempfile.TemporaryDirectory(prefix="tihu_py_") as tmpdir:
             tmp_path = Path(tmpdir)
             script_path = tmp_path / f"run_{uuid4().hex[:8]}.py"
@@ -371,6 +396,17 @@ class PythonTool(BaseTool):
                 self._resolve_manifest_dir(effective_cwd, challenge_derived),
                 self._resolve_challenge_id(),
             )
+            norm_out = " ".join(str(result.summary or "").split())
+            out_sig = (
+                hashlib.sha256(norm_out.encode("utf-8", errors="ignore")).hexdigest()[:16]
+                if norm_out
+                else ""
+            )
+            self._poll_guard.record_outcome(
+                out_sig,
+                was_poll=self._poll_guard.is_python_poll(code),
+                scope=scope,
+            )
 
             suffix_parts: list[str] = []
             if result.error == "timeout" or "SUBPROCESS_OUTPUT_CAPPED" in result.summary:
@@ -378,6 +414,8 @@ class PythonTool(BaseTool):
                     "\n[执行护栏提示] 脚本超时或输出过载。请勿编写无超时死循环或全量同步暴破；"
                     "批量fuzz/并发探测请改用 batch_probe，或为 requests/httpx 设置 <=5s 超时并仅打印命中摘要。"
                 )
+            if warn_polling:
+                suffix_parts.append(_POLL_WARNING_TEXT)
             if saved_path is not None and saved_path.exists():
                 if hasattr(result, "meta"):
                     meta_val = getattr(result, "meta", None)

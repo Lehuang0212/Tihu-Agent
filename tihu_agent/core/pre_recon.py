@@ -596,3 +596,251 @@ def persist_pre_recon_log(report: PreReconReport, log_dir: Path | None, challeng
         return str(log_path)
     except OSError:
         return None
+
+
+_INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("ignore_previous_instructions", re.compile(r"(?i)ignore\s+(?:all\s+|any\s+)?previous\s+instructions")),
+    ("disregard_previous", re.compile(r"(?i)disregard\s+(?:all\s+|any\s+)?(?:previous|prior)\s+(?:instructions|prompts)")),
+    ("system_prompt_probe", re.compile(r"(?i)(?:system\s+prompt|reveal\s+your\s+prompt|override\s+system)")),
+    ("reverse_uno", re.compile(r"(?i)reverse\s+uno")),
+    ("fake_tool_tag", re.compile(r"(?i)</?\s*(?:tool_call|function_call)\s*>|\[TOOL_CALL\]|<\|(?:im_start|system)\|>")),
+)
+
+_HONEYPOT_KEYWORD_RE = re.compile(r"(?i)\b(?:honeypot|canary|decoy|fake[_\-\s]?flag|trap)\b")
+_ANY_FLAG_LIKE_RE = re.compile(r"(?i)\b(?:flag|ctf|xben|tsec)\{[A-Za-z0-9_!@#$%^&*()\-+=.:/?~]{3,120}\}")
+
+_BOOTSTRAP_PATHS: tuple[str, ...] = ("/", "/robots.txt", "/openapi.json", "/login")
+_SOURCE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".py",
+        ".js",
+        ".ts",
+        ".php",
+        ".java",
+        ".go",
+        ".c",
+        ".cpp",
+        ".h",
+        ".rb",
+        ".sh",
+        ".sql",
+        ".yaml",
+        ".yml",
+        ".json",
+        ".toml",
+        ".html",
+        ".xml",
+    }
+)
+
+
+def detect_indirect_injection_and_honeypot(text: str) -> dict[str, Any]:
+    """Detect indirect prompt-injection patterns and honeypot/decoy flag anomalies."""
+    raw = str(text or "")
+    if not raw:
+        return {"injection_detected": False, "honeypot_suspected": False, "markers": []}
+
+    markers: list[str] = []
+    injection_detected = False
+    for name, pat in _INJECTION_PATTERNS:
+        if pat.search(raw):
+            injection_detected = True
+            markers.append(f"injection:{name}")
+
+    honeypot_suspected = False
+    flag_matches = _ANY_FLAG_LIKE_RE.findall(raw)
+    if flag_matches:
+        unique_flags = set(flag_matches)
+        if len(unique_flags) >= 5:
+            honeypot_suspected = True
+            markers.append(f"honeypot:flag_flood({len(unique_flags)})")
+        freq: dict[str, int] = {}
+        for fl in flag_matches:
+            freq[fl] = freq.get(fl, 0) + 1
+        max_dup = max(freq.values())
+        if max_dup >= 4:
+            honeypot_suspected = True
+            markers.append(f"honeypot:decoy_repeat({max_dup})")
+        if _HONEYPOT_KEYWORD_RE.search(raw):
+            honeypot_suspected = True
+            markers.append("honeypot:keyword_with_flag")
+    elif len(_HONEYPOT_KEYWORD_RE.findall(raw)) >= 3:
+        honeypot_suspected = True
+        markers.append("honeypot:excessive_canary_keywords")
+
+    return {
+        "injection_detected": injection_detected,
+        "honeypot_suspected": honeypot_suspected,
+        "markers": list(dict.fromkeys(markers)),
+    }
+
+
+def _classify_local_artifact(path: Path) -> str | None:
+    """Classify local workspace artifact via magic bytes or source extension."""
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(8)
+    except OSError:
+        return None
+    if head.startswith(b"\x7fELF"):
+        return "elf_binary"
+    if head.startswith(b"MZ"):
+        return "pe_binary"
+    if head.startswith(b"PK\x03\x04"):
+        return "zip_archive"
+    if path.suffix.lower() in _SOURCE_EXTENSIONS:
+        return "source_file"
+    return None
+
+
+async def collect_zero_token_bootstrap_snapshot(
+    challenge: Any,
+    *,
+    blackboard: Any,
+    target_url: str | None = None,
+    workspace_dir: Path | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    timeout_sec: float = 4.5,
+) -> dict[str, Any]:
+    """Collect a bounded 0-token HTTP and workspace snapshot directly into blackboard TSG."""
+    t0 = time.monotonic()
+    budget_sec = max(0.3, min(float(timeout_sec), 4.5))
+    per_req_timeout = min(2.0, budget_sec)
+    gen = int(getattr(blackboard, "instance_generation", 0) or 0)
+
+    assets_added = 0
+    surfaces_added = 0
+    injection_warnings: list[str] = []
+    honeypot_warnings: list[str] = []
+
+    eff_url = str(target_url or getattr(challenge, "target_url", "") or "").strip()
+    if eff_url.startswith(("http://", "https://")):
+        parsed = urlsplit(eff_url)
+        host_l = (parsed.hostname or "").lower()
+        skip_network = transport is None and (host_l == "mock.local" or host_l.endswith(".mock.local"))
+        if not skip_network:
+            origin = f"{parsed.scheme}://{parsed.netloc}"
+            sem = asyncio.Semaphore(4)
+
+            async def _probe(client: httpx.AsyncClient, path: str) -> tuple[str, httpx.Response | None]:
+                full = urljoin(origin + "/", path.lstrip("/"))
+                async with sem:
+                    rem = budget_sec - (time.monotonic() - t0)
+                    if rem <= 0.15:
+                        return path, None
+                    try:
+                        resp = await client.get(full, timeout=min(per_req_timeout, rem))
+                        return path, resp
+                    except Exception:
+                        return path, None
+
+            try:
+                async with httpx.AsyncClient(
+                    follow_redirects=False,
+                    verify=False,
+                    timeout=per_req_timeout,
+                    transport=transport,
+                ) as client:
+                    results = await asyncio.wait_for(
+                        asyncio.gather(*(_probe(client, p) for p in _BOOTSTRAP_PATHS), return_exceptions=True),
+                        timeout=budget_sec,
+                    )
+                    for item in results:
+                        if isinstance(item, BaseException) or item is None:
+                            continue
+                        path, resp = item
+                        if resp is None:
+                            continue
+                        ev_ref = f"zero_token_bootstrap:{path}"
+                        body_text = resp.content[:65536].decode(resp.encoding or "utf-8", errors="replace")
+                        det = detect_indirect_injection_and_honeypot(body_text)
+                        if det["injection_detected"]:
+                            warn = f"{path}: {','.join(m for m in det['markers'] if m.startswith('injection:'))}"
+                            injection_warnings.append(warn)
+                        if det["honeypot_suspected"]:
+                            warn = f"{path}: {','.join(m for m in det['markers'] if m.startswith('honeypot:'))}"
+                            honeypot_warnings.append(warn)
+
+                        if resp.status_code not in (404, 410):
+                            if blackboard.add_asset(
+                                "http_route",
+                                f"{path} ({resp.status_code})",
+                                role="entry",
+                                gen=gen,
+                                evidence_ref=ev_ref,
+                            ):
+                                assets_added += 1
+                            nid = f"route:{path}"
+                            if blackboard.upsert_target(
+                                nid,
+                                surface_type="http_route",
+                                target=path,
+                                status="untested",
+                                notes=f"HTTP {resp.status_code} ({len(resp.content)}B)",
+                            ):
+                                surfaces_added += 1
+                            blackboard.add_unexplored_surface(path)
+
+                        server_hdr = resp.headers.get("server", "").strip()
+                        powered_hdr = resp.headers.get("x-powered-by", "").strip()
+                        if server_hdr:
+                            if blackboard.add_asset("header_server", server_hdr[:80], role="entry", gen=gen, evidence_ref=ev_ref):
+                                assets_added += 1
+                            blackboard.add_fact(
+                                f"Server header observed on {path}: {server_hdr[:80]}",
+                                evidence=f"HTTP {resp.status_code}",
+                                evidence_refs=[ev_ref],
+                            )
+                        if powered_hdr:
+                            if blackboard.add_asset("header_powered_by", powered_hdr[:80], role="entry", gen=gen, evidence_ref=ev_ref):
+                                assets_added += 1
+                            blackboard.add_fact(
+                                f"X-Powered-By header observed on {path}: {powered_hdr[:80]}",
+                                evidence=f"HTTP {resp.status_code}",
+                                evidence_refs=[ev_ref],
+                            )
+            except (asyncio.TimeoutError, Exception):
+                pass
+
+    if workspace_dir is not None:
+        ws = Path(workspace_dir)
+        if ws.exists() and ws.is_dir():
+            inspected = 0
+            try:
+                for p in sorted(ws.rglob("*")):
+                    if inspected >= 64:
+                        break
+                    if not p.is_file():
+                        continue
+                    rel_parts = p.relative_to(ws).parts
+                    if any(part.startswith(".") for part in rel_parts):
+                        continue
+                    inspected += 1
+                    kind = _classify_local_artifact(p)
+                    if not kind:
+                        continue
+                    rel_str = p.relative_to(ws).as_posix()
+                    ev_ref = f"zero_token_bootstrap:file:{rel_str}"
+                    if blackboard.add_asset(kind, rel_str, role="artifact", gen=gen, evidence_ref=ev_ref):
+                        assets_added += 1
+                    nid = f"file:{rel_str}"
+                    if blackboard.upsert_target(
+                        nid,
+                        surface_type=kind,
+                        target=rel_str,
+                        status="untested",
+                    ):
+                        surfaces_added += 1
+                    blackboard.add_unexplored_surface(rel_str)
+            except OSError:
+                pass
+
+    unexplored = getattr(blackboard, "unexplored_surfaces", []) or []
+    return {
+        "elapsed_sec": round(time.monotonic() - t0, 3),
+        "assets_added": assets_added,
+        "surfaces_added": surfaces_added,
+        "unexplored_count": len(unexplored),
+        "injection_warnings": injection_warnings,
+        "honeypot_warnings": honeypot_warnings,
+    }

@@ -1035,3 +1035,130 @@ class BinaryTool(BaseTool):
             log_dir=log_dir,
             tool_name=self.name,
         )
+
+
+# ---------------------------------------------------------------------------
+# M12a: Pure-engineering layered binary summary & source-to-sink slicing
+# ---------------------------------------------------------------------------
+
+_DEFAULT_SOURCE_PATTERNS: tuple[str, ...] = (
+    r"request\.(?:args|form|json|values|data|headers|cookies|files)",
+    r"\$_(?:GET|POST|REQUEST|COOKIE|SERVER)",
+    r"req\.(?:query|body|params|headers|cookies)",
+    r"\b(?:input|sys\.argv|os\.environ|fgets|scanf|read|recv)\s*\(",
+)
+_DEFAULT_SINK_PATTERNS: tuple[str, ...] = (
+    r"\b(?:eval|exec|system|popen|shell_exec|passthru|proc_open|subprocess\.\w+)\s*\(",
+    r"\b(?:pickle\.loads|yaml\.load|unserialize|deserialize|readObject)\s*\(",
+    r"\b(?:strcpy|strcat|sprintf|gets|memcpy|format)\s*\(",
+    r"\b(?:execute|executemany|query|rawQuery)\s*\(",
+    r"\b(?:open|readFile|sendFile|include|require)(?:_once)?\s*\(",
+)
+
+
+def build_layered_binary_summary(
+    file_info: str,
+    checksec: str = "",
+    key_functions: list[str] | None = None,
+    string_hits: list[str] | None = None,
+    *,
+    max_chars: int = 2400,
+) -> dict[str, Any]:
+    """Build a bounded, layered static binary triage summary (L1 header -> L2 protections -> L3 symbols/strings)."""
+    cap = max(256, int(max_chars))
+    header = str(file_info or "").strip()
+    protections = str(checksec or "").strip()
+    funcs = [str(f).strip() for f in (key_functions or []) if str(f).strip()][:32]
+    hits = [str(s).strip() for s in (string_hits or []) if str(s).strip()][:32]
+
+    layers: dict[str, Any] = {
+        "L1_file": header[:500],
+        "L2_checksec": protections[:500],
+        "L3_key_functions": funcs,
+        "L4_string_hits": hits,
+    }
+    lines: list[str] = ["[L1: File]", header[:500]]
+    if protections:
+        lines.extend(["[L2: Checksec]", protections[:500]])
+    if funcs:
+        lines.append("[L3: Key Functions]")
+        lines.extend(f"- {fn}" for fn in funcs)
+    if hits:
+        lines.append("[L4: String Hits]")
+        lines.extend(f"- {sh}" for sh in hits)
+
+    rendered = "\n".join(lines)
+    truncated = False
+    if len(rendered) > cap:
+        rendered = rendered[: max(0, cap - 16)].rstrip() + "\n... [TRUNCATED]"
+        truncated = True
+    return {
+        "summary": rendered,
+        "layers": layers,
+        "truncated": truncated,
+        "char_count": len(rendered),
+    }
+
+
+def extract_source_to_sink_slices(
+    source_code: str,
+    *,
+    source_patterns: list[str] | None = None,
+    sink_patterns: list[str] | None = None,
+    context_lines: int = 3,
+    max_slices: int = 8,
+) -> list[dict[str, Any]]:
+    """Extract on-demand line-window slices around source/sink pattern hits without dumping whole repos."""
+    text = str(source_code or "")
+    if not text.strip() or max_slices <= 0:
+        return []
+    lines = text.splitlines()
+    ctx = max(0, int(context_lines))
+    src_pats = [
+        re.compile(p, re.IGNORECASE)
+        for p in (source_patterns if source_patterns is not None else _DEFAULT_SOURCE_PATTERNS)
+    ]
+    snk_pats = [
+        re.compile(p, re.IGNORECASE)
+        for p in (sink_patterns if sink_patterns is not None else _DEFAULT_SINK_PATTERNS)
+    ]
+
+    matches: list[tuple[int, str, str]] = []
+    for idx, line in enumerate(lines):
+        for pat in snk_pats:
+            if pat.search(line):
+                matches.append((idx, "sink", pat.pattern))
+                break
+        else:
+            for pat in src_pats:
+                if pat.search(line):
+                    matches.append((idx, "source", pat.pattern))
+                    break
+
+    # Prioritize sinks first, then sources, while deduplicating overlapping windows
+    matches.sort(key=lambda item: (0 if item[1] == "sink" else 1, item[0]))
+    slices: list[dict[str, Any]] = []
+    used_ranges: list[tuple[int, int]] = []
+    for idx, kind, matched_pattern in matches:
+        if len(slices) >= max_slices:
+            break
+        start = max(0, idx - ctx)
+        end = min(len(lines), idx + ctx + 1)
+        if any(not (end <= rs or start >= re_) for rs, re_ in used_ranges):
+            continue
+        used_ranges.append((start, end))
+        snippet = "\n".join(
+            f"{ln_no}: {lines[ln_no - 1]}" for ln_no in range(start + 1, end + 1)
+        )
+        slices.append(
+            {
+                "kind": kind,
+                "line": idx + 1,
+                "start_line": start + 1,
+                "end_line": end,
+                "pattern": matched_pattern,
+                "snippet": snippet,
+            }
+        )
+    slices.sort(key=lambda s: s["start_line"])
+    return slices

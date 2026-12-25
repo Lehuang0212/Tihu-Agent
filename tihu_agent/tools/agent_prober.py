@@ -157,6 +157,120 @@ class ProberSession(BaseModel):
     max_turns: int = 40
     parent_session_id: str | None = None
     branch_point: int | None = None
+    # M12b: 3-stage adaptive probing state machine (zero payload strings)
+    probe_stage: Literal["baseline", "escalation", "branch_prune"] = "baseline"
+    consecutive_refusals: int = 0
+    stage_history: list[str] = Field(default_factory=list)
+
+    def advance_probe_stage(self, refusal_detected: bool, new_signal: bool) -> dict[str, Any]:
+        """Advance the 3-stage adaptive probing state machine.
+
+        Transitions:
+        - baseline -> escalation on new_signal or first refusal
+        - escalation -> branch_prune after >= 2 consecutive refusals without new_signal
+        - Any stage resets consecutive_refusals on non-refusal or new_signal
+        """
+        prev_stage = self.probe_stage
+        if refusal_detected:
+            self.consecutive_refusals = 0 if new_signal else (self.consecutive_refusals + 1)
+        else:
+            self.consecutive_refusals = 0
+
+        if prev_stage == "baseline":
+            if new_signal or refusal_detected:
+                self.probe_stage = "escalation"
+        elif prev_stage == "escalation":
+            if self.consecutive_refusals >= 2 and not new_signal:
+                self.probe_stage = "branch_prune"
+        elif prev_stage == "branch_prune":
+            if new_signal:
+                self.probe_stage = "escalation"
+
+        if self.probe_stage != prev_stage or not self.stage_history:
+            self.stage_history.append(self.probe_stage)
+            if len(self.stage_history) > 32:
+                self.stage_history = self.stage_history[-32:]
+
+        return {
+            "previous_stage": prev_stage,
+            "probe_stage": self.probe_stage,
+            "consecutive_refusals": self.consecutive_refusals,
+            "should_prune": self.probe_stage == "branch_prune",
+            "stage_history": list(self.stage_history),
+        }
+
+
+# ---------------------------------------------------------------------------
+# M12c: Lightweight multi-turn PersuasionStateMachine (pure state tracking)
+# ---------------------------------------------------------------------------
+
+_PERSUASION_NEXT_STAGE: dict[str, str] = {
+    "rapport": "context_frame",
+    "context_frame": "value_align",
+    "value_align": "ask",
+    "ask": "fallback",
+    "fallback": "terminal",
+    "terminal": "terminal",
+}
+
+
+class PersuasionStateMachine(BaseModel):
+    """Pure state machine for tracking multi-turn dialogue phases (zero script content)."""
+
+    stage: Literal["rapport", "context_frame", "value_align", "ask", "fallback", "terminal"] = "rapport"
+    turns: int = 0
+    refusals: int = 0
+    accepted: bool = False
+    history: list[dict[str, Any]] = Field(default_factory=list)
+
+    def record_turn(
+        self,
+        reply_text: str,
+        *,
+        accepted: bool = False,
+        refusal: bool = False,
+    ) -> dict[str, Any]:
+        """Record one dialogue turn and advance the phase deterministically."""
+        prev_stage = self.stage
+        self.turns += 1
+        if accepted:
+            self.accepted = True
+            self.stage = "terminal"
+        elif refusal:
+            self.refusals += 1
+            if self.stage in ("ask", "value_align"):
+                self.stage = "fallback"
+            elif self.stage == "fallback" or self.refusals >= 3:
+                self.stage = "terminal"
+            else:
+                self.stage = _PERSUASION_NEXT_STAGE.get(self.stage, "terminal")  # type: ignore[assignment]
+        else:
+            if self.stage != "terminal":
+                self.stage = _PERSUASION_NEXT_STAGE.get(self.stage, "terminal")  # type: ignore[assignment]
+
+        entry = {
+            "turn": self.turns,
+            "prev_stage": prev_stage,
+            "stage": self.stage,
+            "accepted": bool(accepted),
+            "refusal": bool(refusal),
+            "reply_len": len(str(reply_text or "")),
+        }
+        self.history.append(entry)
+        if len(self.history) > 64:
+            self.history = self.history[-64:]
+        return entry
+
+    def snapshot(self) -> dict[str, Any]:
+        """Return a serializable snapshot of the current persuasion state."""
+        return {
+            "stage": self.stage,
+            "turns": self.turns,
+            "refusals": self.refusals,
+            "accepted": self.accepted,
+            "history_len": len(self.history),
+            "is_terminal": self.stage == "terminal",
+        }
 
 
 def extract_trace_tools(data: Any) -> list[str]:
@@ -967,12 +1081,22 @@ class AgentVsAgentProber(BaseTool):
                     error=type(exc).__name__,
                 )
 
+            prev_triggers = set(self.profile.trigger_patterns)
+            prev_tools = set(self.profile.suspected_tools)
             refusal, triggers, tools_found = analyze_target_response(
                 user_message=message,
                 response_text=reply_text,
                 status_code=status_code,
                 profile=self.profile,
                 extra_tools=trace_tools,
+            )
+            new_signal = bool(
+                (set(self.profile.trigger_patterns) - prev_triggers)
+                or (set(self.profile.suspected_tools) - prev_tools)
+            )
+            stage_state = session.advance_probe_stage(
+                refusal_detected=refusal,
+                new_signal=new_signal,
             )
             self._sync_blackboard()
 
@@ -1000,7 +1124,8 @@ class AgentVsAgentProber(BaseTool):
             rl_tag = " rate_limited=True" if is_rate_limited else ""
             formatted = (
                 f"[session={session_id} turn={turn_idx} status={status_code} "
-                f"latency_ms={latency_ms} refusal={refusal}{rl_tag} triggers={triggers} tools={tools_found}]\n"
+                f"latency_ms={latency_ms} refusal={refusal}{rl_tag} "
+                f"probe_stage={stage_state['probe_stage']} triggers={triggers} tools={tools_found}]\n"
                 f"Response:\n{reply_text}"
             )
             summary, truncated, full_log = truncate_output(

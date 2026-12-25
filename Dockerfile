@@ -145,7 +145,7 @@ FROM --platform=linux/amd64 python:3.12-slim-bookworm
 ARG USE_CN_MIRROR=1
 ARG R2_VERSION=6.0.8
 ARG GIT_COMMIT=unknown
-ARG APP_VERSION=1.0.0
+ARG APP_VERSION=1.1.0
 
 LABEL org.opencontainers.image.revision="${GIT_COMMIT}" \
       org.opencontainers.image.version="${APP_VERSION}"
@@ -302,7 +302,8 @@ COPY tihu_agent/ ./tihu_agent/
 COPY wordlists/ ./wordlists/
 COPY scripts/ ./scripts/
 
-RUN if [ ! -s /app/tihu_agent/kb/prebuilt_kb.sqlite ]; then \
+RUN rm -f /app/scripts/gepa_lite_eval.py \
+    && if [ ! -s /app/tihu_agent/kb/prebuilt_kb.sqlite ]; then \
         python /app/scripts/build_offline_kb.py --kb-dir /app/tihu_agent/kb --output /app/tihu_agent/kb/prebuilt_kb.sqlite --with-vectors; \
     fi \
     && pip install --no-cache-dir --no-deps --no-build-isolation . \
@@ -349,7 +350,8 @@ RUN bash -c ' \
     test -d /opt/fastembed_cache && test -r /opt/fastembed_cache; \
     test -n "$(find /opt/fastembed_cache -type f -readable 2>/dev/null | head -n 1)"; \
     python -c "import sqlite_vec, fastembed, pymysql, psycopg2, redis, paramiko, boto3, lxml, sympy; m = fastembed.TextEmbedding(model_name=\"sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2\", cache_dir=\"/opt/fastembed_cache\", local_files_only=True); v = list(m.embed([\"offline_check\"])); assert len(v[0]) == 384; print(\"v1_deps_and_offline_embed_ok dim=\", len(v[0]))"; \
-    echo "[tihu-check 8/8] cleanup"; \
+    echo "[tihu-check 8/8] runtime exclusions & cleanup"; \
+    test ! -e /app/scripts/gepa_lite_eval.py; \
     rm -f /tmp/tihu_r2_ldd.txt /tmp/tihu_ghidra_ldd.txt /tmp/tihu_lc.txt /tmp/pdg_tihu_help.txt /tmp/pdg_tihu_real.txt; \
     echo "[tihu-check] ALL PASSED" \
 '

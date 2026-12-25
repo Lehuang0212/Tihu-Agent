@@ -9,9 +9,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
+import struct
 import sys
 from collections import Counter
 from pathlib import Path
@@ -35,6 +37,18 @@ from tihu_agent.evaluation.docs_index import (  # noqa: E402
 
 _DEFAULT_VECTOR_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 _VECTOR_DIM = 384
+
+
+def _validate_quantized_embedding(emb: Any, q_blob: bytes, expected_dim: int = _VECTOR_DIM) -> None:
+    """Verify L2-normalized embedding has non-zero norm and int8 values in [-127, 127]."""
+    norm_sq = sum(float(v) * float(v) for v in emb)
+    if not math.isfinite(norm_sq) or norm_sq <= 0.0:
+        raise ValueError(f"Embedding has invalid/zero L2 norm (norm_sq={norm_sq})")
+    if len(q_blob) != expected_dim:
+        raise ValueError(f"Quantized embedding length {len(q_blob)} != expected {expected_dim}")
+    vals = struct.unpack(f"{expected_dim}b", q_blob)
+    if any(v < -127 or v > 127 for v in vals):
+        raise ValueError("Quantized embedding contains out-of-range int8 values outside [-127, 127]")
 _INTRO_KEEP_KEYWORDS = (
     "fingerprint",
     "overview",
@@ -608,6 +622,7 @@ def build_offline_kb(
                     )
 
     vectors_built = False
+    vector_norm_checked = False
     vector_warning: str | None = None
     vector_count = 0
 
@@ -669,7 +684,7 @@ def build_offline_kb(
                     finally:
                         conn.enable_load_extension(False)
                     conn.execute(
-                        f"CREATE VIRTUAL TABLE IF NOT EXISTS kb_vec USING vec0(embedding int8[{_VECTOR_DIM}])"
+                        f"CREATE VIRTUAL TABLE IF NOT EXISTS kb_vec USING vec0(embedding int8[{_VECTOR_DIM}] distance_metric=cosine)"
                     )
                     conn.execute(
                         "CREATE TABLE IF NOT EXISTS kb_vec_map ("
@@ -706,6 +721,7 @@ def build_offline_kb(
                         map_batch: list[tuple[int, str, str, str, str, str, str, str]] = []
                         for emb, meta in zip(embs, batch_meta):
                             q_blob = _quantize_embedding_int8(emb)
+                            _validate_quantized_embedding(emb, q_blob, expected_dim=_VECTOR_DIM)
                             d_id, sp, cm, dg, ttl, cnt = meta
                             vec_batch.append((rowid_seq, q_blob))
                             map_batch.append((rowid_seq, d_id, sp, cm, dg, ttl, cnt[:1600], ""))
@@ -721,6 +737,7 @@ def build_offline_kb(
                         )
                         total_inserted += len(vec_batch)
                     vector_count = total_inserted
+                    vector_norm_checked = True
                     vectors_built = True
                 except Exception as exc:
                     vector_warning = (
@@ -740,6 +757,8 @@ def build_offline_kb(
                     ("vector_model", vector_model),
                     ("vector_dim", str(_VECTOR_DIM)),
                     ("vector_count", str(vector_count)),
+                    ("vector_metric", "cosine"),
+                    ("vector_norm_checked", "true" if vector_norm_checked else "false"),
                 ]
             )
         conn.executemany(

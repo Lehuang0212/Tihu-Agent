@@ -13,11 +13,13 @@ import re
 import signal
 import subprocess
 import sys
+import time
 from abc import ABC, abstractmethod
+from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Awaitable, Callable, Iterator, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 import weakref
@@ -632,3 +634,544 @@ class ToolRegistry:
 
     def openai_schemas(self) -> list[dict[str, Any]]:
         return copy.deepcopy(self.freeze_schemas())
+
+
+# ---------------------------------------------------------------------------
+# M2: Shared cross-tool PollStreakGuard (bash_exec + python_exec)
+# ---------------------------------------------------------------------------
+
+SLEEP_POLL_LOOP_ERROR = "sleep_poll_loop_blocked"
+SLEEP_POLL_LOOP_BLOCKED_SUMMARY = (
+    "[BLOCKED: 检测到重复长 sleep 轮询空等] "
+    "请立即核查当前代际目标存活、终止旧后台任务并切换到非爆破/配置/代码面路径"
+)
+
+_SHELL_SLEEP_SEC_RE = re.compile(r"\bsleep\s+(\d+(?:\.\d+)?)\b", re.IGNORECASE)
+_SHELL_POLL_LOOP_SLEEP_RE = re.compile(
+    r"\b(?:while|for)\b[\s\S]{0,400}?\bsleep\s+(\d+(?:\.\d+)?)\b",
+    re.IGNORECASE,
+)
+_SHELL_BOUNDED_LOOP_RE = re.compile(
+    r"(?:\bfor\s+\w+\s+in\s+(?:\{1\.\.[1-5]\}|\$\(\s*seq\s+(?:1\s+)?[1-5]\s*\)|(?:\d+\s+){0,4}\d+(?=\s*;|\s+do\b))"
+    r"|\bfor\s*\(\(\s*\w+\s*=\s*0\s*;\s*\w+\s*<\s*[1-5]\s*;"
+    r"|\bwhile\b[^\n;]*-(?:lt|le)\s+[1-5]\b)",
+    re.IGNORECASE,
+)
+
+_PY_SLEEP_CALL_RE = re.compile(
+    r"\b(?:(?:time|asyncio)\s*\.\s*sleep|sleep)\s*\(\s*(\d+(?:\.\d+)?)\s*\)"
+)
+_PY_WHILE_LOOP_RE = re.compile(
+    r"\bwhile\b[^\n:]*:[\s\S]{0,500}?\b(?:(?:time|asyncio)\s*\.\s*sleep|sleep)\s*\(\s*(\d+(?:\.\d+)?)\s*\)"
+)
+_PY_WHILE_TRUE_RE = re.compile(
+    r"\bwhile\s+(?:True|1)\s*:[\s\S]{0,500}?\b(?:(?:time|asyncio)\s*\.\s*sleep|sleep)\s*\(\s*(\d+(?:\.\d+)?)\s*\)"
+)
+_PY_BOUNDED_LOOP_RE = re.compile(
+    r"\bfor\s+\w+\s+in\s+range\s*\(\s*[1-5]\s*\)"
+)
+
+
+class PollStreakGuard:
+    """Per-challenge polling streak guard shared across bash_exec and python_exec."""
+
+    def __init__(self, max_scopes: int = 64) -> None:
+        self._max_scopes = max(8, int(max_scopes))
+        self._state: dict[str, dict[str, Any]] = {}
+
+    @staticmethod
+    def _normalize_scope(scope: str | None) -> str:
+        raw = scope if scope is not None else get_active_tool_scope()
+        norm = str(raw or "").strip()
+        if not norm:
+            return "__default__"
+        parent = parent_challenge_scope(norm)
+        return parent or norm
+
+    def _get_bucket(self, scope: str | None) -> dict[str, Any]:
+        key = self._normalize_scope(scope)
+        bucket = self._state.get(key)
+        if bucket is None:
+            if len(self._state) >= self._max_scopes:
+                oldest = next(iter(self._state))
+                self._state.pop(oldest, None)
+            bucket = {
+                "long_sleep_streak": 0,
+                "no_progress_streak": 0,
+                "last_sleep_sec": 0.0,
+                "last_output_sig": "",
+            }
+            self._state[key] = bucket
+        return bucket
+
+    @staticmethod
+    def _max_float(matches: list[str]) -> float:
+        vals: list[float] = []
+        for m in matches:
+            try:
+                vals.append(float(m))
+            except ValueError:
+                continue
+        return max(vals) if vals else 0.0
+
+    def _evaluate_common(
+        self,
+        *,
+        scope: str | None,
+        cur_sleep: float,
+        has_loop_sleep: bool,
+        is_bounded_loop: bool,
+        source_label: str,
+    ) -> tuple[bool, bool, str]:
+        bucket = self._get_bucket(scope)
+        prev_sleep = float(bucket["last_sleep_sec"])
+        long_streak = int(bucket["long_sleep_streak"])
+        no_prog_streak = int(bucket["no_progress_streak"])
+
+        consecutive_long_ge25 = cur_sleep >= 25.0 and (long_streak >= 1 or prev_sleep >= 25.0)
+        unbounded_loop_block = has_loop_sleep and (not is_bounded_loop or no_prog_streak >= 2)
+        if consecutive_long_ge25:
+            return True, False, f"{source_label}:consecutive_long_sleep"
+        if unbounded_loop_block:
+            return True, False, f"{source_label}:unbounded_loop_sleep"
+
+        consecutive_soft_warn = cur_sleep >= 20.0 and prev_sleep >= 20.0
+        warn_only = consecutive_soft_warn or has_loop_sleep
+
+        if cur_sleep < 20.0 and not has_loop_sleep:
+            bucket["long_sleep_streak"] = 0
+            bucket["no_progress_streak"] = 0
+            bucket["last_sleep_sec"] = 0.0
+            bucket["last_output_sig"] = ""
+            return False, False, ""
+
+        bucket["last_sleep_sec"] = cur_sleep
+        if cur_sleep >= 25.0 or has_loop_sleep:
+            bucket["long_sleep_streak"] = long_streak + 1
+        reason = (
+            f"{source_label}:consecutive_sleep_warn"
+            if consecutive_soft_warn
+            else (f"{source_label}:bounded_loop_sleep_warn" if has_loop_sleep else "")
+        )
+        return False, warn_only, reason
+
+    def evaluate_shell(
+        self, command: str, *, scope: str | None = None
+    ) -> tuple[bool, bool, str]:
+        """Evaluate a shell command. Returns (blocked, warn_only, reason)."""
+        cur_sleep = self._max_float(_SHELL_SLEEP_SEC_RE.findall(command))
+        has_loop_sleep = any(
+            float(m) >= 15.0 for m in _SHELL_POLL_LOOP_SLEEP_RE.findall(command) if m
+        )
+        is_bounded_loop = bool(_SHELL_BOUNDED_LOOP_RE.search(command)) if has_loop_sleep else False
+        return self._evaluate_common(
+            scope=scope,
+            cur_sleep=cur_sleep,
+            has_loop_sleep=has_loop_sleep,
+            is_bounded_loop=is_bounded_loop,
+            source_label="shell",
+        )
+
+    def evaluate_python(
+        self, code: str, *, scope: str | None = None
+    ) -> tuple[bool, bool, str]:
+        """Evaluate a Python snippet. Returns (blocked, warn_only, reason)."""
+        cur_sleep, has_loop_sleep, is_bounded_loop = self._inspect_python_sleep(code)
+        return self._evaluate_common(
+            scope=scope,
+            cur_sleep=cur_sleep,
+            has_loop_sleep=has_loop_sleep,
+            is_bounded_loop=is_bounded_loop,
+            source_label="python",
+        )
+
+    def _inspect_python_sleep(self, code: str) -> tuple[float, bool, bool]:
+        has_sleep_import = bool(
+            re.search(r"\b(?:time|asyncio)\s*\.\s*sleep\b|\bfrom\s+(?:time|asyncio)\s+import\s+[^\n]*\bsleep\b", code)
+        )
+        if not has_sleep_import:
+            return 0.0, False, False
+        cur_sleep = self._max_float(_PY_SLEEP_CALL_RE.findall(code))
+        loop_matches = _PY_WHILE_TRUE_RE.findall(code) + _PY_WHILE_LOOP_RE.findall(code)
+        has_loop_sleep = any(float(m) >= 15.0 for m in loop_matches if m)
+        is_bounded_loop = (
+            bool(_PY_BOUNDED_LOOP_RE.search(code))
+            and not any(float(m) >= 15.0 for m in _PY_WHILE_TRUE_RE.findall(code) if m)
+            if has_loop_sleep
+            else False
+        )
+        return cur_sleep, has_loop_sleep, is_bounded_loop
+
+    def is_python_poll(self, code: str) -> bool:
+        """Return True iff the Python snippet contains a long sleep (>=20s) or loop sleep (>=15s)."""
+        cur_sleep, has_loop_sleep, _ = self._inspect_python_sleep(code)
+        return cur_sleep >= 20.0 or has_loop_sleep
+
+    def record_outcome(
+        self, output_sig: str, *, was_poll: bool, scope: str | None = None
+    ) -> None:
+        """Record execution outcome signature to reset streak on real progress."""
+        bucket = self._get_bucket(scope)
+        if not was_poll:
+            bucket["long_sleep_streak"] = 0
+            bucket["no_progress_streak"] = 0
+            bucket["last_sleep_sec"] = 0.0
+            bucket["last_output_sig"] = ""
+            return
+        sig = str(output_sig or "").strip()
+        prev_sig = str(bucket.get("last_output_sig") or "")
+        if prev_sig and sig and sig != prev_sig:
+            bucket["long_sleep_streak"] = 0
+            bucket["no_progress_streak"] = 0
+        else:
+            bucket["no_progress_streak"] = int(bucket["no_progress_streak"]) + 1
+        if sig:
+            bucket["last_output_sig"] = sig
+
+    def reset(self, scope: str | None = None) -> None:
+        """Reset poll streak state for one normalized scope or all scopes."""
+        if scope is None:
+            self._state.clear()
+        else:
+            self._state.pop(self._normalize_scope(scope), None)
+
+
+SHARED_POLL_STREAK_GUARD = PollStreakGuard()
+
+
+def reset_poll_streak(scope: str | None = None) -> None:
+    """Reset the shared cross-tool polling streak guard for a scope or globally."""
+    SHARED_POLL_STREAK_GUARD.reset(scope)
+
+
+# ---------------------------------------------------------------------------
+# M2: HackSynth high-SNR long output summarizer
+# ---------------------------------------------------------------------------
+
+_HIGH_SNR_LINE_RE = re.compile(
+    r"(?i)(?:\bhttp/\d\.\d\s+\d{3}\b|\bstatus(?:_code)?\s*[=:]\s*\d{3}\b|https?://[^\s\"']+|"
+    r"\b(?:error|exception|traceback|fatal|failed|denied|forbidden|unauthorized|warning|flag\{)\b|"
+    r"^\s*[\[{].*[\]}]\s*$|^\s*(?:set-cookie|location|content-type|www-authenticate|server|x-[\w-]+)\s*:)",
+)
+
+
+def summarize_long_output(
+    raw_text: str,
+    *,
+    max_chars: int = MAX_TOOL_SUMMARY_CHARS,
+    log_dir: Path | None = None,
+    tool_name: str = "tool",
+) -> tuple[str, bool, str | None]:
+    """Summarize long tool output while preserving high-SNR lines, head, and tail.
+
+    Respects the 4MB capture cap, optionally persists the capped full text to `log_dir`,
+    and strictly guarantees len(summary) <= max_chars.
+    """
+    text = str(raw_text or "")
+    raw_bytes = text.encode("utf-8", errors="replace")
+    if len(raw_bytes) > _MAX_SUBPROCESS_CAPTURE_BYTES:
+        text = raw_bytes[:_MAX_SUBPROCESS_CAPTURE_BYTES].decode("utf-8", errors="ignore")
+
+    if len(text) <= max_chars:
+        return text, False, None
+
+    full_log_path: str | None = None
+    if log_dir is not None:
+        log_dir_path = Path(log_dir)
+        log_dir_path.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        file_path = log_dir_path / f"{tool_name}_{stamp}_{uuid4().hex[:8]}.log"
+        file_path.write_text(text, encoding="utf-8")
+        full_log_path = str(file_path)
+
+    lines = text.splitlines()
+    if len(lines) <= 12:
+        return truncate_output(text, max_chars=max_chars, log_dir=None, tool_name=tool_name)[0], True, full_log_path
+
+    head_lines = lines[:5]
+    tail_lines = lines[-5:]
+    middle_lines = lines[5:-5]
+    snr_lines: list[str] = []
+    seen_snr: set[str] = set()
+    for ln in middle_lines:
+        stripped = ln.strip()
+        if not stripped or stripped in seen_snr:
+            continue
+        if _HIGH_SNR_LINE_RE.search(stripped):
+            seen_snr.add(stripped)
+            snr_lines.append(stripped[:220])
+            if len(snr_lines) >= 20:
+                break
+
+    omitted = max(0, len(text) - max_chars)
+    marker = f"... [SUMMARIZED {omitted}+ chars; full_log_path={full_log_path or 'N/A'}] ..."
+    sections = [*head_lines, marker]
+    if snr_lines:
+        sections.append("[high-snr highlights]")
+        sections.extend(snr_lines)
+        sections.append("[tail]")
+    sections.extend(tail_lines)
+    combined = "\n".join(sections)
+    if len(combined) > max_chars:
+        # Fallback cleanly to head+tail within max_chars preserving SNR marker
+        summary, _, _ = truncate_output(combined, max_chars=max_chars, log_dir=None, tool_name=tool_name)
+        return summary, True, full_log_path
+    return combined, True, full_log_path
+
+
+# ---------------------------------------------------------------------------
+# M2: AsyncJobRecord & AsyncJobRegistry
+# ---------------------------------------------------------------------------
+
+
+class AsyncJobRecord(BaseModel):
+    """Lifecycle snapshot of a managed background subprocess job."""
+
+    job_id: str
+    proc_uri: str
+    scope: str
+    command: str
+    status: Literal["running", "completed", "failed", "killed", "timeout"] = "running"
+    exit_code: int | None = None
+    tail_digest: str = ""
+    log_path: str | None = None
+    started_at: float
+    finished_at: float | None = None
+
+
+class AsyncJobRegistry:
+    """Async background subprocess registry with completion inbox and zero-leak cleanup."""
+
+    def __init__(self, max_inbox_per_scope: int = 64) -> None:
+        self._jobs: dict[str, AsyncJobRecord] = {}
+        self._uri_to_id: dict[str, str] = {}
+        self._procs: dict[str, asyncio.subprocess.Process] = {}
+        self._watchers: dict[str, asyncio.Task[None]] = {}
+        self._inbox: dict[str, deque[dict[str, Any]]] = {}
+        self._max_inbox = max(8, int(max_inbox_per_scope))
+
+    @staticmethod
+    def _normalize_scope(scope: str | None) -> str:
+        raw = scope if scope is not None else get_active_tool_scope()
+        return str(raw or "").strip() or "__default__"
+
+    def _resolve_id(self, job_id_or_uri: str) -> str | None:
+        key = str(job_id_or_uri or "").strip()
+        if key in self._jobs:
+            return key
+        return self._uri_to_id.get(key)
+
+    async def start_job(
+        self,
+        cmd: str | list[str],
+        *,
+        shell: bool = False,
+        cwd: str | Path | None = None,
+        env: dict[str, str] | None = None,
+        timeout_sec: float = MAX_TOOL_TIMEOUT_SEC,
+        scope: str | None = None,
+        log_dir: Path | None = None,
+        on_complete: Callable[[AsyncJobRecord], Awaitable[None] | None] | None = None,
+    ) -> AsyncJobRecord:
+        """Spawn a background subprocess, watch it to exit, and enqueue a completion digest."""
+        scope_key = self._normalize_scope(scope)
+        job_id = f"job_{uuid4().hex[:10]}"
+        proc_uri = f"proc://{job_id}"
+        timeout = max(0.1, min(float(timeout_sec), MAX_TOOL_TIMEOUT_SEC))
+        merged_env = {k: v for k, v in os.environ.items() if k not in _SENSITIVE_ENV_KEYS}
+        if env:
+            merged_env.update({str(k): str(v) for k, v in env.items()})
+
+        spawn_kwargs: dict[str, Any] = {
+            "stdin": asyncio.subprocess.DEVNULL,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+            "cwd": str(cwd) if cwd else None,
+            "env": merged_env,
+        }
+        if sys.platform == "win32":
+            spawn_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            spawn_kwargs["start_new_session"] = True
+
+        cmd_str = str(cmd) if shell else " ".join(str(x) for x in cmd)
+        if shell:
+            proc = await asyncio.create_subprocess_shell(str(cmd), **spawn_kwargs)
+        else:
+            if isinstance(cmd, str):
+                raise ValueError("cmd must be a list[str] when shell=False")
+            proc = await asyncio.create_subprocess_exec(*cmd, **spawn_kwargs)
+
+        record = AsyncJobRecord(
+            job_id=job_id,
+            proc_uri=proc_uri,
+            scope=scope_key,
+            command=cmd_str,
+            status="running",
+            started_at=time.time(),
+        )
+        self._jobs[job_id] = record
+        self._uri_to_id[proc_uri] = job_id
+        self._procs[job_id] = proc
+        _ACTIVE_PROCS_BY_SCOPE.setdefault(scope_key, set()).add(proc)
+
+        async def _watch() -> None:
+            chunks: list[bytes] = []
+            total_bytes = 0
+            capped = False
+
+            async def _drain(stream: asyncio.StreamReader | None) -> None:
+                nonlocal total_bytes, capped
+                if stream is None:
+                    return
+                while True:
+                    data = await stream.read(65536)
+                    if not data:
+                        break
+                    rem = _MAX_SUBPROCESS_CAPTURE_BYTES - total_bytes
+                    if rem <= 0:
+                        capped = True
+                        break
+                    if len(data) > rem:
+                        chunks.append(data[:rem])
+                        total_bytes = _MAX_SUBPROCESS_CAPTURE_BYTES
+                        capped = True
+                        break
+                    chunks.append(data)
+                    total_bytes += len(data)
+
+            out_task = asyncio.create_task(_drain(proc.stdout))
+            err_task = asyncio.create_task(_drain(proc.stderr))
+            wait_task = asyncio.create_task(proc.wait())
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(out_task, err_task, wait_task), timeout=timeout
+                )
+                record.exit_code = proc.returncode
+                if record.status == "running":
+                    record.status = "completed" if proc.returncode == 0 else "failed"
+            except asyncio.TimeoutError:
+                await terminate_process_tree(proc)
+                record.exit_code = proc.returncode
+                if record.status == "running":
+                    record.status = "timeout"
+            except asyncio.CancelledError:
+                if proc.returncode is None:
+                    await terminate_process_tree(proc)
+                record.exit_code = proc.returncode
+                if record.status == "running":
+                    record.status = "killed"
+                raise
+            finally:
+                for t in (out_task, err_task, wait_task):
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(out_task, err_task, wait_task, return_exceptions=True)
+                _close_subprocess_transport(proc)
+                procs = _ACTIVE_PROCS_BY_SCOPE.get(scope_key)
+                if procs is not None:
+                    procs.discard(proc)
+                    if not procs:
+                        _ACTIVE_PROCS_BY_SCOPE.pop(scope_key, None)
+                self._procs.pop(job_id, None)
+                raw_text = strip_ansi(b"".join(chunks).decode("utf-8", errors="replace"))
+                if capped:
+                    raw_text += "\n... [SUBPROCESS_OUTPUT_CAPPED]"
+                if raw_text:
+                    summary_txt, _, log_path = summarize_long_output(
+                        raw_text,
+                        max_chars=min(800, MAX_TOOL_SUMMARY_CHARS),
+                        log_dir=log_dir,
+                        tool_name=f"job_{job_id}",
+                    )
+                    record.tail_digest = summary_txt
+                    record.log_path = log_path
+                record.finished_at = time.time()
+                digest = {
+                    "job_id": record.job_id,
+                    "proc_uri": record.proc_uri,
+                    "status": record.status,
+                    "exit_code": record.exit_code,
+                    "tail_digest": record.tail_digest,
+                    "log_path": record.log_path,
+                }
+                inbox = self._inbox.setdefault(scope_key, deque(maxlen=self._max_inbox))
+                inbox.append(digest)
+                if on_complete is not None:
+                    try:
+                        maybe_coro = on_complete(record)
+                        if asyncio.iscoroutine(maybe_coro) or isinstance(maybe_coro, Awaitable):
+                            await maybe_coro
+                    except Exception:
+                        pass
+
+        self._watchers[job_id] = asyncio.create_task(_watch())
+        return record
+
+    def pop_completed_digests(self, scope: str | None = None) -> list[dict[str, Any]]:
+        """Drain and return completed job digests for the given (or active) scope."""
+        scope_key = self._normalize_scope(scope)
+        inbox = self._inbox.get(scope_key)
+        if not inbox:
+            return []
+        items = list(inbox)
+        inbox.clear()
+        return items
+
+    def get_job(self, job_id_or_uri: str) -> AsyncJobRecord | None:
+        jid = self._resolve_id(job_id_or_uri)
+        return self._jobs.get(jid) if jid is not None else None
+
+    def list_jobs(self, scope: str | None = None) -> list[AsyncJobRecord]:
+        if scope is None:
+            return list(self._jobs.values())
+        scope_key = self._normalize_scope(scope)
+        return [j for j in self._jobs.values() if j.scope == scope_key]
+
+    async def kill_job(self, job_id_or_uri: str) -> bool:
+        jid = self._resolve_id(job_id_or_uri)
+        if jid is None:
+            return False
+        record = self._jobs.get(jid)
+        proc = self._procs.get(jid)
+        watcher = self._watchers.get(jid)
+        if record is not None and record.status == "running":
+            record.status = "killed"
+        killed = False
+        if proc is not None and proc.returncode is None:
+            await terminate_process_tree(proc)
+            killed = True
+        if watcher is not None and not watcher.done():
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+            killed = True
+        return killed
+
+    async def cleanup_scope(self, scope: str) -> int:
+        scope_key = self._normalize_scope(scope)
+        pref = f"{scope_key}::"
+        targets = [
+            jid
+            for jid, rec in self._jobs.items()
+            if rec.scope == scope_key or rec.scope.startswith(pref)
+        ]
+        count = 0
+        for jid in targets:
+            if await self.kill_job(jid):
+                count += 1
+        return count
+
+    async def aclose(self) -> None:
+        """Cancel and await all running watchers and close all subprocess transports."""
+        for jid in list(self._jobs.keys()):
+            await self.kill_job(jid)
+        for watcher in list(self._watchers.values()):
+            if not watcher.done():
+                watcher.cancel()
+        if self._watchers:
+            await asyncio.gather(*self._watchers.values(), return_exceptions=True)
+        self._watchers.clear()
+        self._procs.clear()
+
+
+SHARED_ASYNC_JOB_REGISTRY = AsyncJobRegistry()

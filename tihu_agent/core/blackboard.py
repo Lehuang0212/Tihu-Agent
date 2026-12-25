@@ -9,7 +9,7 @@ import re
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 if TYPE_CHECKING:
     from tihu_agent.adapters.base import SubmitResult
@@ -119,9 +119,21 @@ class HypothesisEntry(BaseModel):
 class RuledOutEntry(BaseModel):
     """Explicitly ruled-out path to prevent duplicate probing across CHAP epochs."""
 
-    item: str
-    reason: str
+    item: str = ""
+    reason: str = ""
     step: int = 0
+    tried: str = ""
+    observed: str = ""
+    excluded: str = ""
+
+    @model_validator(mode="after")
+    def _sync_deadend_fields(self) -> RuledOutEntry:
+        self.tried = self.tried or self.item
+        self.observed = self.observed or self.reason
+        self.excluded = self.excluded or self.item
+        self.item = self.item or self.tried
+        self.reason = self.reason or self.observed
+        return self
 
 
 class AgentDefenseProfile(BaseModel):
@@ -158,6 +170,11 @@ class Blackboard(BaseModel):
     host_roles: dict[str, dict[str, Any]] = Field(default_factory=dict)
     pivot_edges: list[dict[str, Any]] = Field(default_factory=list)
     found_credentials: list[dict[str, Any]] = Field(default_factory=list)
+    assets: list[dict[str, Any]] = Field(default_factory=list)
+    vulnerabilities: list[dict[str, Any]] = Field(default_factory=list)
+    causal_edges: list[dict[str, Any]] = Field(default_factory=list)
+    unexplored_surfaces: list[str] = Field(default_factory=list)
+    parked_branches: list[dict[str, Any]] = Field(default_factory=list)
     agent_defense_profile: AgentDefenseProfile = Field(default_factory=AgentDefenseProfile)
     discovered_artifacts: list[str] = Field(default_factory=list)
     discovered_flags: list[str] = Field(default_factory=list)
@@ -351,21 +368,404 @@ class Blackboard(BaseModel):
         )
         return True
 
-    def rule_out(self, item: str, *, reason: str, step: int = 0) -> bool:
+    def rule_out(
+        self,
+        item: str = "",
+        *,
+        reason: str = "",
+        step: int = 0,
+        tried: str = "",
+        observed: str = "",
+        excluded: str = "",
+    ) -> bool:
         """Mark a path/hypothesis/target as dead so future epochs never retry it."""
-        normalized = item.strip()
+        normalized = (item or tried).strip()
         if not normalized:
             return False
+        norm_reason = (reason or observed).strip()
         if any(r.item.strip() == normalized for r in self.ruled_out):
             return False
-        self.ruled_out.append(RuledOutEntry(item=normalized, reason=reason[:300], step=step))
+        self.ruled_out.append(
+            RuledOutEntry(
+                item=normalized,
+                reason=norm_reason[:300],
+                step=step,
+                tried=(tried or normalized)[:300],
+                observed=(observed or norm_reason)[:300],
+                excluded=(excluded or normalized)[:300],
+            )
+        )
         for hyp in self.active_hypotheses:
             if hyp.statement.strip() == normalized or hyp.hypothesis_id == normalized:
                 hyp.status = "rejected"
         if normalized in self.attack_surface:
             self.attack_surface[normalized].status = "dead"
-            self.attack_surface[normalized].notes = reason[:400]
+            self.attack_surface[normalized].notes = norm_reason[:400]
         return True
+
+    def add_asset(
+        self,
+        kind: str,
+        value: str,
+        *,
+        role: str = "entry",
+        gen: int = 0,
+        evidence_ref: str = "",
+    ) -> bool:
+        """Add or update a structured asset record deduplicated by (kind, value)."""
+        norm_kind = str(kind or "").strip()[:48]
+        norm_val = str(value or "").strip()[:240]
+        if not norm_kind or not norm_val:
+            return False
+        eff_gen = max(0, int(gen))
+        ev_ref = str(evidence_ref or "").strip()[:160]
+        for existing in self.assets:
+            if (
+                str(existing.get("kind", "")).strip() == norm_kind
+                and str(existing.get("value", "")).strip() == norm_val
+            ):
+                changed = False
+                if role and str(existing.get("role", "")).strip() != str(role).strip():
+                    existing["role"] = str(role).strip()[:48]
+                    changed = True
+                if eff_gen > int(existing.get("gen", 0) or 0):
+                    existing["gen"] = eff_gen
+                    changed = True
+                if ev_ref and not str(existing.get("evidence_ref", "")).strip():
+                    existing["evidence_ref"] = ev_ref
+                    changed = True
+                return changed
+        asset_id = f"A{len(self.assets) + 1}"
+        self.assets.append(
+            {
+                "asset_id": asset_id,
+                "kind": norm_kind,
+                "value": norm_val,
+                "role": str(role or "entry").strip()[:48],
+                "gen": eff_gen,
+                "evidence_ref": ev_ref,
+            }
+        )
+        if len(self.assets) > 120:
+            self.assets = self.assets[-120:]
+        return True
+
+    def add_vulnerability(
+        self,
+        title: str,
+        target: str,
+        *,
+        severity: str = "medium",
+        evidence_refs: list[str] | None = None,
+        verified: bool = False,
+    ) -> bool:
+        """Add or update a vulnerability ledger entry deduplicated by (title, target)."""
+        norm_title = str(title or "").strip()[:160]
+        norm_target = str(target or "").strip()[:200]
+        if not norm_title or not norm_target:
+            return False
+        clean_refs = [str(r).strip() for r in (evidence_refs or []) if str(r).strip()]
+        norm_sev = str(severity or "medium").strip().lower()[:24]
+        for existing in self.vulnerabilities:
+            if (
+                str(existing.get("title", "")).strip() == norm_title
+                and str(existing.get("target", "")).strip() == norm_target
+            ):
+                changed = False
+                prev_refs = list(existing.get("evidence_refs") or [])
+                for r in clean_refs:
+                    if r not in prev_refs:
+                        prev_refs.append(r)
+                        changed = True
+                existing["evidence_refs"] = prev_refs
+                if verified and not bool(existing.get("verified", False)):
+                    existing["verified"] = True
+                    changed = True
+                return changed
+        vuln_id = f"V{len(self.vulnerabilities) + 1}"
+        self.vulnerabilities.append(
+            {
+                "vuln_id": vuln_id,
+                "title": norm_title,
+                "target": norm_target,
+                "severity": norm_sev,
+                "evidence_refs": list(dict.fromkeys(clean_refs)),
+                "verified": bool(verified),
+            }
+        )
+        if len(self.vulnerabilities) > 60:
+            self.vulnerabilities = self.vulnerabilities[-60:]
+        return True
+
+    def add_causal_edge(
+        self,
+        src: str,
+        dst: str,
+        relation: str,
+        *,
+        evidence_ref: str = "",
+        step: int = 0,
+    ) -> bool:
+        """Record a directed causal edge deduplicated by (src, dst, relation)."""
+        s = str(src or "").strip()[:120]
+        d = str(dst or "").strip()[:120]
+        rel = str(relation or "").strip()[:64]
+        if not s or not d or not rel:
+            return False
+        ev = str(evidence_ref or "").strip()[:160]
+        for existing in self.causal_edges:
+            if (
+                str(existing.get("src", "")).strip() == s
+                and str(existing.get("dst", "")).strip() == d
+                and str(existing.get("relation", "")).strip() == rel
+            ):
+                return False
+        self.causal_edges.append(
+            {
+                "src": s,
+                "dst": d,
+                "relation": rel,
+                "evidence_ref": ev,
+                "step": int(step),
+            }
+        )
+        if len(self.causal_edges) > 100:
+            self.causal_edges = self.causal_edges[-100:]
+        return True
+
+    def add_unexplored_surface(self, surface: str) -> bool:
+        """Track an unexplored surface token without duplication."""
+        clean = str(surface or "").strip()[:200]
+        if not clean or clean in self.unexplored_surfaces:
+            return False
+        self.unexplored_surfaces.append(clean)
+        if len(self.unexplored_surfaces) > 100:
+            self.unexplored_surfaces = self.unexplored_surfaces[-100:]
+        return True
+
+    def mark_surface_explored(self, surface: str) -> bool:
+        """Remove a surface from unexplored_surfaces once investigated."""
+        clean = str(surface or "").strip()
+        if not clean or clean not in self.unexplored_surfaces:
+            return False
+        self.unexplored_surfaces = [s for s in self.unexplored_surfaces if s != clean]
+        return True
+
+    def park_branch(
+        self,
+        branch_key: str,
+        *,
+        reason: str,
+        step: int = 0,
+        evsi_score: float = 0.5,
+        revive_trigger: str = "",
+    ) -> dict[str, Any]:
+        """Park a stalled or deferred exploration branch with EVSI score and revive trigger."""
+        key = str(branch_key or "").strip()[:120]
+        entry: dict[str, Any] = {
+            "branch_key": key,
+            "reason": str(reason or "").strip()[:240],
+            "parked_at_step": int(step),
+            "evsi_score": float(evsi_score),
+            "revive_trigger": str(revive_trigger or "").strip()[:120],
+            "revived": False,
+        }
+        for existing in self.parked_branches:
+            if str(existing.get("branch_key", "")).strip() == key:
+                existing.update(entry)
+                return existing
+        self.parked_branches.append(entry)
+        if len(self.parked_branches) > 50:
+            self.parked_branches = self.parked_branches[-50:]
+        return entry
+
+    def select_revive_branch(
+        self,
+        unlocked_signals: list[str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Pick the highest-priority unrevived parked branch matching unlocked signals or EVSI."""
+        candidates = [b for b in self.parked_branches if not bool(b.get("revived", False))]
+        if not candidates:
+            return None
+        signals = [str(s).strip().lower() for s in (unlocked_signals or []) if str(s).strip()]
+        triggered: list[dict[str, Any]] = []
+        if signals:
+            for b in candidates:
+                trig = str(b.get("revive_trigger", "")).strip().lower()
+                if trig and any(sig in trig or trig in sig for sig in signals):
+                    triggered.append(b)
+        pool = triggered if triggered else candidates
+        chosen = max(pool, key=lambda b: float(b.get("evsi_score", 0.0) or 0.0))
+        chosen["revived"] = True
+        return chosen
+
+    def ingest_tool_output_to_tsg(
+        self,
+        tool_name: str,
+        output_text: str,
+        *,
+        step: int = 0,
+        evidence_ref: str = "",
+    ) -> dict[str, int]:
+        """Deterministically extract routes, open ports/services, and file paths into TSG structures."""
+        text = str(output_text or "")
+        if not text:
+            return {"assets_added": 0, "surfaces_added": 0, "unexplored_added": 0}
+        ev_ref = str(evidence_ref or f"tool:{tool_name}:s{step}").strip()
+        assets_added = 0
+        surfaces_added = 0
+        unexplored_added = 0
+
+        # 1. HTTP routes (method + path or standalone /api/ /admin/ /v1/ paths)
+        static_exts = (".png", ".jpg", ".jpeg", ".gif", ".css", ".svg", ".ico", ".woff", ".woff2")
+        route_matches: list[str] = []
+        for m in re.finditer(r"(?:GET|POST|PUT|DELETE|PATCH|OPTIONS|HEAD)\s+(/[A-Za-z0-9_./:\-]{1,80})", text):
+            route_matches.append(m.group(1))
+        for m in re.finditer(r"(?<![A-Za-z0-9._\-])(/(?:api|admin|auth|login|v[1-9]|graphql|swagger|openapi|internal|debug|upload|export|users?)(?:/[A-Za-z0-9_.\-]{1,40})*)", text):
+            route_matches.append(m.group(1))
+        for route in dict.fromkeys(route_matches):
+            if route.lower().endswith(static_exts):
+                continue
+            if self.add_asset("http_route", route, gen=self.instance_generation, evidence_ref=ev_ref):
+                assets_added += 1
+            nid = f"route:{route}"
+            if nid not in self.attack_surface:
+                if self.upsert_target(nid, surface_type="http_route", target=route, status="untested", step=step):
+                    surfaces_added += 1
+            if self.add_unexplored_surface(route):
+                unexplored_added += 1
+
+        # 2. Open ports / services (e.g. "22/tcp open ssh")
+        for m in re.finditer(r"\b(\d{1,5})/(tcp|udp)\s+open\s+([A-Za-z0-9_.\-/]+)", text, re.IGNORECASE):
+            port_s, proto, svc = m.group(1), m.group(2).lower(), m.group(3).lower()
+            val = f"{port_s}/{proto}:{svc}"
+            if self.add_asset("port_service", val, gen=self.instance_generation, evidence_ref=ev_ref):
+                assets_added += 1
+            nid = f"port:{port_s}/{proto}"
+            if nid not in self.attack_surface:
+                if self.upsert_target(nid, surface_type="port", target=val, status="untested", step=step):
+                    surfaces_added += 1
+            if self.add_unexplored_surface(val):
+                unexplored_added += 1
+
+        # 3. File paths (common server roots or source/config extensions)
+        file_matches: list[str] = []
+        for m in re.finditer(r"(?<![A-Za-z0-9_.\-])(/(?:app|etc|var|opt|srv|home)/[A-Za-z0-9_./\-]{2,80})", text):
+            file_matches.append(m.group(1))
+        for m in re.finditer(r"\b([A-Za-z0-9_.\-]{1,40}\.(?:py|php|java|go|js|conf|env|sqlite|db|yaml|yml|json))\b", text):
+            file_matches.append(m.group(1))
+        for fpath in dict.fromkeys(file_matches):
+            if self.add_asset("file_path", fpath, gen=self.instance_generation, evidence_ref=ev_ref):
+                assets_added += 1
+            if self.add_unexplored_surface(fpath):
+                unexplored_added += 1
+
+        return {
+            "assets_added": assets_added,
+            "surfaces_added": surfaces_added,
+            "unexplored_added": unexplored_added,
+        }
+
+    def to_tsg_projection(self, max_tokens: int = 3800) -> str:
+        """Render compact dual-view TSG + 3 ledgers strictly capped under token budget (<4000 tokens)."""
+        eff_max_tokens = max(100, min(int(max_tokens), 3999))
+        max_chars = eff_max_tokens * 3
+
+        header = f"### TSG ({self.challenge_id} | {self.category} | gen={self.instance_generation})"
+
+        # Priority-locked sections: flags, deadends, unexplored surfaces
+        flags_lines: list[str] = []
+        if self.discovered_flags or self.effective_correct_flags > 0 or self.effective_total_flags > 1:
+            flags_lines.append(
+                f"Flags: {self.effective_correct_flags}/{self.effective_total_flags} "
+                f"(remaining={self.remaining_flags})"
+            )
+            for fl in self.discovered_flags:
+                flags_lines.append(f"- `{fl}`")
+        flags_block = "\n".join(flags_lines)
+
+        def _render_deadends(limit: int = 12, field_cap: int = 90) -> str:
+            if not self.ruled_out or limit <= 0:
+                return ""
+            lines = ["**Deadends**"]
+            for d in self.ruled_out[-limit:]:
+                tried = (d.tried or d.item)[:field_cap]
+                obs = (d.observed or d.reason)[:field_cap]
+                excl = (d.excluded or d.item)[:field_cap]
+                lines.append(f"- tried={tried} | observed={obs} | excluded={excl}")
+            return "\n".join(lines)
+
+        def _render_unexplored(limit: int = 20) -> str:
+            if not self.unexplored_surfaces or limit <= 0:
+                return ""
+            items = ", ".join(s[:64] for s in self.unexplored_surfaces[:limit])
+            extra = f" (+{len(self.unexplored_surfaces) - limit})" if len(self.unexplored_surfaces) > limit else ""
+            return f"**Unexplored Surfaces**\n- [{items}]{extra}"
+
+        def _render_assets(limit: int = 20) -> str:
+            if not self.assets or limit <= 0:
+                return ""
+            lines = ["**Assets**"]
+            for a in self.assets[-limit:]:
+                lines.append(
+                    f"- [{a.get('asset_id', '')}] {a.get('kind', '')}:{str(a.get('value', ''))[:80]} "
+                    f"(role={a.get('role', 'entry')}, gen={a.get('gen', 0)})"
+                )
+            return "\n".join(lines)
+
+        def _render_facts(limit: int = 15, cap: int = 120) -> str:
+            vfacts = self.verified_only()
+            if not vfacts or limit <= 0:
+                return ""
+            lines = ["**Verified Facts**"]
+            for f in vfacts[-limit:]:
+                ref = f" [{shorten_evidence_ref(f.evidence_refs[0])}]" if f.evidence_refs else ""
+                lines.append(f"- [{f.fact_id}] {f.statement[:cap]}{ref}")
+            return "\n".join(lines)
+
+        def _render_vulns(limit: int = 12) -> str:
+            if not self.vulnerabilities or limit <= 0:
+                return ""
+            lines = ["**Vulnerabilities**"]
+            for v in self.vulnerabilities[-limit:]:
+                status = "verified" if v.get("verified") else "candidate"
+                lines.append(
+                    f"- [{v.get('vuln_id', '')}] ({v.get('severity', 'medium')}/{status}) "
+                    f"{str(v.get('title', ''))[:80]} @ {str(v.get('target', ''))[:60]}"
+                )
+            return "\n".join(lines)
+
+        def _join(blocks: list[str]) -> str:
+            return "\n".join(b for b in blocks if b)
+
+        ladders = [
+            (20, 15, 12, 12, 20, 90, 120),
+            (12, 10, 8, 8, 15, 70, 90),
+            (8, 6, 5, 6, 10, 55, 70),
+            (4, 4, 3, 4, 8, 40, 50),
+            (2, 2, 2, 2, 5, 32, 40),
+            (0, 1, 0, 2, 4, 24, 32),
+        ]
+        for a_lim, f_lim, v_lim, d_lim, u_lim, d_cap, f_cap in ladders:
+            rendered = _join(
+                [
+                    header,
+                    flags_block,
+                    _render_assets(a_lim),
+                    _render_facts(f_lim, f_cap),
+                    _render_vulns(v_lim),
+                    _render_deadends(d_lim, d_cap),
+                    _render_unexplored(u_lim),
+                ]
+            )
+            if len(rendered) <= max_chars:
+                return rendered
+
+        # Hard cap guard preserving header + flags + truncated deadends/unexplored
+        minimal = _join([header, flags_block, _render_deadends(1, 24), _render_unexplored(3)])
+        if len(minimal) <= max_chars:
+            return minimal
+        return minimal[:max_chars]
 
     def add_artifact(self, path_or_label: str) -> None:
         item = path_or_label.strip()
@@ -810,10 +1210,17 @@ class Blackboard(BaseModel):
         for r in self.ruled_out:
             r.item = _rewrite(r.item).strip()
             r.reason = _rewrite(r.reason).strip()
+            r.tried = _rewrite(r.tried).strip()
+            r.observed = _rewrite(r.observed).strip()
+            r.excluded = _rewrite(r.excluded).strip()
             if r.item and r.item not in seen_dead:
                 seen_dead.add(r.item)
                 new_dead.append(r)
         self.ruled_out = new_dead
+        if self.unexplored_surfaces:
+            self.unexplored_surfaces = list(
+                dict.fromkeys(_rewrite(s).strip() for s in self.unexplored_surfaces if str(s or "").strip())
+            )
 
         # 5. Auth sessions: rewrite URLs/notes and reset stale cookies/headers bound to old container hosts
         for _, srec in self.auth_sessions.items():

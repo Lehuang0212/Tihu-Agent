@@ -12,7 +12,11 @@ from typing import Any, Callable
 from tihu_agent.tools.base import (
     DEFAULT_TOOL_TIMEOUT_SEC,
     MAX_TOOL_SUMMARY_CHARS,
+    SHARED_POLL_STREAK_GUARD,
+    SLEEP_POLL_LOOP_BLOCKED_SUMMARY,
+    SLEEP_POLL_LOOP_ERROR,
     BaseTool,
+    PollStreakGuard,
     ToolResult,
     get_active_tool_scope,
     run_subprocess_safe,
@@ -27,12 +31,6 @@ HARNESS_INTROSPECTION_BLOCKED_SUMMARY = (
 
 CROSS_CHALLENGE_IP_ERROR = "cross_challenge_ip_blocked"
 CROSS_CHALLENGE_IP_BLOCKED_SUMMARY = "[BLOCKED: 该地址属于其他并行题目槽位，严禁跨题探测]"
-
-SLEEP_POLL_LOOP_ERROR = "sleep_poll_loop_blocked"
-SLEEP_POLL_LOOP_BLOCKED_SUMMARY = (
-    "[BLOCKED: 检测到重复长 sleep 轮询空等] "
-    "请立即核查当前代际目标存活、终止旧后台任务并切换到非爆破/配置/代码面路径"
-)
 
 _LOOPBACK_IPV4_EXCLUDE = frozenset({"127.0.0.1", "0.0.0.0"})
 _IPV4_LITERAL_RE = re.compile(
@@ -292,14 +290,31 @@ class BashTool(BaseTool):
         "additionalProperties": False,
     }
 
-    def __init__(self, default_cwd: Path | None = None) -> None:
+    def __init__(
+        self,
+        default_cwd: Path | None = None,
+        *,
+        poll_guard: PollStreakGuard | None = None,
+    ) -> None:
         self.default_cwd = default_cwd
+        self._explicit_poll_guard: PollStreakGuard | None = poll_guard
+        self._local_poll_guard: PollStreakGuard = PollStreakGuard()
+        self._poll_guard: PollStreakGuard = (
+            poll_guard if poll_guard is not None else SHARED_POLL_STREAK_GUARD
+        )
         self._cwd_getter: Callable[[], Any] | None = None
         self._peer_blocked_ips_getter: Callable[[], set[str]] | None = None
         self._recent_cmds_by_scope: dict[str, deque[str]] = {}
         self._long_sleep_streak_by_scope: dict[str, int] = {}
         self._no_progress_poll_streak_by_scope: dict[str, int] = {}
         self._last_poll_output_sig_by_scope: dict[str, str] = {}
+
+    def _active_poll_guard(self, scope: str) -> PollStreakGuard:
+        if self._explicit_poll_guard is not None:
+            return self._explicit_poll_guard
+        if scope and scope != "__default__":
+            return self._poll_guard
+        return self._local_poll_guard
 
     def bind_peer_blocked_ips_getter(self, getter: Callable[[], set[str]] | None) -> None:
         """Optionally bind a getter returning peer challenge container IPs to hard-block."""
@@ -364,60 +379,23 @@ class BashTool(BaseTool):
             self._last_poll_output_sig_by_scope.pop(oldest, None)
 
     def _evaluate_polling(self, command: str, *, record_history: bool = True) -> tuple[bool, bool]:
-        """Return (should_block, should_warn) for repeated or unbounded sleep polling."""
+        """Return (should_block, should_warn) via shared cross-tool PollStreakGuard."""
         scope = get_active_tool_scope() or "__default__"
         self._evict_oldest_scope_if_needed(scope)
         history = self._recent_cmds_by_scope.setdefault(scope, deque(maxlen=6))
 
-        cur_sleep = self._max_sleep_seconds(command)
-        prev_sleep = self._max_sleep_seconds(history[-1]) if history else 0.0
-        long_streak = self._long_sleep_streak_by_scope.get(scope, 0)
-        no_prog_streak = self._no_progress_poll_streak_by_scope.get(scope, 0)
-
-        has_loop_sleep, is_bounded_loop = self._has_loop_long_sleep(command)
-        consecutive_long_ge25 = cur_sleep >= 25.0 and (long_streak >= 1 or prev_sleep >= 25.0)
-        unbounded_loop_block = has_loop_sleep and (not is_bounded_loop or no_prog_streak >= 2)
-        should_block = consecutive_long_ge25 or unbounded_loop_block
-
-        consecutive_soft_warn = (20.0 <= cur_sleep < 25.0 and prev_sleep >= 20.0) or (
-            cur_sleep >= 20.0 and prev_sleep >= 20.0
-        )
-        should_warn = (not should_block) and (consecutive_soft_warn or has_loop_sleep)
-
-        if record_history:
-            if not should_block:
-                history.append(command)
-                if cur_sleep < 20.0 and not has_loop_sleep:
-                    self._long_sleep_streak_by_scope[scope] = 0
-                    self._no_progress_poll_streak_by_scope[scope] = 0
-                    self._last_poll_output_sig_by_scope.pop(scope, None)
+        should_block, should_warn, _reason = self._active_poll_guard(scope).evaluate_shell(command, scope=scope)
+        if record_history and not should_block:
+            history.append(command)
         return should_block, should_warn
 
     def _record_poll_outcome(self, scope: str, command: str, output_text: str) -> None:
         cur_sleep = self._max_sleep_seconds(command)
         has_loop_sleep, _ = self._has_loop_long_sleep(command)
-        if cur_sleep < 20.0 and not has_loop_sleep:
-            self._long_sleep_streak_by_scope[scope] = 0
-            self._no_progress_poll_streak_by_scope[scope] = 0
-            self._last_poll_output_sig_by_scope.pop(scope, None)
-            return
-
+        was_poll = cur_sleep >= 20.0 or has_loop_sleep
         norm_out = " ".join(str(output_text or "").split())
         sig = hashlib.sha256(norm_out.encode("utf-8", errors="ignore")).hexdigest()[:16] if norm_out else ""
-        prev_sig = self._last_poll_output_sig_by_scope.get(scope, "")
-        has_new_progress = bool(prev_sig and sig and sig != prev_sig)
-
-        if has_new_progress:
-            self._long_sleep_streak_by_scope[scope] = 0
-            self._no_progress_poll_streak_by_scope[scope] = 0
-        else:
-            if cur_sleep >= 25.0 or has_loop_sleep:
-                self._long_sleep_streak_by_scope[scope] = self._long_sleep_streak_by_scope.get(scope, 0) + 1
-            self._no_progress_poll_streak_by_scope[scope] = (
-                self._no_progress_poll_streak_by_scope.get(scope, 0) + 1
-            )
-        if sig:
-            self._last_poll_output_sig_by_scope[scope] = sig
+        self._active_poll_guard(scope).record_outcome(sig, was_poll=was_poll, scope=scope)
 
     def _should_warn_polling(self, command: str) -> bool:
         should_block, should_warn = self._evaluate_polling(command, record_history=True)

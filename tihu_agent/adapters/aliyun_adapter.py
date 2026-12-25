@@ -13,7 +13,8 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import os
 from pathlib import Path
-from typing import Any
+import random
+from typing import Any, Awaitable, Callable
 
 import httpx
 import yaml
@@ -223,6 +224,9 @@ class AliyunPlatformAdapter(PlatformAdapter):
         transport: httpx.AsyncBaseTransport | None = None,
         team_id: str = "",
         supports_reset_flag: bool = True,
+        backoff_sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        backoff_base_sec: float = 1.0,
+        backoff_max_sec: float = 30.0,
     ) -> None:
         loaded_proto: dict[str, Any] = {}
         resolved_path = Path(protocol_path) if protocol_path else (PROJECT_ROOT / "config" / "aliyun_protocol.yaml")
@@ -263,6 +267,10 @@ class AliyunPlatformAdapter(PlatformAdapter):
         self._supports_reset = bool(supports_reset_flag)
         self._client: httpx.AsyncClient | None = None
         self._reset_used_ids: set[str] = set()
+        self._wrong_submit_streak: dict[str, int] = {}
+        self._backoff_sleep_fn: Callable[[float], Awaitable[None]] = backoff_sleep_fn
+        self._backoff_base_sec: float = max(0.0, float(backoff_base_sec))
+        self._backoff_max_sec: float = max(0.0, float(backoff_max_sec))
         self._unlocked_hints: dict[str, str] = {}
         self._last_flag_progress: dict[str, tuple[int, int]] = {}
         self._injected_queue: deque[str] = deque()
@@ -594,7 +602,20 @@ class AliyunPlatformAdapter(PlatformAdapter):
         payload = self._unwrap_envelope(raw)
         return self._parse_instance(challenge_id, payload if isinstance(payload, dict) else {})
 
+    def compute_wrong_submit_backoff(self, challenge_id: str) -> float:
+        """Return bounded exponential backoff + jitter for repeated wrong flag submissions."""
+        streak = int(self._wrong_submit_streak.get(challenge_id, 0) or 0)
+        if streak <= 0 or self._backoff_max_sec <= 0.0:
+            return 0.0
+        base = min(self._backoff_max_sec, self._backoff_base_sec * (2 ** (streak - 1)))
+        jitter = random.uniform(0.0, min(1.0, base * 0.25))
+        return round(min(self._backoff_max_sec, base + jitter), 4)
+
     async def submit_answer(self, challenge_id: str, answer: str) -> SubmitResult:
+        if self._wrong_submit_streak.get(challenge_id, 0) > 0:
+            delay = self.compute_wrong_submit_backoff(challenge_id)
+            if delay > 0.0:
+                await self._backoff_sleep_fn(delay)
         req_cfg = self.protocol.get("request_fields") or {}
         flag_key = str(req_cfg.get("submit_flag_key") or "flag")
         cid_key = str(req_cfg.get("submit_challenge_id_key") or "challenge_id")
@@ -616,6 +637,7 @@ class AliyunPlatformAdapter(PlatformAdapter):
         code = str(_dot_get(payload, fmap.get("code")) or "").lower()
 
         if status == 409 and (code == "duplicate" or "duplicate" in msg.lower() or "already" in msg.lower()):
+            self._wrong_submit_streak.pop(challenge_id, None)
             if correct_cnt is None or total_cnt is None:
                 cached = self._last_flag_progress.get(challenge_id)
                 if cached is not None:
@@ -639,6 +661,7 @@ class AliyunPlatformAdapter(PlatformAdapter):
                 message=f"Duplicate flag (already accepted): {msg}" if msg else "Duplicate flag (already accepted)",
             )
         if status == 422:
+            self._wrong_submit_streak[challenge_id] = self._wrong_submit_streak.get(challenge_id, 0) + 1
             return SubmitResult(
                 accepted=False,
                 challenge_completed=False,
@@ -661,6 +684,11 @@ class AliyunPlatformAdapter(PlatformAdapter):
 
         if correct_cnt is not None and total_cnt is not None and total_cnt > 0:
             self._last_flag_progress[challenge_id] = (min(correct_cnt, total_cnt), total_cnt)
+
+        if accepted or is_dup:
+            self._wrong_submit_streak.pop(challenge_id, None)
+        else:
+            self._wrong_submit_streak[challenge_id] = self._wrong_submit_streak.get(challenge_id, 0) + 1
 
         return SubmitResult(
             accepted=accepted,

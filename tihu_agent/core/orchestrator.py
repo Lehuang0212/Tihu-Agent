@@ -105,10 +105,27 @@ def _extract_ipv4_literals_from_item(item: Any) -> set[str]:
     return found
 
 
-def _bb_progress_snapshot(bb: Any, fallback_correct: int = 0) -> tuple[int, int, int, int]:
-    """Return (effective_correct_flags, total_evidence_refs, len(host_roles), len(found_credentials))."""
+def _reset_poll_streak_safe(scope: str) -> None:
+    """Safely invoke reset_poll_streak(scope) from tihu_agent.tools.base if available."""
+    try:
+        import tihu_agent.tools.base as _tb_mod
+
+        fn = getattr(_tb_mod, "reset_poll_streak", None)
+        if callable(fn):
+            fn(scope)
+    except Exception:
+        pass
+
+
+def _bb_progress_snapshot(
+    bb: Any, fallback_correct: int = 0
+) -> tuple[int, int, int, int, int, int, int, int]:
+    """Return 8-tuple progress snapshot:
+    (effective_correct_flags, total_evidence_refs, len(host_roles), len(found_credentials),
+     len(attack_surface), len(ruled_out), len(auth_sessions), solve_scripts_cnt).
+    """
     if bb is None:
-        return (max(0, int(fallback_correct or 0)), 0, 0, 0)
+        return (max(0, int(fallback_correct or 0)), 0, 0, 0, 0, 0, 0, 0)
     eff_flags = max(max(0, int(fallback_correct or 0)), _bb_effective_correct_flags(bb))
     facts = getattr(bb, "verified_facts", None) or ()
     total_ev_refs = 0
@@ -118,7 +135,25 @@ def _bb_progress_snapshot(bb: Any, fallback_correct: int = 0) -> tuple[int, int,
             total_ev_refs += len(refs)
     host_roles = getattr(bb, "host_roles", None) or ()
     found_creds = getattr(bb, "found_credentials", None) or ()
-    return (eff_flags, total_ev_refs, len(host_roles), len(found_creds))
+    attack_surface = getattr(bb, "attack_surface", None) or ()
+    ruled_out = getattr(bb, "ruled_out", None) or ()
+    auth_sessions = getattr(bb, "auth_sessions", None) or ()
+    artifacts = getattr(bb, "discovered_artifacts", None) or ()
+    solve_scripts_cnt = 0
+    for art in artifacts:
+        art_s = str(art or "").replace("\\", "/")
+        if art_s.endswith(".py") or art_s.endswith(".sh") or "solve_scripts/" in art_s:
+            solve_scripts_cnt += 1
+    return (
+        eff_flags,
+        total_ev_refs,
+        len(host_roles),
+        len(found_creds),
+        len(attack_surface),
+        len(ruled_out),
+        len(auth_sessions),
+        solve_scripts_cnt,
+    )
 
 
 class OrchestratorState(BaseModel):
@@ -1563,7 +1598,8 @@ class Orchestrator:
                         fallback_correct=int(getattr(target, "correct_flags", 0) or 0),
                     )
                     slice_had_progress = any(
-                        after_prog_snap[i] > baseline_prog_snap[i] for i in range(4)
+                        after_prog_snap[i] > baseline_prog_snap[i]
+                        for i in range(min(len(after_prog_snap), len(baseline_prog_snap)))
                     )
                     hist_p = list(self.state.recent_slice_progress.get(cid) or [])
                     hist_p.append(slice_had_progress)
@@ -1669,6 +1705,9 @@ class Orchestrator:
                         "sandbox_freeze_resume_detected",
                         data={"jump_sec": round(jump_delta_top, 2), "scope": "orchestrator"},
                     )
+                    _reset_poll_streak_safe("orchestrator")
+                    for active_cid_rst in list(active_tasks.values()):
+                        _reset_poll_streak_safe(active_cid_rst)
                     reset_cli_top = getattr(self.adapter, "reset_client", None)
                     if callable(reset_cli_top):
                         try:
@@ -2311,6 +2350,9 @@ class Orchestrator:
                             "sandbox_freeze_resume_detected",
                             data={"jump_sec": round(jump_delta_outer, 2), "scope": "outer_watchdog"},
                         )
+                        _reset_poll_streak_safe("outer_watchdog")
+                        for active_cid_rst_w in list(active_tasks.values()):
+                            _reset_poll_streak_safe(active_cid_rst_w)
                         reset_cli_w = getattr(self.adapter, "reset_client", None)
                         if callable(reset_cli_w):
                             try:

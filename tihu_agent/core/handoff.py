@@ -250,6 +250,9 @@ class ChapHandoffManager:
                 f"Ruled out: {len(blackboard.ruled_out)}. "
                 f"Recent observations: {recent_obs}"
             )
+            tsg_snippet = blackboard.to_tsg_projection(max_tokens=1200)
+            if tsg_snippet:
+                summary_text += f"\n{tsg_snippet}"
 
         if next_priorities and "Next priorities:" not in summary_text:
             summary_text += "\nNext priorities: " + "; ".join(next_priorities[:5])
