@@ -402,9 +402,9 @@ class PythonTool(BaseTool):
                 if norm_out
                 else ""
             )
-            self._poll_guard.record_outcome(
+            guard.record_outcome(
                 out_sig,
-                was_poll=self._poll_guard.is_python_poll(code),
+                was_poll=guard.is_python_poll(code),
                 scope=scope,
             )
 

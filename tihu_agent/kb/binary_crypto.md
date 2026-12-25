@@ -52,3 +52,98 @@ oracle：解出的 m 转 bytes 出可读明文/Flag 格式即命中并 `submit_f
 
 ## 栈溢出与格式化字符串速查（ret2libc format string heap basics pwntools tcache）
 三件套检查顺序承接 checksec 选路，全部 `python_exec` + pwntools（`save_name` 复用）。**Ret2libc**：cyclic 定偏移后 ROP 泄 libc——`p64(pop_rdi)+p64(elf.got['puts'])+p64(elf.plt['puts'])+p64(main)` 收 puts 真实地址 → 按已知 libc 文件算 `base=leak-lib.symbols['puts']`，无 libc 文件先 `binary_inspect strings` 找 `GNU C Library` 版本字符串再匹配常见偏移；二次 payload `system("/bin/sh")`（`binsh=next(lib.search(b'/bin/sh'))`）。**格式化字符串**：先 `%n$p` 连环测（6 起逐个试）定位第几个格式化参数指向栈——泄漏 canary（偏移固定如 `%13$p`）、libc（`%15$p` 级别找 `libc_start_main+xx` 低字节）、PIE 基址；任意写用 `%hn`/`%n` 按 p32(addr)+padding 计数式写 GOT，pwntools `fmtstr_payload(off,{got_puts:plt_system})` 一次成型（32/64 位注意 `off` 参数）。**堆基础**：tcache poisoning——UAF/double free 后 `free` 两次同 chunk，改 tcache fd 指向 `__malloc_hook`/GOT/stack，连续两次 `malloc` 第二次拿任意写；先确认 tcache 后 2.26 版本走 fastbin/unsorted（leak unsorted main_arena 定 libc）。验证顺序：本地 `process()` 稳定复现 → 再换 `remote(host,port)`；同一路线连续 2 次崩栈即 `rule_out` 换选路。
+
+
+## 分层摘要助手与保护确认（build_layered_binary_summary checksec）
+- **①触发/前置**：新 ELF 摸底；内部 `build_layered_binary_summary` 非 action，防自省禁 import 项目包；`filter_pattern` 是子串。
+- **②真实依赖与攻击链**：`binary_inspect`+stdlib/`binutils`；文件→保护→函数/字符串 L1~L4→`decompile_func`→动态验证。
+- **③执行步骤**：先 `overview`；`python_exec timeout_sec=30` 跑④，`cs` 粘贴 overview 保护文本，函数/串各≤32。
+- **④参数化PoC**：
+```python
+import subprocess
+def run(c): return subprocess.check_output(c,text=True,timeout=5).splitlines()
+p="<TARGET>"; cs="<CHECKSEC_FROM_OVERVIEW>"
+nm=[x.split()[-1] for x in run(["nm",p]) if x.split()]
+kf=[f for f in nm if any(k in f for k in ("main","check","auth"))][:16]
+sh=[s for s in run(["strings",p]) if "flag" in s or "usage" in s][:16]
+L=["[L1: File]","ELF","[L2: Checksec]",cs,"[L3: Key Functions]",*kf,"[L4: String Hits]",*sh]
+r="\n".join(L); m=2000; truncated=len(r)>m
+if truncated: r=r[:m-16].rstrip()+"\n... [TRUNCATED]"
+print(r,"char_count=",len(r))  # 与 helper 同层语义，自包含执行
+```
+- **⑤Oracle**：`char_count<=m`，L2 保护明确且 L3 有候选函数。
+- **⑥假阳性排除**：L4 静态串非可达；`nm` 空用 `disasm_func function_name="list"`。
+- **⑦止损**：2 步无候选转 `strace -f -o /tmp/t.log <TARGET>`。
+- **⑧回退与恢复**：无 nm 用 `readelf -Ws`；截断先精简列表，保护缺失回 `overview`。
+
+## 导入表与交叉引用按需反编译（r2pipe flags N axt imports xref）
+- **①触发/前置**：从导入函数反查调用者且不全量 dump；已装 `r2`/`r2pipe`/r2ghidra。
+- **②真实依赖与攻击链**：导入符号 → `axt` 反查 → 去重 → `decompile_func` 伪代码 → 判输入可控。
+- **③执行步骤**：`python_exec`（`timeout_sec=60`）跑④后，对地址逐个 `binary_inspect(action="decompile_func", binary_path="<TARGET>", function_name="<ADDR>")`（每轮≤4 个）。**`flags=["-N"]` 禁额外 `-q`**（自注入 `-q0`，变 `-qq` 即退出）。
+- **④参数化PoC**（`python_exec`）：
+```python
+import r2pipe,re
+r=r2pipe.open("<TARGET>",flags=["-N"])
+out=[]
+try:
+    r.cmd("e anal.timeout=15"); r.cmd("aa")
+    for s in ("system","strcpy","popen"):
+        out += [(s,a) for a in dict.fromkeys(re.findall(r"0x[0-9a-fA-F]+",r.cmd("axt @ sym.imp."+s)))]
+finally:
+    r.quit()
+print(out[:12])
+```
+- **⑤Oracle**：`decompile_func` 返 `[status=decompiled_ok]` 且伪代码证实 `read`/`argv` 输入流入 Sink 实参 → 带原文 `detail` 记 `fact`。
+- **⑥假阳性排除**：`axt` 空或因间接调用 → 查 PLT 地址再 `axt @ 0x<plt>`；`function_not_found` 非插件坏，`plugin_unavailable` 已回退 pdf。
+- **⑦止损**：`e anal.timeout=15`；Go 大二进制 `aa` 超时 1 次即改走 `binary_inspect` 缓存路径。
+- **⑧回退与恢复**：r2pipe 异常交回 `binary_inspect` CLI 回退；脚本 `save_name` 参数化 host/port。
+
+## C 源码局部切片与动态验证（extract_source_to_sink_slices C patterns）
+- **①触发/前置**：有 C 源码 `<SRC_FILE>`；内部 helper 非 action，防自省禁 import 项目包。
+- **②真实依赖与攻击链**：stdlib `re`；单文件→行窗去重→`read_lines`→真二进制 PoC。
+- **③执行步骤**：跑④；source 补 `getenv`/`argv[`，sink 优先、去重、上限 6。
+- **④参数化PoC**：
+```python
+import re
+def X(s,S,K,c=3,m=6):
+ L=s.splitlines(); M=[]
+ for i,x in enumerate(L):
+  k="sink" if any(re.search(p,x,re.I)for p in K)else"source"if any(re.search(p,x,re.I)for p in S)else""
+  if k:M.append((i,k))
+ O=[]; U=[]
+ for i,k in sorted(M,key=lambda z:(z[1]!="sink",z[0])):
+  a=max(0,i-c); b=min(len(L),i+c+1)
+  if any(a<y and b>x for x,y in U):continue
+  U.append((a,b)); O.append((a,k,i+1,"\n".join(f"{n+1}: {L[n]}"for n in range(a,b))))
+  if len(O)>=m:break
+ return[(k,l,f)for a,k,l,f in sorted(O)]
+src=open("<SRC_FILE>",errors="replace").read()
+ss=[r"\b(getenv|fgets|scanf|read|recv)\s*\(",r"argv\s*\["]
+sk=[r"\b(strcpy|sprintf|memcpy|system|popen)\s*\("]
+for k,l,f in X(src,ss,sk):print(k,l,f)
+```
+- **⑤Oracle**：输入到 Sink 实参且 PoC 得 `returncode<0`（如 `-11`）或越权输出。
+- **⑥假阳性排除**：`format(`/定长 `memcpy` 易误报，须核长度表达式与上界。
+- **⑦止损**：精读≤6 窗、每窗≤2 变体；3 窗不可控即 `rule_out`。
+- **⑧回退与恢复**：PHP/JS 换 patterns；无源码回 `decompile_func`。
+
+## 动态 PoV 硬验证与崩溃最小化（dynamic PoV SIGSEGV oracle crash minimization）
+- **①触发/前置**：候选输入或疑有溢出需 PoV 硬验证；已装 `pwntools`/`gdb`/`strace`（`PWNLIB_NOTERM=1` 已配）。
+- **②真实依赖与攻击链**：长度梯度 → 本地 `subprocess` 记退出码 → 二分最小崩溃长度 → `gdb -batch` 看寄存器 → 远程 `<TARGET>` 验证。
+- **③执行步骤**：`python_exec`（`timeout_sec=30`）跑④；远程 `context.log_level="error"`、`timeout=5` 并对齐 `send`/`sendline` 协议。
+- **④参数化PoC**（`python_exec` code）：
+```python
+import subprocess
+def run_local(buf):
+    try:
+        p=subprocess.run(["<TARGET>"],input=buf+b"\n",capture_output=True,timeout=3)
+        return p.returncode,p.stdout[-200:]
+    except subprocess.TimeoutExpired: return "TIMEOUT",b""
+for n in (64,256,1024,4096):
+    rc,out=run_local(b"A"*n); print(n,rc,out)
+    if isinstance(rc,int) and rc<0: break
+```
+- **⑤Oracle**：本地 `returncode<0`（信号死亡而非退出码 1）或出预期标记；pwntools `remote("<TARGET>",<PORT>)` 收同 oracle 后落 verified `fact` 再 `submit_flag`。
+- **⑥假阳性排除**：`TIMEOUT` 只是挂起等输入非崩溃；本地崩远程不崩多为 libc/PIE 差异 → 先核远端偏移，禁盲目加长洪泛。
+- **⑦止损**：4 档长度均无差异即换 Sink；远程同 payload 连错 2 次暂停重发转静态复核。
+- **⑧回退与恢复**：崩而不可控用 `gdb -batch -ex run -ex "info registers rip rsp" --args <TARGET>` 查 RIP 可控性；PoC `save_name` 落盘并参数化 host/port。

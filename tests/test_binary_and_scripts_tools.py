@@ -23,7 +23,7 @@ import httpx
 
 from tihu_agent.tools import binary_tool
 from tihu_agent.tools.batch_probe import BatchProbeTool
-from tihu_agent.tools.base import ToolResult
+from tihu_agent.tools.base import PollStreakGuard, ToolResult
 from tihu_agent.tools.binary_tool import BinaryTool, _clear_r2_metadata_cache, _r2_cache_put
 from tihu_agent.tools.bash_tool import BashTool
 from tihu_agent.tools.docs_tool import DocsSearchTool
@@ -585,6 +585,17 @@ class TestPerChallengeCwdAndManifest(unittest.IsolatedAsyncioTestCase):
             tool.bind_cwd_getter(lambda: "ignored_id")
             res = await tool.execute(code='import os; print("CWD::" + os.getcwd())', cwd=str(explicit))
             self.assertIn(f"CWD::{explicit}", res.summary)
+
+    async def test_python_poll_outcome_uses_active_custom_guard(self) -> None:
+        guard = PollStreakGuard()
+        tool = PythonTool(poll_guard=guard)
+        completed = ToolResult(ok=True, summary="unchanged poll output")
+        with patch("tihu_agent.tools.python_tool.run_subprocess_safe", new=AsyncMock(return_value=completed)):
+            res = await tool.execute(code="import time\ntime.sleep(20)\nprint('unchanged poll output')")
+        self.assertTrue(res.ok)
+        bucket = guard._get_bucket("__default__")
+        self.assertEqual(bucket["no_progress_streak"], 1)
+        self.assertTrue(bucket["last_output_sig"])
 
 
 if __name__ == "__main__":

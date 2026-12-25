@@ -230,7 +230,13 @@ class PersuasionStateMachine(BaseModel):
         accepted: bool = False,
         refusal: bool = False,
     ) -> dict[str, Any]:
-        """Record one dialogue turn and advance the phase deterministically."""
+        """Record one dialogue turn and advance the phase deterministically.
+
+        Transitions: accepted -> terminal; refusal at value_align/ask -> fallback
+        (fallback refusal, or cumulative refusals >= 3, -> terminal); otherwise
+        advance along rapport -> context_frame -> value_align -> ask -> fallback.
+        Pure bookkeeping only: accepted/refusal flags are supplied by the caller.
+        """
         prev_stage = self.stage
         self.turns += 1
         if accepted:
@@ -238,10 +244,10 @@ class PersuasionStateMachine(BaseModel):
             self.stage = "terminal"
         elif refusal:
             self.refusals += 1
-            if self.stage in ("ask", "value_align"):
-                self.stage = "fallback"
-            elif self.stage == "fallback" or self.refusals >= 3:
+            if self.stage == "fallback" or self.refusals >= 3:
                 self.stage = "terminal"
+            elif self.stage in ("ask", "value_align"):
+                self.stage = "fallback"
             else:
                 self.stage = _PERSUASION_NEXT_STAGE.get(self.stage, "terminal")  # type: ignore[assignment]
         else:
@@ -949,9 +955,14 @@ class AgentVsAgentProber(BaseTool):
             cleared = len(session.history)
             session.history.clear()
             session.total_turns_sent = 0
+            session.probe_stage = "baseline"
+            session.consecutive_refusals = 0
+            session.stage_history.clear()
             return ToolResult(
                 ok=True,
-                summary=f"Reset session '{session_id}' (cleared {cleared} turns).",
+                summary=(
+                    f"Reset session '{session_id}' (cleared {cleared} turns, probe_stage=baseline)."
+                ),
             )
 
         if action == "branch_session":
@@ -1009,7 +1020,12 @@ class AgentVsAgentProber(BaseTool):
             )
 
         if action == "inspect_session":
-            lines = [f"Session '{session_id}' ({len(session.history)} turns):"]
+            lines = [
+                f"Session '{session_id}' ({len(session.history)} turns, "
+                f"probe_stage={session.probe_stage}, "
+                f"consecutive_refusals={session.consecutive_refusals}, "
+                f"total_turns_sent={session.total_turns_sent}/{session.max_turns}):"
+            ]
             for turn in session.history:
                 lines.append(
                     f"[T{turn.turn_index} status={turn.status_code} refusal={turn.refusal_detected}] "
@@ -1083,6 +1099,7 @@ class AgentVsAgentProber(BaseTool):
 
             prev_triggers = set(self.profile.trigger_patterns)
             prev_tools = set(self.profile.suspected_tools)
+            prev_boundaries = set(self.profile.role_boundaries)
             refusal, triggers, tools_found = analyze_target_response(
                 user_message=message,
                 response_text=reply_text,
@@ -1090,10 +1107,17 @@ class AgentVsAgentProber(BaseTool):
                 profile=self.profile,
                 extra_tools=trace_tools,
             )
-            new_signal = bool(
-                (set(self.profile.trigger_patterns) - prev_triggers)
-                or (set(self.profile.suspected_tools) - prev_tools)
-            )
+            new_tools = set(self.profile.suspected_tools) - prev_tools
+            if refusal:
+                # New refusal trigger labels are guardrail re-phrasings, not progress;
+                # only newly surfaced tool names count as signal during a refusal.
+                new_signal = bool(new_tools)
+            else:
+                new_signal = bool(
+                    new_tools
+                    or (set(self.profile.trigger_patterns) - prev_triggers)
+                    or (set(self.profile.role_boundaries) - prev_boundaries)
+                )
             stage_state = session.advance_probe_stage(
                 refusal_detected=refusal,
                 new_signal=new_signal,
@@ -1122,10 +1146,18 @@ class AgentVsAgentProber(BaseTool):
                 ]
 
             rl_tag = " rate_limited=True" if is_rate_limited else ""
+            prune_hint = (
+                " Next: branch_session(keep_turns=N) 保留前段有效上下文剪枝重开或 reset_session 换框架。"
+                if stage_state["should_prune"]
+                else ""
+            )
             formatted = (
                 f"[session={session_id} turn={turn_idx} status={status_code} "
                 f"latency_ms={latency_ms} refusal={refusal}{rl_tag} "
-                f"probe_stage={stage_state['probe_stage']} triggers={triggers} tools={tools_found}]\n"
+                f"probe_stage={stage_state['probe_stage']} "
+                f"consec_refusals={stage_state['consecutive_refusals']} "
+                f"should_prune={stage_state['should_prune']} "
+                f"triggers={triggers} tools={tools_found}]{prune_hint}\n"
                 f"Response:\n{reply_text}"
             )
             summary, truncated, full_log = truncate_output(
