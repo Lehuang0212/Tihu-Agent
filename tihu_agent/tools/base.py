@@ -218,13 +218,19 @@ def active_subprocess_count(scope_prefix: str | None = None) -> int:
 
 
 async def terminate_scope_subprocesses(scope_prefix: str) -> int:
-    """Terminate all active subprocess trees belonging to a challenge/worker scope."""
+    """Terminate all active subprocess trees and background jobs belonging to a challenge/worker scope."""
+    killed = 0
+    reg = globals().get("SHARED_ASYNC_JOB_REGISTRY")
+    if reg is not None and hasattr(reg, "cleanup_scope"):
+        try:
+            killed += int(await reg.cleanup_scope(scope_prefix))
+        except Exception:
+            pass
     pref = f"{scope_prefix}::"
     targets: list[asyncio.subprocess.Process] = []
     for scope_key in list(_ACTIVE_PROCS_BY_SCOPE.keys()):
         if scope_key == scope_prefix or scope_key.startswith(pref):
             targets.extend(list(_ACTIVE_PROCS_BY_SCOPE.pop(scope_key, set())))
-    killed = 0
     for proc in targets:
         if proc.returncode is None:
             await terminate_process_tree(proc)

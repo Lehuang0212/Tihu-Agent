@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import shutil
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -17,6 +18,7 @@ from uuid import uuid4
 from tihu_agent.tools.base import (
     DEFAULT_TOOL_TIMEOUT_SEC,
     MAX_TOOL_SUMMARY_CHARS,
+    SHARED_ASYNC_JOB_REGISTRY,
     SHARED_POLL_STREAK_GUARD,
     BaseTool,
     PollStreakGuard,
@@ -61,6 +63,10 @@ class PythonTool(BaseTool):
             "timeout_sec": {"type": "number", "description": "Timeout sec (0.1-120, default 30)."},
             "cwd": {"type": "string", "description": "Working directory."},
             "save_name": {"type": "string", "description": "Optional filename to save in custom_scripts_dir."},
+            "background": {
+                "type": "boolean",
+                "description": "Run asynchronously in background and return proc://job_<id> handle (default false).",
+            },
         },
         "required": ["code"],
         "additionalProperties": False,
@@ -87,6 +93,11 @@ class PythonTool(BaseTool):
         self._cwd_getter: Callable[[], Any] | None = None
         self._challenge_getter: Callable[[], Any] | None = None
         self._peer_blocked_ips_getter: Callable[[], set[str]] | None = None
+        self._broker: Any = None
+
+    def bind_broker(self, broker: Any) -> None:
+        """Bind optional InternalTypedBroker (duck-typed; never exposes raw adapters/tokens)."""
+        self._broker = broker
 
     def _active_poll_guard(self, scope: str) -> PollStreakGuard:
         if self._explicit_poll_guard is not None:
@@ -350,38 +361,77 @@ class PythonTool(BaseTool):
         if block_polling:
             return build_sleep_poll_loop_blocked_result()
 
+        saved_path: Path | None = None
+        target_scripts_dir = self._resolve_scripts_dir()
+        if save_name and target_scripts_dir is not None:
+            safe_name = Path(str(save_name)).name
+            if safe_name and not safe_name.startswith("."):
+                target_scripts_dir.mkdir(parents=True, exist_ok=True)
+                candidate = target_scripts_dir / safe_name
+                if candidate.exists():
+                    try:
+                        if candidate.read_text(encoding="utf-8") != code:
+                            digest = hashlib.sha256(code.encode("utf-8")).hexdigest()[:8]
+                            candidate = target_scripts_dir / f"{candidate.stem}_{digest}{candidate.suffix}"
+                    except OSError:
+                        pass
+                candidate.write_text(code, encoding="utf-8")
+                if candidate.exists():
+                    saved_path = candidate
+                    self._record_saved_artifact(saved_path)
+
+        child_env: dict[str, str] = {"PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"}
+        scripts_dir = self._resolve_scripts_dir()
+        if scripts_dir is not None:
+            child_env["TIHU_SOLVE_SCRIPTS_DIR"] = str(scripts_dir)
+        target_url = os.environ.get("TIHU_TARGET_URL")
+        if target_url:
+            child_env["TIHU_TARGET_URL"] = target_url  # pass through only when already set
+
+        if bool(kwargs.get("background", False)):
+            bg_tmp = Path(tempfile.mkdtemp(prefix="tihu_py_bg_"))
+            bg_script = bg_tmp / f"run_{uuid4().hex[:8]}.py"
+            try:
+                bg_script.write_text(code, encoding="utf-8")
+                self._update_solve_scripts_manifest(
+                    self._resolve_manifest_dir(effective_cwd, challenge_derived),
+                    self._resolve_challenge_id(),
+                )
+
+                def _cleanup_bg_tmp(_rec: Any) -> None:
+                    shutil.rmtree(bg_tmp, ignore_errors=True)
+
+                record = await SHARED_ASYNC_JOB_REGISTRY.start_job(
+                    [sys.executable, str(bg_script), *cli_args],
+                    shell=False,
+                    cwd=effective_cwd or bg_tmp,
+                    env=child_env,
+                    timeout_sec=timeout_sec,
+                    scope=scope,
+                    log_dir=log_dir,
+                    on_complete=_cleanup_bg_tmp,
+                )
+            except Exception:
+                shutil.rmtree(bg_tmp, ignore_errors=True)
+                raise
+            payload: dict[str, Any] = {
+                "job_id": record.job_id,
+                "proc_uri": record.proc_uri,
+                "status": record.status,
+            }
+            if saved_path is not None and saved_path.exists():
+                payload["saved_script"] = str(saved_path)
+            return ToolResult(
+                ok=True,
+                summary=json.dumps(payload, ensure_ascii=False),
+            )
+
         with tempfile.TemporaryDirectory(prefix="tihu_py_") as tmpdir:
             tmp_path = Path(tmpdir)
             script_path = tmp_path / f"run_{uuid4().hex[:8]}.py"
             script_path.write_text(code, encoding="utf-8")
 
-            saved_path: Path | None = None
-            target_scripts_dir = self._resolve_scripts_dir()
-            if save_name and target_scripts_dir is not None:
-                safe_name = Path(str(save_name)).name
-                if safe_name and not safe_name.startswith("."):
-                    target_scripts_dir.mkdir(parents=True, exist_ok=True)
-                    candidate = target_scripts_dir / safe_name
-                    if candidate.exists():
-                        try:
-                            if candidate.read_text(encoding="utf-8") != code:
-                                digest = hashlib.sha256(code.encode("utf-8")).hexdigest()[:8]
-                                candidate = target_scripts_dir / f"{candidate.stem}_{digest}{candidate.suffix}"
-                        except OSError:
-                            pass
-                    candidate.write_text(code, encoding="utf-8")
-                    if candidate.exists():
-                        saved_path = candidate
-                        self._record_saved_artifact(saved_path)
-
             cwd = effective_cwd or tmp_path
-            child_env: dict[str, str] = {"PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"}
-            scripts_dir = self._resolve_scripts_dir()
-            if scripts_dir is not None:
-                child_env["TIHU_SOLVE_SCRIPTS_DIR"] = str(scripts_dir)
-            target_url = os.environ.get("TIHU_TARGET_URL")
-            if target_url:
-                child_env["TIHU_TARGET_URL"] = target_url  # pass through only when already set
             result = await run_subprocess_safe(
                 [sys.executable, str(script_path), *cli_args],
                 shell=False,

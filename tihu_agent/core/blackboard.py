@@ -304,6 +304,9 @@ class Blackboard(BaseModel):
             notes=notes[:400],
             updated_at=datetime.now(timezone.utc),
         )
+        if status in ("probing", "exploited", "dead"):
+            self.mark_surface_explored(node_id)
+            self.mark_surface_explored(target)
         if status_changed and status in ("probing", "exploited"):
             self.last_progress_step = max(self.last_progress_step, step)
         return status_changed
@@ -401,6 +404,11 @@ class Blackboard(BaseModel):
         if normalized in self.attack_surface:
             self.attack_surface[normalized].status = "dead"
             self.attack_surface[normalized].notes = norm_reason[:400]
+        self.mark_surface_explored(normalized)
+        if tried and tried.strip():
+            self.mark_surface_explored(tried.strip())
+        if excluded and excluded.strip():
+            self.mark_surface_explored(excluded.strip())
         return True
 
     def add_asset(
@@ -544,11 +552,20 @@ class Blackboard(BaseModel):
         return True
 
     def mark_surface_explored(self, surface: str) -> bool:
-        """Remove a surface from unexplored_surfaces once investigated."""
+        """Remove a surface from unexplored_surfaces once investigated (exact or route:/port: normalized)."""
         clean = str(surface or "").strip()
-        if not clean or clean not in self.unexplored_surfaces:
+        if not clean or not self.unexplored_surfaces:
             return False
-        self.unexplored_surfaces = [s for s in self.unexplored_surfaces if s != clean]
+        candidates = {clean.lower()}
+        for pref in ("route:", "port:", "endpoint:", "file:"):
+            if clean.lower().startswith(pref):
+                stripped = clean[len(pref) :].strip().lower()
+                if stripped:
+                    candidates.add(stripped)
+        kept = [s for s in self.unexplored_surfaces if str(s or "").strip().lower() not in candidates]
+        if len(kept) == len(self.unexplored_surfaces):
+            return False
+        self.unexplored_surfaces = kept
         return True
 
     def park_branch(

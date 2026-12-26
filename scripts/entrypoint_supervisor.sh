@@ -141,6 +141,9 @@ while true; do
     CHILD_PID=""
 
     if [ "${STOP_REQUESTED}" -eq 1 ]; then
+        if [ "${rc}" -eq 0 ] && [ "${STOP_SIGNAL_CODE}" -ne 0 ]; then
+            exit "${STOP_SIGNAL_CODE}"
+        fi
         exit "${rc}"
     fi
 

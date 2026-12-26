@@ -28,12 +28,14 @@ from tihu_agent.core.blackboard import (
     filter_stale_host_items,
     shorten_evidence_ref,
 )
+from tihu_agent.core.broker import InternalTypedBroker, verify_exploit_claim_gate
 import tihu_agent.core.budget as _budget_mod
 from tihu_agent.core.budget import BudgetTracker, HintChestPolicy, SchedulePhase
 from tihu_agent.core.category_router import classify_challenge_stage0, probe_and_classify_stage0
 from tihu_agent.core.evidence_store import EvidenceStore
 from tihu_agent.core.evolution import EvolutionMemory
 from tihu_agent.core.handoff import ChapHandoffManager
+from tihu_agent.core.intent_lease import IntentLeaseManager
 from tihu_agent.core.llm_router import (
     _CHINESE_LANGUAGE_DIRECTIVE,
     LLMRouter,
@@ -89,31 +91,6 @@ def resolve_role_reasoning_effort(effort_role: str | None) -> str | None:
     if not effort_role:
         return None
     return _EFFORT_ROLE_MAP.get(str(effort_role).strip().lower())
-
-
-def verify_exploit_claim_gate(
-    candidate: str,
-    *,
-    evidence_refs: Sequence[str] | None = None,
-    observed_outputs: Sequence[str] | None = None,
-) -> tuple[bool, str]:
-    """Mechanical 'No exploit, no report' verification gate (M6).
-
-    Returns (True, "ok") ONLY when backed by non-empty hard evidence_refs OR
-    candidate appears verbatim in observed_outputs.
-    """
-    cand = str(candidate or "").strip()
-    if not cand:
-        return False, "mechanical_gate_missing_evidence"
-    if evidence_refs:
-        for ref in evidence_refs:
-            if str(ref or "").strip():
-                return True, "ok"
-    if observed_outputs:
-        for out in observed_outputs:
-            if out and cand in str(out):
-                return True, "ok"
-    return False, "mechanical_gate_missing_evidence"
 
 
 def _reset_poll_streak_safe(scope: str) -> None:
@@ -582,6 +559,7 @@ class _SolverRuntimeContext:
         state: ChallengeCheckpoint | None = None,
         peer_blocked_ips_getter: Callable[[], set[str]] | None = None,
         on_container_ips_change: Callable[[set[str]], None] | None = None,
+        broker: InternalTypedBroker | None = None,
     ) -> None:
         self.adapter = adapter
         self.logger = logger
@@ -595,6 +573,7 @@ class _SolverRuntimeContext:
         self.state: ChallengeCheckpoint | None = state
         self.peer_blocked_ips_getter: Callable[[], set[str]] | None = peer_blocked_ips_getter
         self.on_container_ips_change: Callable[[set[str]], None] | None = on_container_ips_change
+        self.broker: InternalTypedBroker | None = broker
         self.solved_result: SubmitResult | None = None
         self.blackboard_progressed: bool = False
         self.rule_out_recorded: bool = False
@@ -827,6 +806,9 @@ class UpdateBlackboardTool(BaseTool):
                 "description": "Status for target.",
             },
             "surface_type": {"type": "string", "description": "Surface type (e.g. http_route)."},
+            "tried": {"type": "string", "description": "Optional tried action/payload for rule_out."},
+            "observed": {"type": "string", "description": "Optional concrete observed result for rule_out."},
+            "excluded": {"type": "string", "description": "Optional ruled-out scope/assumption for rule_out."},
         },
         "required": ["entry_type", "content"],
         "additionalProperties": False,
@@ -876,7 +858,17 @@ class UpdateBlackboardTool(BaseTool):
         elif entry_type == "hypothesis":
             changed = bb.add_hypothesis(content)
         elif entry_type == "rule_out":
-            changed = bb.rule_out(content, reason=detail or "confirmed dead end", step=step)
+            tried_val = str(kwargs.get("tried", "") or "").strip()
+            observed_val = str(kwargs.get("observed", "") or "").strip()
+            excluded_val = str(kwargs.get("excluded", "") or "").strip()
+            changed = bb.rule_out(
+                content,
+                reason=detail or observed_val or "confirmed dead end",
+                step=step,
+                tried=tried_val,
+                observed=observed_val,
+                excluded=excluded_val,
+            )
             if changed:
                 ctx.rule_out_recorded = True
 
@@ -1128,6 +1120,12 @@ class SolverLoop:
                 return dict(self._monitor().snapshot())
 
         self.target_health_proxy = _ScopedTargetHealthProxy()
+        self.lease_manager = IntentLeaseManager()
+        self.broker = InternalTypedBroker(
+            self.adapter,
+            lease_manager=self.lease_manager,
+        )
+        self._ctx.broker = self.broker
 
         self.registry = ToolRegistry()
         for tool in tools:
@@ -1151,6 +1149,10 @@ class SolverLoop:
                 tool.bind_peer_blocked_ips_getter(_get_active_peer_blocked_ips)
             if hasattr(tool, "bind_verified_stack_getter") and callable(getattr(tool, "bind_verified_stack_getter")):
                 tool.bind_verified_stack_getter(_get_active_verified_stack)
+            if hasattr(tool, "bind_broker") and callable(getattr(tool, "bind_broker")):
+                tool.bind_broker(self.broker)
+            if hasattr(tool, "bind_lease_manager") and callable(getattr(tool, "bind_lease_manager")):
+                tool.bind_lease_manager(self.lease_manager)
             self.registry.register(tool)
         if self.registry.get("update_blackboard") is None:
             self.registry.register(UpdateBlackboardTool(self._ctx))
@@ -1214,6 +1216,8 @@ class SolverLoop:
                 wt_obj.bind_peer_blocked_ips_getter(_get_active_peer_blocked_ips)
             if hasattr(wt_obj, "bind_verified_stack_getter") and callable(getattr(wt_obj, "bind_verified_stack_getter")):
                 wt_obj.bind_verified_stack_getter(_get_active_verified_stack)
+        self.intent_worker.bind_broker(self.broker)
+        self.intent_worker.bind_lease_manager(self.lease_manager)
 
     @staticmethod
     def _extract_runtime_signals(blackboard: Blackboard) -> str:
@@ -2592,7 +2596,17 @@ class SolverLoop:
             state=state,
             peer_blocked_ips_getter=peer_blocked_ips_getter,
             on_container_ips_change=on_container_ips_change,
+            broker=self.broker,
         )
+        self.broker.bind_blackboard(challenge.challenge_id, state.blackboard)
+        active_entry_url = state.instance_target_url or challenge.target_url
+        if active_entry_url:
+            self.broker.register_role_endpoint(
+                challenge.challenge_id,
+                "entry",
+                active_entry_url,
+                gen=max(1, int(state.instance_generation or 1)),
+            )
         self._ctx.challenge_id = challenge.challenge_id
         self._ctx.blackboard = state.blackboard
         self._ctx.current_step = state.global_step
@@ -2600,6 +2614,7 @@ class SolverLoop:
         self._ctx.scripts_dir = scripts_dir_active
         self._ctx.failed_flag_submits_this_slice = 0
         self._ctx.max_failed_flag_submits_per_slice = max_failed_slice
+        self._ctx.broker = self.broker
 
         with scoped_tool_context(scope_str), _scoped_solver_ctx(task_ctx):
             for reg in (self.registry, self.intent_worker.registry):
@@ -3523,18 +3538,54 @@ class SolverLoop:
             reverse=True,
         )
 
-        # Verify candidates via _verify_flag_candidate and submit AT MOST 1 highest-confidence flag per close
+        # Verify candidates via _verify_flag_candidate + strict mechanical gate and submit AT MOST 1 per close
         selected_cand: str | None = None
+        selected_obs: IntentObservation | None = None
+        cur_gen_check = int(state.instance_generation) if int(state.instance_generation or 0) > 0 else None
         for _prio, _neg_ord, cand, obs in ranked:
             if await self._verify_flag_candidate(challenge=challenge, flag_str=cand, obs=obs):
-                selected_cand = cand
-                break
+                gate_ok, _gate_reason = verify_exploit_claim_gate(
+                    cand,
+                    evidence_refs=obs.evidence_refs,
+                    observed_outputs=obs.observed_tool_snippets or None,
+                    current_gen=cur_gen_check,
+                    evidence_gen=cur_gen_check,
+                )
+                if gate_ok:
+                    selected_cand = cand
+                    selected_obs = obs
+                    break
 
-        if not selected_cand:
+        if not selected_cand or selected_obs is None:
             return False, ""
 
-        sub_res = await self._throttled_submit_answer(challenge.challenge_id, selected_cand)
-        new_accepted = _is_new_flag_accepted(sub_res)
+        # Enforce >=0.5s minimum spacing and route internal submission through InternalTypedBroker
+        now_mono = time.monotonic()
+        if self._last_flag_submit_mono > 0.0:
+            elapsed = now_mono - self._last_flag_submit_mono
+            if elapsed < 0.5:
+                await asyncio.sleep(0.5 - elapsed)
+        self._last_flag_submit_mono = time.monotonic()
+
+        self.broker.bind_blackboard(challenge.challenge_id, state.blackboard)
+        broker_res = await self.broker.submit_candidate(
+            challenge.challenge_id,
+            selected_cand,
+            evidence_refs=selected_obs.evidence_refs,
+            observed_outputs=selected_obs.observed_tool_snippets or None,
+            current_gen=cur_gen_check,
+            evidence_gen=cur_gen_check,
+            source=source_tag,
+            require_evidence=True,
+        )
+        if broker_res.get("error") == "mechanical_gate_missing_evidence":
+            return False, ""
+        accepted_flag = bool(broker_res.get("accepted", False))
+        is_dup_flag = bool(broker_res.get("is_duplicate", False))
+        new_accepted = bool(broker_res.get("is_new_flag_accepted", False))
+        completed_flag = bool(broker_res.get("challenge_completed", False))
+        score_delta_val = float(broker_res.get("score_delta", 0.0) or 0.0)
+        msg_text = str(broker_res.get("message") or broker_res.get("error") or "")
         sha_prefix = _flag_sha256_prefix(selected_cand)
         self.logger.log_event(
             "pre_close_flag_guard_submit",
@@ -3542,51 +3593,43 @@ class SolverLoop:
             data={
                 "source": source_tag,
                 "flag_sha256_prefix": sha_prefix,
-                "accepted": sub_res.accepted,
-                "is_duplicate": bool(getattr(sub_res, "is_duplicate", False)),
+                "accepted": accepted_flag,
+                "is_duplicate": is_dup_flag,
                 "is_new_flag_accepted": new_accepted,
-                "completed": sub_res.challenge_completed,
-                "score_delta": sub_res.score_delta,
-                "msg": sub_res.message[:120],
+                "completed": completed_flag,
+                "score_delta": score_delta_val,
+                "msg": msg_text[:120],
             },
         )
         self.logger.log_event(
             "flag_submit",
             challenge_id=challenge.challenge_id,
             data={
-                "accepted": sub_res.accepted,
-                "is_duplicate": bool(getattr(sub_res, "is_duplicate", False)),
+                "accepted": accepted_flag,
+                "is_duplicate": is_dup_flag,
                 "is_new_flag_accepted": new_accepted,
-                "completed": sub_res.challenge_completed,
-                "score_delta": sub_res.score_delta,
+                "completed": completed_flag,
+                "score_delta": score_delta_val,
                 "flag_sha256_prefix": sha_prefix,
                 "source": source_tag,
-                "msg": sub_res.message[:120],
+                "msg": msg_text[:120],
             },
         )
-        _record_flag_submission(
-            state.blackboard,
-            selected_cand,
-            sub_res,
-            step=state.global_step,
-            evidence_ref=f"platform_submit:{challenge.challenge_id}",
-            fact_prefix="关机前防漏提交验收 Flag",
-        )
-        if sub_res.accepted:
+        if accepted_flag:
             if new_accepted and active_ctx is not None:
                 active_ctx.failed_flag_submits_this_slice = 0
-            if not sub_res.challenge_completed:
+            if not completed_flag:
                 state.multi_flag_detected = True
                 self._effective_challenge_budget_caps(state, global_step_limit)
-            if sub_res.challenge_completed:
+            if completed_flag:
                 state.solved = True
-                return True, sub_res.message
+                return True, msg_text
         else:
             if active_ctx is not None:
                 active_ctx.failed_flag_submits_this_slice += 1
             state.blackboard.rule_out(
                 f"flag_candidate:{selected_cand}",
-                reason=f"关机前防漏提交被平台拒收: {sub_res.message[:120]}",
+                reason=f"关机前防漏提交被平台拒收: {msg_text[:120]}",
                 step=state.global_step,
             )
         return False, ""
@@ -3914,14 +3957,77 @@ class SolverLoop:
                 tsg_block = ""
 
         deadends = list(getattr(bb, "ruled_out", None) or [])[-12:]
-        deadends_str = "\n".join(f"- {d}" for d in deadends) if deadends else "- 无"
+        deadend_lines: list[str] = []
+        ruled_keys: set[str] = set()
+        for d in deadends:
+            if isinstance(d, dict):
+                tried = str(d.get("tried") or d.get("item") or "").strip()[:120]
+                obs_txt = str(d.get("observed") or d.get("reason") or "").strip()[:120]
+                excl = str(d.get("excluded") or d.get("item") or "").strip()[:120]
+                item_k = str(d.get("item") or "").strip()
+            else:
+                tried = str(getattr(d, "tried", "") or getattr(d, "item", "") or "").strip()[:120]
+                obs_txt = str(getattr(d, "observed", "") or getattr(d, "reason", "") or "").strip()[:120]
+                excl = str(getattr(d, "excluded", "") or getattr(d, "item", "") or "").strip()[:120]
+                item_k = str(getattr(d, "item", "") or "").strip()
+            if tried or obs_txt or excl:
+                deadend_lines.append(f"- tried={tried} | observed={obs_txt} | excluded={excl}")
+            for rk in (item_k, tried, excl):
+                if rk:
+                    ruled_keys.add(rk.lower())
+        for d_all in (getattr(bb, "ruled_out", None) or []):
+            for rk in (
+                getattr(d_all, "item", "") if not isinstance(d_all, dict) else d_all.get("item", ""),
+                getattr(d_all, "tried", "") if not isinstance(d_all, dict) else d_all.get("tried", ""),
+                getattr(d_all, "excluded", "") if not isinstance(d_all, dict) else d_all.get("excluded", ""),
+            ):
+                if str(rk or "").strip():
+                    ruled_keys.add(str(rk).strip().lower())
+        deadends_str = "\n".join(deadend_lines) if deadend_lines else "- 无"
+
         surfaces = getattr(bb, "attack_surface", None) or {}
+        explored_keys: set[str] = set()
         unexplored: list[str] = []
+        seen_unexp_low: set[str] = set()
+        if isinstance(surfaces, dict):
+            for k, node in surfaces.items():
+                st = getattr(node, "status", "") if not isinstance(node, dict) else node.get("status", "")
+                tgt = getattr(node, "target", "") if not isinstance(node, dict) else node.get("target", "")
+                if st in ("probing", "exploited", "dead"):
+                    for ek in (k, tgt):
+                        ek_s = str(ek or "").strip().lower()
+                        if ek_s:
+                            explored_keys.add(ek_s)
+                            for pref in ("route:", "port:", "endpoint:", "file:"):
+                                if ek_s.startswith(pref):
+                                    explored_keys.add(ek_s[len(pref) :].strip())
+
+        for raw_u in (getattr(bb, "unexplored_surfaces", None) or []):
+            u_str = str(raw_u or "").strip()
+            u_low = u_str.lower()
+            if not u_str or u_low in seen_unexp_low or u_low in ruled_keys or u_low in explored_keys:
+                continue
+            seen_unexp_low.add(u_low)
+            unexplored.append(u_str)
+
         if isinstance(surfaces, dict):
             for k, node in surfaces.items():
                 st = getattr(node, "status", "") if not isinstance(node, dict) else node.get("status", "")
                 if st in ("untested", "pending", ""):
-                    unexplored.append(str(k))
+                    k_str = str(k).strip()
+                    tgt_str = str(
+                        getattr(node, "target", "") if not isinstance(node, dict) else node.get("target", "")
+                    ).strip()
+                    k_low = k_str.lower()
+                    t_low = tgt_str.lower()
+                    if not k_str or k_low in seen_unexp_low or k_low in ruled_keys or k_low in explored_keys:
+                        continue
+                    if t_low and (t_low in seen_unexp_low or t_low in ruled_keys or t_low in explored_keys):
+                        continue
+                    seen_unexp_low.add(k_low)
+                    if t_low:
+                        seen_unexp_low.add(t_low)
+                    unexplored.append(k_str)
         unexplored_str = ", ".join(unexplored[:20]) if unexplored else "无"
 
         # Strictly 2 messages: ZERO conversation history from state.messages!
@@ -4322,11 +4428,15 @@ class SolverLoop:
                                     )
                                     ctx.blackboard_progressed = True
                             for d_it in w_dec.get("ruled_out_paths") or []:
-                                if isinstance(d_it, dict) and d_it.get("item"):
-                                    if state.blackboard.rule_out(
-                                        str(d_it["item"]).strip(),
-                                        reason=str(d_it.get("reason", "pro_takeover wrapup")).strip(),
+                                if isinstance(d_it, dict) and (d_it.get("item") or d_it.get("tried")):
+                                    d_item = str(d_it.get("item") or d_it.get("tried") or "").strip()
+                                    if d_item and state.blackboard.rule_out(
+                                        d_item,
+                                        reason=str(d_it.get("reason") or d_it.get("observed") or "pro_takeover wrapup").strip(),
                                         step=state.global_step,
+                                        tried=str(d_it.get("tried", "") or "").strip(),
+                                        observed=str(d_it.get("observed", "") or "").strip(),
+                                        excluded=str(d_it.get("excluded", "") or "").strip(),
                                     ):
                                         ctx.blackboard_progressed = True
                     if not ctx.blackboard_progressed and last_tool_snippet:
@@ -5553,9 +5663,21 @@ class SolverLoop:
                 _job_reg = getattr(_tools_base_mod, "SHARED_ASYNC_JOB_REGISTRY", None)
                 _pop_fn = getattr(_job_reg, "pop_completed_digests", None) if _job_reg is not None else None
                 if callable(_pop_fn):
-                    _job_digests = _pop_fn(chal_scope)
+                    _job_digests = list(_pop_fn(chal_scope) or ())
+                    _active_tscope = _tools_base_mod.get_active_tool_scope()
+                    if _active_tscope and _active_tscope != chal_scope:
+                        _job_digests.extend(list(_pop_fn(_active_tscope) or ()))
                     if _job_digests:
-                        _digest_lines = [str(d) for d in _job_digests if str(d or "").strip()]
+                        _digest_lines: list[str] = []
+                        for d in _job_digests:
+                            if isinstance(d, dict):
+                                _digest_lines.append(
+                                    f"job_id={d.get('job_id')} proc_uri={d.get('proc_uri')} "
+                                    f"status={d.get('status')} exit_code={d.get('exit_code')} "
+                                    f"log_path={d.get('log_path')} tail_digest={str(d.get('tail_digest') or '')[:300]}"
+                                )
+                            elif str(d or "").strip():
+                                _digest_lines.append(str(d))
                         if _digest_lines:
                             _append_user_message_folding(
                                 state.messages,
@@ -7471,6 +7593,14 @@ class SolverLoop:
                     has_ref = bool(obs.evidence_refs)
                     c_state: Literal["verified", "candidate"] = "verified" if has_ref else "candidate"
                     short_cred_ref = [shorten_evidence_ref(obs.evidence_refs[-1])] if has_ref else []
+                    self.broker.register_cred(
+                        challenge.challenge_id,
+                        username=cred[:120],
+                        secret_ref=short_cred_ref[0] if short_cred_ref else "",
+                        service="worker_discovered",
+                        host_role="entry",
+                        evidence_ref=short_cred_ref[0] if short_cred_ref else "",
+                    )
                     state.blackboard.add_fact(
                         c_stmt,
                         evidence=f"worker={obs.intent_id}",
@@ -7492,12 +7622,15 @@ class SolverLoop:
                             step=state.global_step,
                         )
                 for dead in obs.ruled_out_paths:
-                    item = dead.get("item", "").strip()
+                    item = str(dead.get("item") or dead.get("tried") or "").strip()
                     if item:
                         state.blackboard.rule_out(
                             item,
-                            reason=dead.get("reason", "确认无效路径"),
+                            reason=str(dead.get("reason") or dead.get("observed") or "确认无效路径").strip(),
                             step=state.global_step,
+                            tried=str(dead.get("tried", "") or "").strip(),
+                            observed=str(dead.get("observed", "") or "").strip(),
+                            excluded=str(dead.get("excluded", "") or "").strip(),
                         )
                 for sess in obs.captured_sessions:
                     sname = str(sess.get("session_name", "")).strip()
@@ -7569,37 +7702,68 @@ class SolverLoop:
                         state="candidate",
                     )
                     continue
-                sub_res = await self._throttled_submit_answer(challenge.challenge_id, fl)
-                new_acc_v = _is_new_flag_accepted(sub_res)
+                cur_gen_c = int(state.instance_generation) if int(state.instance_generation or 0) > 0 else None
+                gate_ok_c, _gate_reason_c = verify_exploit_claim_gate(
+                    fl,
+                    evidence_refs=obs.evidence_refs,
+                    observed_outputs=obs.observed_tool_snippets or None,
+                    current_gen=cur_gen_c,
+                    evidence_gen=cur_gen_c,
+                )
+                if not gate_ok_c:
+                    state.blackboard.add_fact(
+                        f"验证门拦截未实证候选 Flag: {fl}",
+                        evidence="mechanical_gate_missing_evidence",
+                        step=state.global_step,
+                        state="candidate",
+                    )
+                    continue
+                now_mono_c = time.monotonic()
+                if self._last_flag_submit_mono > 0.0:
+                    elapsed_c = now_mono_c - self._last_flag_submit_mono
+                    if elapsed_c < 0.5:
+                        await asyncio.sleep(0.5 - elapsed_c)
+                self._last_flag_submit_mono = time.monotonic()
+                self.broker.bind_blackboard(challenge.challenge_id, state.blackboard)
+                broker_res_c = await self.broker.submit_candidate(
+                    challenge.challenge_id,
+                    fl,
+                    evidence_refs=obs.evidence_refs,
+                    observed_outputs=obs.observed_tool_snippets or None,
+                    current_gen=cur_gen_c,
+                    evidence_gen=cur_gen_c,
+                    source="cairn_verification_gate",
+                    require_evidence=True,
+                )
+                if broker_res_c.get("error") == "mechanical_gate_missing_evidence":
+                    continue
+                acc_v = bool(broker_res_c.get("accepted", False))
+                dup_v = bool(broker_res_c.get("is_duplicate", False))
+                new_acc_v = bool(broker_res_c.get("is_new_flag_accepted", False))
+                comp_v = bool(broker_res_c.get("challenge_completed", False))
+                delta_v = float(broker_res_c.get("score_delta", 0.0) or 0.0)
+                msg_v = str(broker_res_c.get("message") or broker_res_c.get("error") or "")
                 self.logger.log_event(
                     "flag_submit",
                     challenge_id=challenge.challenge_id,
                     data={
-                        "accepted": sub_res.accepted,
-                        "is_duplicate": bool(getattr(sub_res, "is_duplicate", False)),
+                        "accepted": acc_v,
+                        "is_duplicate": dup_v,
                         "is_new_flag_accepted": new_acc_v,
-                        "completed": sub_res.challenge_completed,
-                        "score_delta": sub_res.score_delta,
+                        "completed": comp_v,
+                        "score_delta": delta_v,
                         "flag_sha256_prefix": _flag_sha256_prefix(fl),
                         "source": "cairn_verification_gate",
-                        "msg": sub_res.message[:120],
+                        "msg": msg_v[:120],
                     },
                 )
-                _record_flag_submission(
-                    state.blackboard,
-                    fl,
-                    sub_res,
-                    step=state.global_step,
-                    evidence_ref=f"platform_submit:{challenge.challenge_id}",
-                    fact_prefix="已验收 Flag",
-                )
-                if sub_res.accepted:
+                if acc_v:
                     if new_acc_v:
                         ctx.failed_flag_submits_this_slice = 0
-                    if not sub_res.challenge_completed:
+                    if not comp_v:
                         state.multi_flag_detected = True
                         self._effective_challenge_budget_caps(state, global_step_limit)
-                    if sub_res.challenge_completed:
+                    if comp_v:
                         state.solved = True
                         await self._release_instance(
                             state, reset_messages=False, on_lifecycle_event=on_lifecycle_event
@@ -7620,14 +7784,14 @@ class SolverLoop:
                             status="solved",
                             steps_executed=steps_executed_ref[0],
                             chap_epochs=state.chap_epoch,
-                            reason=sub_res.message,
+                            reason=msg_v,
                             blackboard=state.blackboard,
                         )
                 else:
                     ctx.failed_flag_submits_this_slice += 1
                     state.blackboard.rule_out(
                         f"flag_candidate:{fl}",
-                        reason=f"平台拒收答案: {sub_res.message[:120]}",
+                        reason=f"平台拒收答案: {msg_v[:120]}",
                         step=state.global_step,
                     )
 

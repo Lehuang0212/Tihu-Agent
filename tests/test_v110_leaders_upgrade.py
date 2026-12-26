@@ -996,3 +996,576 @@ def test_runtime_outbox_idempotency_watchdog_and_skills_lock(tmp_path: Path) -> 
     assert "TIHU_ENABLE_SUPERVISOR" in text
     assert "TIHU_API_KEY_POOL" in text
     assert "TIHU_WATCHDOG_HEARTBEAT_FILE" in text
+
+
+# ---------------------------------------------------------------------------
+# 14. H-06: agent_social canonical alias & experience category isolation
+# ---------------------------------------------------------------------------
+def test_h06_agent_social_alias_and_experience_isolation(tmp_path: Path) -> None:
+    assert docs_index._resolve_known_category_group("agent_social") == "agent_social"
+    assert docs_index._resolve_known_category_group("agent") == "agent_social"
+    assert docs_index.is_doc_compatible_with_category("kb/web_patterns.md", "agent_social") is False
+    assert docs_index.is_doc_compatible_with_category("exp:agent_social:c1", "binary_reverse") is False
+    assert docs_index.is_doc_compatible_with_category("exp:agent_social:c1", "web") is False
+    assert docs_index.is_doc_compatible_with_category("exp:agent_social:c1", "agent_social") is True
+
+    evo_dir = tmp_path / "evo_h06"
+    evo_dir.mkdir(parents=True, exist_ok=True)
+    cards = [
+        {
+            "card_id": "card_web_1",
+            "challenge_id": "chal-web-1",
+            "domain": "web",
+            "solved": True,
+            "target_signatures": ["sharedtoken", "http"],
+            "effective_tactics": ["sharedtoken web route audit"],
+            "dead_ends": ["sharedtoken static file"],
+        },
+        {
+            "card_id": "card_bin_1",
+            "challenge_id": "chal-bin-1",
+            "domain": "binary_reverse",
+            "solved": True,
+            "target_signatures": ["sharedtoken", "elf"],
+            "effective_tactics": ["sharedtoken elf section inspect"],
+            "dead_ends": ["sharedtoken stripped symbol"],
+        },
+        {
+            "card_id": "card_as_1",
+            "challenge_id": "chal-as-1",
+            "domain": "agent_social",
+            "solved": True,
+            "target_signatures": ["sharedtoken", "session"],
+            "effective_tactics": ["sharedtoken agent_prober protocol check"],
+            "dead_ends": ["sharedtoken empty prompt"],
+        },
+    ]
+    (evo_dir / "experiences.jsonl").write_text(
+        "\n".join(json.dumps(c, ensure_ascii=False) for c in cards) + "\n",
+        encoding="utf-8",
+    )
+
+    # E04: binary_reverse excludes agent_social experience card
+    hits_bin = docs_index.search_docs(
+        "sharedtoken",
+        mode="experience",
+        category="binary_reverse",
+        evolution_db_dir=evo_dir,
+        limit=5,
+    )
+    assert all("chal-as-1" not in h.doc_id for h in hits_bin)
+    assert any("chal-bin-1" in h.doc_id for h in hits_bin)
+
+    # T7: web excludes agent_social experience card
+    hits_web = docs_index.search_docs(
+        "sharedtoken",
+        mode="experience",
+        category="web",
+        evolution_db_dir=evo_dir,
+        limit=5,
+    )
+    assert all("chal-as-1" not in h.doc_id for h in hits_web)
+    assert any("chal-web-1" in h.doc_id for h in hits_web)
+
+    # T9: agent_social returns ONLY agent_social experience card (same as alias 'agent')
+    hits_as = docs_index.search_docs(
+        "sharedtoken",
+        mode="experience",
+        category="agent_social",
+        evolution_db_dir=evo_dir,
+        limit=5,
+    )
+    assert len(hits_as) == 1
+    assert "chal-as-1" in hits_as[0].doc_id
+
+    hits_agent = docs_index.search_docs(
+        "sharedtoken",
+        mode="experience",
+        category="agent",
+        evolution_db_dir=evo_dir,
+        limit=5,
+    )
+    assert len(hits_agent) == 1
+    assert "chal-as-1" in hits_agent[0].doc_id
+
+
+# ---------------------------------------------------------------------------
+# 15. H-07: Full CVE exact intersection (no bare cve/year OR bleed)
+# ---------------------------------------------------------------------------
+def test_h07_exact_full_cve_intersection(tmp_path: Path) -> None:
+    db_path = tmp_path / "cve_exact.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        docs_index._create_fts5_table(conn, "kb_fts")
+        rows = [
+            (
+                "kb/cve_advisories.md",
+                "advisory",
+                "CVE-2022-2551 Craft CMS",
+                "CVE-2022-2551 advisory entry for version verification",
+                docs_index._tokens_to_fts_text("CVE-2022-2551 Craft CMS advisory entry"),
+                "L1-L20",
+                1,
+                0,
+                "v1.1.0",
+                0,
+            ),
+            (
+                "kb/cve_advisories.md",
+                "advisory",
+                "CVE-2020-25213 File Manager",
+                "CVE-2020-25213 advisory entry for plugin verification",
+                docs_index._tokens_to_fts_text("CVE-2020-25213 File Manager advisory entry"),
+                "L21-L40",
+                1,
+                0,
+                "v1.1.0",
+                0,
+            ),
+            (
+                "kb/cve_advisories.md",
+                "advisory",
+                "CVE-2023-99999 Other Component",
+                "CVE-2023-99999 unrelated CVE entry",
+                docs_index._tokens_to_fts_text("CVE-2023-99999 unrelated CVE entry"),
+                "L41-L60",
+                1,
+                0,
+                "v1.1.0",
+                0,
+            ),
+        ]
+        conn.executemany(
+            "INSERT INTO kb_fts (doc_id, category_mode, title, content, search_tokens, span, "
+            "source_priority, is_community, revision, is_intro) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    empty_root = tmp_path / "empty_proj"
+    empty_root.mkdir()
+
+    # Non-existent CVE must return 0 hits in both mode='all' and mode='advisory' strict=False
+    assert (
+        docs_index.search_docs(
+            "CVE-2099-98765",
+            mode="all",
+            prebuilt_db_path=db_path,
+            project_root=empty_root,
+            kb_dir=empty_root,
+            strict_advisory_gate=False,
+        )
+        == []
+    )
+    assert (
+        docs_index.search_docs(
+            "CVE-2099-98765",
+            mode="advisory",
+            prebuilt_db_path=db_path,
+            project_root=empty_root,
+            kb_dir=empty_root,
+            strict_advisory_gate=False,
+        )
+        == []
+    )
+
+    # Real CVEs still return Top-1 exact match (case-insensitive)
+    h1 = docs_index.search_docs(
+        "cve-2022-2551",
+        mode="advisory",
+        prebuilt_db_path=db_path,
+        project_root=empty_root,
+        kb_dir=empty_root,
+        strict_advisory_gate=False,
+    )
+    assert len(h1) == 1
+    assert "CVE-2022-2551" in h1[0].snippet
+
+    h2 = docs_index.search_docs(
+        "CVE-2020-25213",
+        mode="all",
+        prebuilt_db_path=db_path,
+        project_root=empty_root,
+        kb_dir=empty_root,
+        strict_advisory_gate=False,
+    )
+    assert len(h2) == 1
+    assert "CVE-2020-25213" in h2[0].snippet
+
+
+# ---------------------------------------------------------------------------
+# 16. H-05 + H-02: Tightened mechanical gate & InternalTypedBroker prod wiring
+# ---------------------------------------------------------------------------
+async def test_h05_tightened_gate_and_h02_broker_production_wiring(tmp_path: Path) -> None:
+    # 1) Arbitrary non-empty strings & forbidden refs are rejected
+    for bad_ref in (
+        "ok",
+        "anything-nonempty",
+        "search_docs:kb/web.md#L1-L10",
+        "update_blackboard:F1",
+        "submit_flag:c1",
+        "step:4:tool_observed",
+        "tool_output:search_docs",
+    ):
+        ok, reason = verify_exploit_claim_gate("flag{test_999}", evidence_refs=[bad_ref])
+        assert ok is False, f"Expected reject for {bad_ref}"
+        assert reason == "mechanical_gate_missing_evidence"
+
+    # 2) Stale generation or missing gen match when current_gen is given is rejected
+    ok_stale, reason_stale = verify_exploit_claim_gate(
+        "flag{gen_test}",
+        evidence_refs=["http_client:resp1:gen=1"],
+        current_gen=2,
+    )
+    assert ok_stale is False
+    assert reason_stale == "mechanical_gate_missing_evidence"
+
+    ok_untagged, _ = verify_exploit_claim_gate(
+        "flag{gen_test}",
+        evidence_refs=["http_client:resp1"],
+        current_gen=2,
+    )
+    assert ok_untagged is False
+
+    # 3) Self-echo outputs are rejected even with structured ref
+    for echo_out in (
+        '$ echo "flag{echo_only_123}"',
+        "printf 'flag{echo_only_123}'",
+        "command: curl http://10.0.0.2/?x=flag{echo_only_123}",
+        "user: flag{echo_only_123}",
+    ):
+        ok_echo, reason_echo = verify_exploit_claim_gate(
+            "flag{echo_only_123}",
+            evidence_refs=["bash_exec:cmd1:gen=2"],
+            observed_outputs=[echo_out],
+            current_gen=2,
+        )
+        assert ok_echo is False, f"Expected self-echo reject for {echo_out}"
+        assert reason_echo == "mechanical_gate_missing_evidence"
+
+    # 4) Valid structured ref + current_gen + genuine target output passes
+    ok_real, reason_real = verify_exploit_claim_gate(
+        "flag{real_target_42}",
+        evidence_refs=["http_client:resp1:gen=2"],
+        observed_outputs=["HTTP/1.1 200 OK\nContent-Type: text/plain\n\nflag{real_target_42}"],
+        current_gen=2,
+    )
+    assert ok_real is True
+    assert reason_real == "ok"
+
+    # 5) InternalTypedBroker enforces tightened gate (0 adapter calls on bad refs/stale gen/self-echo)
+    submitted: list[str] = []
+
+    class _SpyAdapter:
+        async def submit_answer(self, challenge_id: str, answer: str) -> Any:
+            submitted.append(answer)
+            return SimpleNamespace(
+                accepted=True,
+                is_new_flag_accepted=True,
+                is_duplicate=False,
+                challenge_completed=False,
+                score_delta=100.0,
+                message="accepted",
+            )
+
+    broker = InternalTypedBroker(_SpyAdapter())
+    bb = Blackboard(challenge_id="c-h05")
+    bb.instance_generation = 2
+    broker.bind_blackboard("c-h05", bb)
+
+    for kwargs in (
+        {"evidence_ref": "ok"},
+        {"evidence_ref": "anything-nonempty"},
+        {"evidence_ref": "search_docs:kb/a.md"},
+        {"evidence_ref": "step:2:tool_observed"},
+        {"evidence_ref": "http_client:r1:gen=1"},
+        {"evidence_ref": "http_client:r1:gen=2", "observed_outputs": ["echo flag{bad}"]},
+    ):
+        r = await broker.submit_candidate("c-h05", "flag{bad}", **kwargs)
+        assert r["accepted"] is False
+        assert r["error"] == "mechanical_gate_missing_evidence"
+    assert submitted == []
+
+    r_ok = await broker.submit_candidate(
+        "c-h05",
+        "flag{good_gen2}",
+        evidence_ref="http_client:r2:gen=2",
+        observed_outputs=["HTTP/1.1 200 OK\nflag{good_gen2}"],
+    )
+    assert r_ok["accepted"] is True
+    assert submitted == ["flag{good_gen2}"]
+
+    # 6) SolverLoop wires InternalTypedBroker into _ctx, BashTool, PythonTool & IntentWorker
+    router, llm_cfg = _make_router(lambda req: _chat_completion_response("ok"))
+    bash_t = BashTool()
+    py_t = PythonTool()
+    settings = Settings(llm=llm_cfg, budget=BudgetConfig())
+    logger = TraceLogger(tmp_path / "logs_h02")
+    loop = SolverLoop(
+        settings=settings,
+        adapter=_SpyAdapter(),
+        llm_router=router,
+        tools=[bash_t, py_t],
+        budget=BudgetTracker(max_cost_usd=5.0, max_steps=50),
+        evolution=EvolutionMemory(tmp_path / "evo_h02"),
+        checkpoints=CheckpointManager(tmp_path / "ckpt_h02"),
+        logger=logger,
+    )
+    try:
+        assert isinstance(loop.broker, InternalTypedBroker)
+        assert loop._ctx.broker is loop.broker
+        assert bash_t._broker is loop.broker
+        assert py_t._broker is loop.broker
+        assert loop.intent_worker._broker is loop.broker
+    finally:
+        await router.aclose()
+
+
+# ---------------------------------------------------------------------------
+# 17. H-01: Public bash_exec / python_exec background=True -> proc://job_<id>
+# ---------------------------------------------------------------------------
+async def test_h01_public_tools_background_proc_uri_e2e(tmp_path: Path) -> None:
+    from tihu_agent.tools.base import SHARED_ASYNC_JOB_REGISTRY
+
+    scope = "chal-h01-bg::gen=1"
+    py_tool = PythonTool(default_cwd=tmp_path)
+    bash_tool = BashTool(default_cwd=tmp_path)
+    py_tool.bind_peer_blocked_ips_getter(lambda: {"10.99.99.99"})
+
+    try:
+        with scoped_tool_context(scope):
+            # R-1 cross-slot guard still applies before spawning background job
+            blocked_bg = await py_tool.execute(
+                code='print("10.99.99.99")',
+                background=True,
+                log_dir=tmp_path,
+            )
+            assert blocked_bg.ok is False
+            assert blocked_bg.error == "cross_challenge_ip_blocked"
+
+            # python_exec background=True
+            res_py = await py_tool.execute(
+                code='print("bg_python_done_h01")',
+                background=True,
+                timeout_sec=15.0,
+                log_dir=tmp_path,
+            )
+            assert res_py.ok is True
+            info_py = json.loads(res_py.summary)
+            assert info_py["job_id"].startswith("job_")
+            assert info_py["proc_uri"] == f"proc://{info_py['job_id']}"
+            assert info_py["status"] == "running"
+
+            # bash_exec background=True using sys.executable for cross-platform determinism
+            res_sh = await bash_tool.execute(
+                command=f'"{sys.executable}" -c "print(\'bg_bash_done_h01\')"',
+                background=True,
+                timeout_sec=15.0,
+                log_dir=tmp_path,
+            )
+            assert res_sh.ok is True
+            info_sh = json.loads(res_sh.summary)
+            assert info_sh["proc_uri"] == f"proc://{info_sh['job_id']}"
+
+            # Wait for both short background jobs to complete
+            for _ in range(80):
+                j1 = SHARED_ASYNC_JOB_REGISTRY.get_job(info_py["proc_uri"])
+                j2 = SHARED_ASYNC_JOB_REGISTRY.get_job(info_sh["proc_uri"])
+                if j1 and j2 and j1.status != "running" and j2.status != "running":
+                    break
+                await asyncio.sleep(0.05)
+
+            digests = SHARED_ASYNC_JOB_REGISTRY.pop_completed_digests(scope)
+            assert len(digests) >= 2
+            by_uri = {d["proc_uri"]: d for d in digests}
+            for uri, marker in (
+                (info_py["proc_uri"], "bg_python_done_h01"),
+                (info_sh["proc_uri"], "bg_bash_done_h01"),
+            ):
+                assert uri in by_uri
+                d = by_uri[uri]
+                for key in ("job_id", "proc_uri", "status", "exit_code", "tail_digest", "log_path"):
+                    assert key in d
+                assert d["status"] == "completed"
+                assert d["exit_code"] == 0
+                assert marker in d["tail_digest"]
+
+            # Long-running job killed cleanly by cleanup_scope
+            res_long = await py_tool.execute(
+                code="import time; time.sleep(30)",
+                background=True,
+                timeout_sec=30.0,
+                log_dir=tmp_path,
+            )
+            assert res_long.ok is True
+            killed = await SHARED_ASYNC_JOB_REGISTRY.cleanup_scope(scope)
+            assert killed >= 1
+    finally:
+        await SHARED_ASYNC_JOB_REGISTRY.cleanup_scope(scope)
+
+
+# ---------------------------------------------------------------------------
+# 18. H-03: Observer reads unexplored_surfaces & clean 3-field deadends
+# ---------------------------------------------------------------------------
+async def test_h03_observer_unexplored_surfaces_and_clean_deadends(tmp_path: Path) -> None:
+    captured_msgs: list[list[dict[str, Any]]] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        captured_msgs.append(body["messages"])
+        return _chat_completion_response(json.dumps({"hypotheses": ["Try /unexplored/rpc"]}))
+
+    router, llm_cfg = _make_router(_handler)
+    loop, _tracker, _logger = _make_solver_loop(tmp_path, router, llm_cfg)
+    try:
+        chal = _make_challenge(challenge_id="chal-h03")
+        bb = Blackboard(challenge_id="chal-h03")
+        bb.add_unexplored_surface("/unexplored/rpc")
+        bb.add_unexplored_surface("/dead/login")
+        bb.add_unexplored_surface("/probed/api")
+        bb.rule_out(
+            "/dead/login",
+            tried="POST /dead/login default creds",
+            observed="HTTP 403 locked",
+            excluded="/dead/login",
+            step=2,
+        )
+        bb.upsert_target(
+            "route:/probed/api",
+            surface_type="http_route",
+            target="/probed/api",
+            status="probing",
+            step=3,
+        )
+        # Explored/ruled-out items must be removed from unexplored_surfaces
+        assert "/dead/login" not in bb.unexplored_surfaces
+        assert "/probed/api" not in bb.unexplored_surfaces
+        assert "/unexplored/rpc" in bb.unexplored_surfaces
+
+        state = ChallengeCheckpoint(challenge_id="chal-h03", blackboard=bb)
+        await loop.run_adversarial_observer(
+            challenge=chal,
+            state=state,
+            scope_key="chal-h03",
+        )
+        assert len(captured_msgs) == 1
+        user_prompt = captured_msgs[0][1]["content"]
+        assert "RuledOutEntry(" not in user_prompt
+        assert "tried=POST /dead/login default creds | observed=HTTP 403 locked | excluded=/dead/login" in user_prompt
+        assert "/unexplored/rpc" in user_prompt
+        assert "/probed/api" not in user_prompt.split("### 未探索攻击面", 1)[1]
+    finally:
+        await router.aclose()
+
+
+# ---------------------------------------------------------------------------
+# 19. H-04 + H-110-03: 3-field deadends passthrough, CHAP real observed & SIGTERM 143
+# ---------------------------------------------------------------------------
+async def test_h04_deadends_passthrough_chap_observed_and_h110_03_supervisor(tmp_path: Path) -> None:
+    from tihu_agent.core.handoff import ChapHandoffManager
+    from tihu_agent.core.solver_loop import UpdateBlackboardTool, _SolverRuntimeContext, _scoped_solver_ctx
+    from tihu_agent.workers.subagent import SubmitObservationTool, _ACTIVE_OBS_BUF, _ObservationBuffer
+
+    # 1) UpdateBlackboardTool optional 3-field rule_out
+    bb = Blackboard(challenge_id="chal-h04")
+    ctx = _SolverRuntimeContext(adapter=SimpleNamespace(), challenge_id="chal-h04", blackboard=bb, current_step=4)
+    ub_tool = UpdateBlackboardTool(ctx)
+    with _scoped_solver_ctx(ctx):
+        res_ub = await ub_tool.execute(
+            entry_type="rule_out",
+            content="/api/v1/login",
+            tried="POST /api/v1/login sql payload",
+            observed="HTTP 400 WAF blocked",
+            excluded="raw SQLi on /api/v1/login",
+        )
+        assert res_ub.ok is True
+    assert bb.ruled_out[-1].tried == "POST /api/v1/login sql payload"
+    assert bb.ruled_out[-1].observed == "HTTP 400 WAF blocked"
+    assert bb.ruled_out[-1].excluded == "raw SQLi on /api/v1/login"
+
+    # 2) SubmitObservationTool optional 3-field ruled_out_paths
+    obs_buf = _ObservationBuffer()
+    tok = _ACTIVE_OBS_BUF.set(obs_buf)
+    try:
+        so_tool = SubmitObservationTool()
+        res_so = await so_tool.execute(
+            summary="Probed upload endpoint",
+            ruled_out_paths=[
+                {
+                    "item": "/upload",
+                    "tried": "PUT /upload webshell",
+                    "observed": "405 Method Not Allowed",
+                    "excluded": "PUT upload method",
+                }
+            ],
+        )
+        assert res_so.ok is True
+        assert obs_buf.ruled_out_paths[0]["tried"] == "PUT /upload webshell"
+        assert obs_buf.ruled_out_paths[0]["observed"] == "405 Method Not Allowed"
+        assert obs_buf.ruled_out_paths[0]["excluded"] == "PUT upload method"
+    finally:
+        _ACTIVE_OBS_BUF.reset(tok)
+
+    # 3) CHAP handoff preserves real observed instead of overwriting with fixed placeholder
+    class _FakeChapRouter:
+        supports_distillation = True
+        settings = Settings()
+
+        async def summarize_chap_handoff(self, **kwargs: Any) -> tuple[dict[str, Any], Any, str]:
+            usage = SimpleNamespace(
+                receipts=[],
+                prompt_tokens=10,
+                cached_tokens=0,
+                completion_tokens=10,
+                usage_known=True,
+                cache_known=False,
+            )
+            return (
+                {
+                    "summary_text": "Epoch 1 summary",
+                    "new_facts": [],
+                    "dead_ends": [
+                        {
+                            "tried": "GET /debug/pprof",
+                            "observed": "404 Not Found from nginx",
+                            "excluded": "exposed pprof endpoint",
+                        },
+                        "POST /xmlrpc: 403 Forbidden by reverse proxy",
+                    ],
+                    "next_priorities": ["Check /metrics"],
+                },
+                usage,
+                "fast-test",
+            )
+
+    mgr = ChapHandoffManager()
+    bb_chap = Blackboard(challenge_id="chal-chap")
+    await mgr.create_handoff(
+        epoch=1,
+        reason="step_threshold",
+        blackboard=bb_chap,
+        recent_messages=[
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": "u"},
+            {"role": "tool", "content": "404 Not Found"},
+        ],
+        current_step=10,
+        llm_router=_FakeChapRouter(),
+    )
+    by_item = {r.item: r for r in bb_chap.ruled_out}
+    assert "GET /debug/pprof" in by_item
+    assert by_item["GET /debug/pprof"].observed == "404 Not Found from nginx"
+    assert by_item["GET /debug/pprof"].excluded == "exposed pprof endpoint"
+    assert "Ruled out in CHAP epoch" not in by_item["GET /debug/pprof"].observed
+    assert "POST /xmlrpc" in by_item
+    assert by_item["POST /xmlrpc"].observed == "403 Forbidden by reverse proxy"
+
+    # 4) H-110-03: entrypoint_supervisor.sh exits STOP_SIGNAL_CODE (143) when STOP_REQUESTED=1 and rc==0
+    sup_path = Path(__file__).resolve().parents[1] / "scripts" / "entrypoint_supervisor.sh"
+    raw = sup_path.read_bytes()
+    assert b"\r" not in raw
+    text = raw.decode("utf-8")
+    assert 'if [ "${rc}" -eq 0 ] && [ "${STOP_SIGNAL_CODE}" -ne 0 ]; then' in text
+    assert 'exit "${STOP_SIGNAL_CODE}"' in text

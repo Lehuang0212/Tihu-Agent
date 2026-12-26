@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -18,12 +19,50 @@ if TYPE_CHECKING:
     from tihu_agent.utils.logger import TraceLogger
 
 
+_CHAP_3FIELD_RE = re.compile(
+    r"(?i)tried\s*=\s*(?P<tried>[^|]+?)\s*\|\s*observed\s*=\s*(?P<observed>[^|]+?)(?:\s*\|\s*excluded\s*=\s*(?P<excluded>.+))?$"
+)
+
+
+def _parse_chap_dead_end(raw: Any, *, epoch: int) -> tuple[str, str, str, str]:
+    """Parse CHAP dead_end (dict or string) into (item, tried, observed, excluded) preserving real observed."""
+    fallback_obs = f"Ruled out in CHAP epoch {epoch}"
+    if isinstance(raw, dict):
+        item = str(raw.get("item") or raw.get("tried") or raw.get("excluded") or "").strip()[:300]
+        tried = str(raw.get("tried") or item).strip()[:300]
+        observed = str(raw.get("observed") or raw.get("reason") or "").strip()[:300]
+        excluded = str(raw.get("excluded") or item).strip()[:300]
+        return item, tried, (observed or fallback_obs), excluded
+
+    text = str(raw or "").strip()[:300]
+    if not text:
+        return "", "", "", ""
+
+    m3 = _CHAP_3FIELD_RE.match(text)
+    if m3:
+        tried = (m3.group("tried") or "").strip()[:300]
+        observed = (m3.group("observed") or "").strip()[:300]
+        excluded = (m3.group("excluded") or tried).strip()[:300]
+        item = tried or excluded
+        return item, tried, (observed or fallback_obs), excluded
+
+    for sep in (" -> ", " — ", " => ", " | ", ": "):
+        if sep in text:
+            left, right = text.split(sep, 1)
+            left_s = left.strip()[:300]
+            right_s = right.strip()[:300]
+            if left_s and right_s:
+                return left_s, left_s, right_s, left_s
+
+    return text, text, fallback_obs, text
+
+
 class ChapCompactionPayload(BaseModel):
     """Strict schema for CHAP compaction JSON returned by LLMRouter."""
 
     summary_text: str = ""
     new_facts: list[str] = Field(default_factory=list)
-    dead_ends: list[str] = Field(default_factory=list)
+    dead_ends: list[Any] = Field(default_factory=list)
     next_priorities: list[str] = Field(default_factory=list)
 
 
@@ -134,6 +173,7 @@ class ChapHandoffManager:
             )
 
         new_facts: list[str] = []
+        dead_ends_raw: list[Any] = []
         dead_ends: list[str] = []
         next_priorities: list[str] = []
 
@@ -218,7 +258,9 @@ class ChapHandoffManager:
                     validated = ChapCompactionPayload.model_validate(compacted)
                     summary_text = validated.summary_text.strip()[:1200]
                     new_facts.extend(s.strip()[:300] for s in validated.new_facts[:10] if s.strip())
-                    dead_ends.extend(s.strip()[:300] for s in validated.dead_ends[:10] if s.strip())
+                    for raw_dead in validated.dead_ends[:10]:
+                        if isinstance(raw_dead, dict) or str(raw_dead or "").strip():
+                            dead_ends_raw.append(raw_dead)
                     if validated.next_priorities:
                         next_priorities = [
                             s.strip()[:300] for s in validated.next_priorities[:5] if s.strip()
@@ -235,8 +277,23 @@ class ChapHandoffManager:
                 state="candidate",
                 confidence=0.5,
             )
-        for dead in dead_ends:
-            blackboard.rule_out(dead, reason=f"Ruled out in CHAP epoch {epoch}", step=current_step)
+        for raw_dead in dead_ends_raw:
+            item, tried, observed, excluded = _parse_chap_dead_end(raw_dead, epoch=epoch)
+            if not item:
+                continue
+            dead_ends.append(
+                f"tried={tried} | observed={observed} | excluded={excluded}"
+                if observed and observed != f"Ruled out in CHAP epoch {epoch}"
+                else item
+            )
+            blackboard.rule_out(
+                item,
+                reason=observed,
+                step=current_step,
+                tried=tried,
+                observed=observed,
+                excluded=excluded,
+            )
 
         if not summary_text:
             active_hyps = [h.statement for h in blackboard.active_hypotheses if h.status == "active"][:3]

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Sequence
 
 from tihu_agent.core.blackboard import Blackboard
 from tihu_agent.core.intent_lease import IntentLease, IntentLeaseManager, LeaseState
@@ -13,6 +13,193 @@ from tihu_agent.core.intent_lease import IntentLease, IntentLeaseManager, LeaseS
 _SECRET_LEAK_RE = re.compile(
     r"(?i)(?:bearer\s+[A-Za-z0-9._\-]{8,}|(?:benchmark_token|auth_token|api_key|secret)\s*[:=]\s*[^\s,;\"']+)"
 )
+
+_FORBIDDEN_EVIDENCE_SCHEMES: frozenset[str] = frozenset(
+    {
+        "search_docs",
+        "update_blackboard",
+        "submit_flag",
+        "step",
+        "read_context",
+        "query_ledger",
+        "advisor",
+        "supervisor",
+        "chap",
+        "handoff",
+        "llm",
+        "prompt",
+        "guess",
+        "manual",
+    }
+)
+_ALLOWED_EVIDENCE_SCHEMES: frozenset[str] = frozenset(
+    {
+        "log",
+        "resp",
+        "response",
+        "http",
+        "https",
+        "tool",
+        "tool_output",
+        "cmd",
+        "file",
+        "artifact",
+        "bash",
+        "bash_exec",
+        "python",
+        "python_exec",
+        "http_client",
+        "batch_probe",
+        "binary_inspect",
+        "agent_prober",
+        "platform_submit",
+        "stdout",
+        "stderr",
+        "proc",
+    }
+)
+_REF_GEN_RE = re.compile(r"(?:^|[:/;\s|,])gen=(\d+)\b", re.IGNORECASE)
+_SELF_ECHO_PREFIX_RE = re.compile(
+    r"(?i)(?:^|\s|[$>#;`|&])(?:echo|printf|print\s*\(|cat\s*<<|python[23]?\s+-c|bash\s+-c|sh\s+-c|"
+    r"(?:curl|wget)\b[^\n]*[?&][^=\s]+=)[^\n]*$"
+)
+_SELF_ECHO_LINE_START_RE = re.compile(
+    r"(?i)^\s*(?:\$\s+|\+\s+|>\s+|(?:cmd|command|input|user|prompt|args?|payload|request|query|stdin)\s*[:=])"
+)
+_SELF_ECHO_EXAMPLE_RE = re.compile(
+    r"(?i)(?:example|placeholder|template|dummy|sample|format|e\.g\.|示例|占位|格式)\s*[:=]?\s*$"
+)
+_NOISE_TOOL_OUTPUT_RE = re.compile(
+    r"(?i)(?:^|\b)(?:search_docs|update_blackboard|submit_flag)\b"
+)
+
+
+def parse_evidence_ref_generation(ref: str) -> int | None:
+    """Extract an explicit `gen=<N>` marker from an evidence reference if present."""
+    m = _REF_GEN_RE.search(str(ref or ""))
+    if not m:
+        return None
+    try:
+        val = int(m.group(1))
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+def is_valid_structured_evidence_ref(
+    ref: str,
+    *,
+    current_gen: int | None = None,
+    evidence_gen: int | None = None,
+) -> bool:
+    """Validate that an evidence reference has a real structured target/tool/log provenance."""
+    raw = str(ref or "").strip()
+    if len(raw) < 4 or ":" not in raw:
+        return False
+    low = raw.lower()
+    scheme, _, rest = low.partition(":")
+    scheme = scheme.strip()
+    if not scheme or scheme in _FORBIDDEN_EVIDENCE_SCHEMES:
+        return False
+    if scheme not in _ALLOWED_EVIDENCE_SCHEMES:
+        return False
+    payload = rest[2:].strip() if rest.startswith("//") else rest.strip()
+    if not payload:
+        return False
+    # Reject inner references pointing at forbidden pseudo-tools (e.g. tool_output:search_docs)
+    payload_head = re.split(r"[:/\s#?]", payload, maxsplit=1)[0]
+    if payload_head in _FORBIDDEN_EVIDENCE_SCHEMES:
+        return False
+
+    eff_curr_gen = int(current_gen) if (current_gen is not None and int(current_gen) > 0) else None
+    eff_ev_gen = int(evidence_gen) if (evidence_gen is not None and int(evidence_gen) > 0) else None
+    ref_gen = parse_evidence_ref_generation(raw)
+    if eff_curr_gen is not None:
+        if ref_gen is not None:
+            if ref_gen != eff_curr_gen:
+                return False
+        elif eff_ev_gen is not None:
+            if eff_ev_gen != eff_curr_gen:
+                return False
+        else:
+            # Explicit current_gen check requires explicit generation provenance
+            return False
+    return True
+
+
+def _has_genuine_target_observation(text: str, candidate: str) -> bool:
+    """Return True iff `candidate` appears in `text` outside self-echo/command/input/docs noise."""
+    raw = str(text or "")
+    cand = str(candidate or "").strip()
+    if not raw or not cand or cand not in raw:
+        return False
+    for match in re.finditer(re.escape(cand), raw):
+        start = match.start()
+        line_start = raw.rfind("\n", 0, start) + 1
+        line_end = raw.find("\n", match.end())
+        if line_end == -1:
+            line_end = len(raw)
+        line_before = raw[line_start:start]
+        full_line = raw[line_start:line_end]
+        if _SELF_ECHO_LINE_START_RE.search(line_before):
+            continue
+        if _SELF_ECHO_PREFIX_RE.search(line_before):
+            continue
+        if _SELF_ECHO_EXAMPLE_RE.search(line_before[-64:]):
+            continue
+        if _NOISE_TOOL_OUTPUT_RE.search(full_line[:48]):
+            continue
+        return True
+    return False
+
+
+def verify_exploit_claim_gate(
+    candidate: str,
+    *,
+    evidence_refs: Sequence[str] | None = None,
+    observed_outputs: Sequence[str] | None = None,
+    current_gen: int | None = None,
+    evidence_gen: int | None = None,
+) -> tuple[bool, str]:
+    """Mechanical 'No exploit, no report' verification gate (M6 / H-05).
+
+    Requires:
+    1. At least one structured, non-forbidden `evidence_ref` (rejecting arbitrary strings like
+       "ok", `search_docs`, `update_blackboard`, `submit_flag`, or placeholder `step:*`),
+       matching `current_gen` when provided.
+    2. When `observed_outputs` are provided, `candidate` must appear as a genuine target
+       observation (not solely inside echo/command/input/example self-echo lines).
+    """
+    cand = str(candidate or "").strip()
+    if not cand:
+        return False, "mechanical_gate_missing_evidence"
+
+    refs = [str(r or "").strip() for r in (evidence_refs or ()) if str(r or "").strip()]
+    if not refs:
+        return False, "mechanical_gate_missing_evidence"
+
+    eff_curr_gen = int(current_gen) if (current_gen is not None and int(current_gen) > 0) else None
+    eff_ev_gen = int(evidence_gen) if (evidence_gen is not None and int(evidence_gen) > 0) else None
+    if eff_curr_gen is not None and eff_ev_gen is not None and eff_ev_gen != eff_curr_gen:
+        return False, "mechanical_gate_missing_evidence"
+
+    valid_ref_found = any(
+        is_valid_structured_evidence_ref(
+            ref,
+            current_gen=eff_curr_gen,
+            evidence_gen=eff_ev_gen,
+        )
+        for ref in refs
+    )
+    if not valid_ref_found:
+        return False, "mechanical_gate_missing_evidence"
+
+    non_empty_outputs = [str(o) for o in (observed_outputs or ()) if str(o or "").strip()]
+    if non_empty_outputs:
+        if not any(_has_genuine_target_observation(out, cand) for out in non_empty_outputs):
+            return False, "mechanical_gate_missing_evidence"
+
+    return True, "ok"
 
 
 def _sanitize_message(text: str) -> str:
@@ -178,6 +365,10 @@ class InternalTypedBroker:
         candidate: str,
         *,
         evidence_ref: str = "",
+        evidence_refs: Sequence[str] | None = None,
+        observed_outputs: Sequence[str] | None = None,
+        current_gen: int | None = None,
+        evidence_gen: int | None = None,
         source: str = "broker",
         require_evidence: bool = True,
     ) -> dict[str, Any]:
@@ -185,16 +376,38 @@ class InternalTypedBroker:
         cid = str(challenge_id or "").strip()
         cand = str(candidate or "").strip()
         ev_ref = str(evidence_ref or "").strip()
+        all_refs = [
+            str(r).strip()
+            for r in ([ev_ref] if ev_ref else []) + list(evidence_refs or ())
+            if str(r or "").strip()
+        ]
+        bb = self._blackboards.get(cid)
 
-        if require_evidence and not ev_ref:
-            return {
-                "ok": False,
-                "accepted": False,
-                "is_new_flag_accepted": False,
-                "is_duplicate": False,
-                "error": "mechanical_gate_missing_evidence",
-                "source": source,
-            }
+        if require_evidence:
+            eff_curr_gen: int | None = (
+                int(current_gen) if (current_gen is not None and int(current_gen) > 0) else None
+            )
+            if eff_curr_gen is None and bb is not None and int(bb.instance_generation or 0) > 0:
+                if evidence_gen is not None or any(
+                    parse_evidence_ref_generation(r) is not None for r in all_refs
+                ):
+                    eff_curr_gen = int(bb.instance_generation)
+            gate_ok, gate_reason = verify_exploit_claim_gate(
+                cand,
+                evidence_refs=all_refs,
+                observed_outputs=observed_outputs,
+                current_gen=eff_curr_gen,
+                evidence_gen=evidence_gen,
+            )
+            if not gate_ok:
+                return {
+                    "ok": False,
+                    "accepted": False,
+                    "is_new_flag_accepted": False,
+                    "is_duplicate": False,
+                    "error": gate_reason,
+                    "source": source,
+                }
 
         if not cid or not cand:
             return {
@@ -206,7 +419,6 @@ class InternalTypedBroker:
                 "source": source,
             }
 
-        bb = self._blackboards.get(cid)
         if bb is not None:
             if cand in bb.discovered_flags or cand in bb.duplicate_flags:
                 return {
@@ -238,17 +450,20 @@ class InternalTypedBroker:
         accepted = bool(getattr(res, "accepted", False))
         is_new = bool(getattr(res, "is_new_flag_accepted", accepted))
         is_dup = bool(getattr(res, "is_duplicate", False))
+        challenge_completed = bool(getattr(res, "challenge_completed", False))
+        score_delta = float(getattr(res, "score_delta", 0.0) or 0.0)
         flag_index = getattr(res, "flag_index", None)
         correct_count = getattr(res, "correct_flag_count", None)
         total_count = getattr(res, "total_flag_count", None)
         raw_msg = str(getattr(res, "message", "") or "")
+        primary_ev_ref = all_refs[0] if all_refs else ev_ref
 
         if bb is not None:
             if accepted or is_dup:
                 bb.record_flag_submission_result(
                     cand,
                     res,
-                    evidence_ref=ev_ref,
+                    evidence_ref=primary_ev_ref,
                 )
             else:
                 bb.add_rejected_flag(cand)
@@ -264,6 +479,8 @@ class InternalTypedBroker:
             "accepted": accepted,
             "is_new_flag_accepted": is_new,
             "is_duplicate": is_dup,
+            "challenge_completed": challenge_completed,
+            "score_delta": score_delta,
             "flag_index": int(flag_index) if flag_index is not None else None,
             "correct_flag_count": int(correct_count) if correct_count is not None else None,
             "total_flag_count": int(total_count) if total_count is not None else None,

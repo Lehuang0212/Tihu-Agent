@@ -896,6 +896,9 @@ class SubmitObservationTool(BaseTool):
                     "properties": {
                         "item": {"type": "string"},
                         "reason": {"type": "string"},
+                        "tried": {"type": "string"},
+                        "observed": {"type": "string"},
+                        "excluded": {"type": "string"},
                     },
                     "required": ["item"],
                 },
@@ -935,13 +938,18 @@ class SubmitObservationTool(BaseTool):
                     }
                 )
         for dead in kwargs.get("ruled_out_paths") or []:
-            if isinstance(dead, dict) and str(dead.get("item", "")).strip():
-                buf.ruled_out_paths.append(
-                    {
-                        "item": str(dead["item"]).strip(),
-                        "reason": str(dead.get("reason", "confirmed dead end")).strip(),
+            if isinstance(dead, dict):
+                item_s = str(dead.get("item") or dead.get("tried") or "").strip()
+                if item_s:
+                    entry: dict[str, str] = {
+                        "item": item_s,
+                        "reason": str(dead.get("reason") or dead.get("observed") or "confirmed dead end").strip(),
                     }
-                )
+                    for fk in ("tried", "observed", "excluded"):
+                        fv = str(dead.get(fk, "") or "").strip()
+                        if fv:
+                            entry[fk] = fv
+                    buf.ruled_out_paths.append(entry)
         for fl in kwargs.get("candidate_flags") or []:
             f_str = str(fl).strip()
             if f_str and f_str not in buf.candidate_flags:
@@ -1070,13 +1078,18 @@ class IntentWorker:
                     }
                 )
         for dead in parsed.get("ruled_out_paths") or []:
-            if isinstance(dead, dict) and dead.get("item"):
-                obs_buf.ruled_out_paths.append(
-                    {
-                        "item": str(dead["item"]).strip(),
-                        "reason": str(dead.get("reason", "dead end")).strip(),
+            if isinstance(dead, dict):
+                item_s = str(dead.get("item") or dead.get("tried") or "").strip()
+                if item_s:
+                    entry = {
+                        "item": item_s,
+                        "reason": str(dead.get("reason") or dead.get("observed") or "dead end").strip(),
                     }
-                )
+                    for fk in ("tried", "observed", "excluded"):
+                        fv = str(dead.get(fk, "") or "").strip()
+                        if fv:
+                            entry[fk] = fv
+                    obs_buf.ruled_out_paths.append(entry)
         for fl in parsed.get("candidate_flags") or []:
             fl_s = str(fl).strip()
             if fl_s and fl_s not in obs_buf.candidate_flags:

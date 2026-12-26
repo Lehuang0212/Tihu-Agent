@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 import hashlib
+import json
 import math
 from pathlib import Path
 import re
@@ -12,6 +13,7 @@ from typing import Any, Callable
 from tihu_agent.tools.base import (
     DEFAULT_TOOL_TIMEOUT_SEC,
     MAX_TOOL_SUMMARY_CHARS,
+    SHARED_ASYNC_JOB_REGISTRY,
     SHARED_POLL_STREAK_GUARD,
     SLEEP_POLL_LOOP_BLOCKED_SUMMARY,
     SLEEP_POLL_LOOP_ERROR,
@@ -285,6 +287,10 @@ class BashTool(BaseTool):
                 "additionalProperties": {"type": "string"},
                 "description": "Extra env vars.",
             },
+            "background": {
+                "type": "boolean",
+                "description": "Run asynchronously in background and return proc://job_<id> handle (default false).",
+            },
         },
         "required": ["command"],
         "additionalProperties": False,
@@ -304,10 +310,15 @@ class BashTool(BaseTool):
         )
         self._cwd_getter: Callable[[], Any] | None = None
         self._peer_blocked_ips_getter: Callable[[], set[str]] | None = None
+        self._broker: Any = None
         self._recent_cmds_by_scope: dict[str, deque[str]] = {}
         self._long_sleep_streak_by_scope: dict[str, int] = {}
         self._no_progress_poll_streak_by_scope: dict[str, int] = {}
         self._last_poll_output_sig_by_scope: dict[str, str] = {}
+
+    def bind_broker(self, broker: Any) -> None:
+        """Bind optional InternalTypedBroker (duck-typed; never exposes raw adapters/tokens)."""
+        self._broker = broker
 
     def _active_poll_guard(self, scope: str) -> PollStreakGuard:
         if self._explicit_poll_guard is not None:
@@ -483,6 +494,27 @@ class BashTool(BaseTool):
         block_polling, warn_polling = self._evaluate_polling(command, record_history=True)
         if block_polling:
             return build_sleep_poll_loop_blocked_result()
+
+        if bool(kwargs.get("background", False)):
+            record = await SHARED_ASYNC_JOB_REGISTRY.start_job(
+                command,
+                shell=True,
+                cwd=cwd,
+                env=env,
+                timeout_sec=timeout_sec,
+                scope=scope,
+                log_dir=log_dir,
+            )
+            payload = {
+                "job_id": record.job_id,
+                "proc_uri": record.proc_uri,
+                "status": record.status,
+            }
+            return ToolResult(
+                ok=True,
+                summary=json.dumps(payload, ensure_ascii=False),
+            )
+
         result = await run_subprocess_safe(
             command,
             shell=True,

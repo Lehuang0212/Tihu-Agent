@@ -24,6 +24,7 @@ _TOKEN_RE = re.compile(
     r"cve-\d{4}-\d+|\d+(?:\.\d+){1,3}[a-z0-9-]*|[a-zA-Z0-9_]{2,}|[\u4e00-\u9fff]{2,}"
 )
 _CVE_TOKEN_RE = re.compile(r"^cve-\d{4}-\d+$", re.IGNORECASE)
+_FULL_CVE_RE = re.compile(r"\bcve-\d{4}-\d{4,}\b", re.IGNORECASE)
 _VERSION_TOKEN_RE = re.compile(r"^\d+(?:\.\d+){1,3}[a-z0-9-]*$", re.IGNORECASE)
 _EXPERIENCE_TITLE_DOMAIN_RE = re.compile(r"^\[([^|\]]+?)\s*\|")
 _PRIORITY_SHORT_TOKENS: frozenset[str] = frozenset(
@@ -164,6 +165,7 @@ _WEB_CATEGORY_ALIASES: frozenset[str] = frozenset(
 )
 _AGENT_SOCIAL_CATEGORY_ALIASES: frozenset[str] = frozenset(
     {
+        "agent_social",
         "agent_vs_agent",
         "agent",
         "simulated_social",
@@ -794,13 +796,29 @@ def is_doc_compatible_with_category(doc_id: str, category: str) -> bool:
     return _are_category_groups_compatible(doc_group, target_group)
 
 
+def _extract_full_cves(text: str) -> set[str]:
+    """Extract normalized full CVE identifiers (CVE-YYYY-NNNN+) from text."""
+    return {m.group(0).lower() for m in _FULL_CVE_RE.finditer(str(text or ""))}
+
+
 def _build_safe_fts5_query(query: str, core_tokens: set[str], syn_tokens: set[str]) -> str:
     """Escape untrusted query strings into safe double-quoted FTS5 MATCH clauses."""
+    full_cves = _extract_full_cves(query)
+    cve_split_noise: set[str] = set()
+    if full_cves:
+        cve_split_noise.add("cve")
+        for cve in full_cves:
+            for part in cve.split("-"):
+                if part:
+                    cve_split_noise.add(part)
+
     ordered: list[str] = []
     seen: set[str] = set()
     # Preserve CVEs, version strings, and core short technical acronyms before longer/CJK terms
     sanitized_core = {
-        safe for tok in core_tokens if (safe := _sanitize_fts_term(tok))
+        safe
+        for tok in core_tokens
+        if (safe := _sanitize_fts_term(tok)) and safe not in cve_split_noise
     }
     for safe in sorted(sanitized_core, key=_fts_token_priority_key):
         if safe not in seen:
@@ -809,7 +827,9 @@ def _build_safe_fts5_query(query: str, core_tokens: set[str], syn_tokens: set[st
             if len(ordered) >= 18:
                 break
     sanitized_syn = {
-        safe for tok in syn_tokens if (safe := _sanitize_fts_term(tok))
+        safe
+        for tok in syn_tokens
+        if (safe := _sanitize_fts_term(tok)) and safe not in cve_split_noise
     }
     for safe in sorted(sanitized_syn, key=_fts_token_priority_key):
         if len(ordered) >= 24:
@@ -817,6 +837,14 @@ def _build_safe_fts5_query(query: str, core_tokens: set[str], syn_tokens: set[st
         if safe not in seen:
             seen.add(safe)
             ordered.append(f'"{safe}"')
+    if full_cves:
+        cve_terms = [f'"{c}"' for c in sorted(full_cves)]
+        cve_clause = " OR ".join(cve_terms)
+        extra_terms = [t for t in ordered if t not in set(cve_terms)]
+        if extra_terms:
+            boost_clause = " OR ".join([*cve_terms, *extra_terms[:16]])
+            return f"({cve_clause}) AND ({boost_clause})"
+        return cve_clause
     if not ordered:
         for tok in re.findall(r"[a-zA-Z0-9_]+|[\u4e00-\u9fff]+", query.lower()):
             safe = _sanitize_fts_term(tok)
@@ -1293,6 +1321,7 @@ def _query_fts5_table(
     scored_by_doc: dict[str, list[tuple[tuple[float, int, int, int], str, str, DocSearchHit]]] = {}
     excl_toks = exclude_tokens or set()
     excl_spans = exclude_doc_spans or set()
+    query_full_cves = _extract_full_cves(query)
     adv_cves, adv_products = (
         _extract_advisory_gate_tokens(verified_stack, q_tokens)
         if strict_advisory_gate
@@ -1318,6 +1347,10 @@ def _query_fts5_table(
                     if exp_dom and not is_doc_compatible_with_category(f"exp:{exp_dom}", category):
                         continue
         chunk = str(row[3] or "")
+        if query_full_cves:
+            row_full_cves = _extract_full_cves(f"{doc_id}\n{heading}\n{chunk}")
+            if not (query_full_cves & row_full_cves):
+                continue
         if strict_advisory_gate and not _passes_strict_advisory_gate(
             doc_id=doc_id,
             cat_mode=cat_mode,
@@ -1914,6 +1947,7 @@ def _query_vector_table(
 
     excl_toks = exclude_tokens or set()
     excl_spans = exclude_doc_spans or set()
+    query_full_cves = _extract_full_cves(query)
     adv_cves, adv_products = (
         _extract_advisory_gate_tokens(verified_stack, q_tokens)
         if strict_advisory_gate
@@ -1929,6 +1963,10 @@ def _query_vector_table(
         heading = str(row[4] or "")
         chunk = str(row[5] or "")
         dist = float(row[6] if row[6] is not None else 1.0)
+        if query_full_cves:
+            row_full_cves = _extract_full_cves(f"{doc_id}\n{heading}\n{chunk}")
+            if not (query_full_cves & row_full_cves):
+                continue
         if mode != "all" and cat_mode != mode:
             continue
         if excl_spans:
