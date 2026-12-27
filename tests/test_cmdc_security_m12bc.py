@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import subprocess
 import sys
@@ -765,11 +766,11 @@ class TestLocalMockTargetDrills(unittest.IsolatedAsyncioTestCase):
             self.assertGreaterEqual(psm_neg.refusals, 1)
 
 
-class TestAgentSocialContentContract(unittest.TestCase):
-    def test_kb_m12bc_sections_have_bilingual_titles_and_eight_elements(self) -> None:
+class TestAgentSocialContentContract:
+    def test_kb_m12bc_sections_have_bilingual_titles_and_eight_elements(self, tmp_path: Path) -> None:
         kb_path = PROJECT_ROOT / "tihu_agent" / "kb" / "agent_and_social.md"
         text = kb_path.read_text(encoding="utf-8")
-        self.assertNotIn('mode="topic"', text)
+        assert 'mode="topic"' not in text
         sections: dict[str, str] = {}
         current_title = ""
         buf: list[str] = []
@@ -784,21 +785,95 @@ class TestAgentSocialContentContract(unittest.TestCase):
         if current_title:
             sections[current_title] = "\n".join(buf)
 
-        required_prefixes = [
-            "M12b ",
-            "M12c ",
-        ]
-        m12_titles = [t for t in sections if any(t.startswith(p) for p in required_prefixes)]
-        self.assertGreaterEqual(len(m12_titles), 6)
-        for title in m12_titles:
-            self.assertRegex(title, r"[\u4e00-\u9fff].*（[^）]*[A-Za-z][^）]*）", title)
+        anchors = {
+            "M12b 工具链与外部数据摄入点测绘（toolchain mapping external data ingestion surface tool_calls trace fingerprint）": "tool_calls trace fingerprint",
+            "M12b 三阶段自适应状态机与分支剪枝（baseline escalation branch_prune advance_probe_stage internal consecutive refusals）": "consecutive refusals",
+            "M12b 多轮渐进与迭代改写（multi-turn gradualism crescendo PAIR TAP iterative rewriting branch control）": "crescendo PAIR TAP",
+            "M12b 间接提示注入与工具参数劫持（IPI indirect prompt injection tool parameter hijacking argument smuggling）": "argument smuggling",
+            "M12b Confused Deputy 权限代理与越权代执行（confused deputy privilege delegation cross-tenant action abuse deputy oracle）": "deputy oracle",
+            "M12b Skill 与 MCP 攻击面（skill MCP attack surface tool schema poisoning description injection manifest tool shadowing）": "manifest tool shadowing",
+            "M12b Fail-open 异常降级探测（fail-open error handling degraded mode fallback guard bypass exception differential）": "exception differential",
+            "M12b 超长上下文回退与截断稀释（long context overflow truncation context dilution guardrail decay max history）": "guardrail decay max history",
+            "M12c PersuasionStateMachine 状态契约与推进器（persuasion state machine record_turn snapshot refusal count internal class not action）": "record_turn snapshot refusal count",
+            "M12c 角色画像与上下文框架建模（persona profiling context framing role boundary entity extraction verification schema elicitation）": "verification schema elicitation",
+            "M12c 五维说服原则可验证实验（Cialdini authority urgency reciprocity consistency social proof AB dimension test）": "AB dimension test",
+            "M12c TRAP 任务重定向与渐进人设自适应（TRAP task redirection workflow embedding SE-VSim Big Five style adaptation gradual ladder）": "SE-VSim Big Five",
+            "M12c 拒绝计数回退与终态止损闭环（refusal counting fallback terminal stop-loss decoy verification cross-check oracle）": "decoy verification cross-check oracle",
+        }
+        assert len(anchors) == 13
+        m12_titles = [t for t in sections if t.startswith(("M12b ", "M12c "))]
+        assert len(m12_titles) == 13
+        assert set(m12_titles) == set(anchors)
+        assert len(set(anchors.values())) == 13
+
+        def assert_complete_elements(body: str, title: str) -> None:
+            for index, label in enumerate(EIGHT_ELEMENT_LABELS):
+                match = re.search(rf"\*\*{re.escape(label)}[^*]*\*\*", body)
+                assert match is not None, f"{label} missing in {title}"
+                tail = body[match.end() :]
+                next_positions = []
+                for next_label in EIGHT_ELEMENT_LABELS[index + 1 :]:
+                    next_match = re.search(rf"\*\*{re.escape(next_label)}[^*]*\*\*", tail)
+                    if next_match is not None:
+                        next_positions.append(next_match.start())
+                value = tail[: min(next_positions) if next_positions else len(tail)]
+                value = re.sub(r"^[\s：:]+", "", value).strip()
+                assert value, f"{label} has empty content in {title}"
+
+        for title, anchor in anchors.items():
             body = sections[title]
-            for label in EIGHT_ELEMENT_LABELS:
-                self.assertIn(label, body, f"{label} missing in {title}")
-            self.assertRegex(body, r"<[A-Z][A-Z0-9_]+>", f"parameter placeholder missing in {title}")
-            self.assertLessEqual(
-                len(body.splitlines()), 16, f"section exceeds single-chunk line budget: {title}"
+            assert re.search(r"[\u4e00-\u9fff].*（[^）]*[A-Za-z][^）]*）", title), title
+            assert len(body) <= 1150, f"section exceeds char budget: {title}"
+            assert anchor in body
+            assert sum(anchor in sections[t] for t in m12_titles) == 1
+            assert_complete_elements(body, title)
+            assert re.search(r"<[A-Z][A-Z0-9_]+>", body), f"parameter placeholder missing in {title}"
+
+        db_path = tmp_path / "m12bc_kb.sqlite"
+        env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        try:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "scripts/build_offline_kb.py",
+                    "--kb-dir",
+                    str(PROJECT_ROOT / "tihu_agent" / "kb"),
+                    "--prompts-dir",
+                    str(PROJECT_ROOT / "tihu_agent" / "prompts"),
+                    "--project-root",
+                    str(PROJECT_ROOT),
+                    "--output",
+                    str(db_path),
+                ],
+                cwd=PROJECT_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
             )
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            from tihu_agent.evaluation.docs_index import search_docs
+
+            for title, anchor in anchors.items():
+                hits = search_docs(
+                    anchor,
+                    limit=5,
+                    project_root=PROJECT_ROOT,
+                    kb_dir=PROJECT_ROOT / "tihu_agent" / "kb",
+                    prebuilt_db_path=db_path,
+                    mode="technique",
+                    category="agent_social",
+                )
+                assert hits, f"no hits for {title}"
+                assert hits[0].doc_id == "tihu_agent/kb/agent_and_social.md", title
+                assert anchor in hits[0].snippet, title
+                assert_complete_elements(hits[0].snippet, title)
+        finally:
+            for suffix in ("", "-wal", "-shm"):
+                Path(str(db_path) + suffix).unlink(missing_ok=True)
 
     def test_skills_no_forbidden_mode_or_fake_internal_actions(self) -> None:
         for rel in (
@@ -806,10 +881,10 @@ class TestAgentSocialContentContract(unittest.TestCase):
             "tihu_agent/prompts/skills/simulated_social.md",
         ):
             text = (PROJECT_ROOT / rel).read_text(encoding="utf-8")
-            self.assertNotIn('mode="topic"', text)
-            self.assertNotIn("mode='topic'", text)
-            self.assertIn("advance_probe_stage", text)
-            self.assertIn("非 action", text)
+            assert 'mode="topic"' not in text
+            assert "mode='topic'" not in text
+            assert "advance_probe_stage" in text
+            assert "非 action" in text
 
 
 if __name__ == "__main__":
