@@ -229,7 +229,7 @@ class TestAliyunSupervisorAndPreflight(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("READY_FOR_TERM", line)
                     proc_sig.send_signal(signal.SIGTERM)
                     rc = proc_sig.wait(timeout=10.0)
-                    self.assertEqual(rc, 0)
+                    self.assertEqual(rc, 143)  # H-110-03: POSIX 128 + SIGTERM (15)
                     self.assertTrue(sig_file.exists())
                     self.assertEqual(sig_file.read_text().strip(), "SIGTERM_CAUGHT")
                 finally:
