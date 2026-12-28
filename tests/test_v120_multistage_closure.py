@@ -350,17 +350,18 @@ def test_a2_cred_ingest_scrub_inject_and_fail_closed(tmp_path: Path) -> None:
             assert secret not in pres.summary
             assert cred_ref in pres.summary
 
-            # 3) HttpTool Basic & Bearer injection via MockTransport + CapabilityRecord creation
+            # 3) HttpTool Basic & Bearer injection via MockTransport + explicit auth_oracle gate
             seen_auth: list[str] = []
 
             def _handler(request: httpx.Request) -> httpx.Response:
                 seen_auth.append(request.headers.get("authorization", ""))
-                return httpx.Response(200, text=f"hello {secret}")
+                return httpx.Response(200, text=f"AUTH_CONFIRMED hello {secret}")
 
             http_tool = HttpTool(transport=httpx.MockTransport(_handler))
             http_tool.bind_broker(broker)
             http_tool.bind_challenge_getter(lambda: cid)
 
+            # Without explicit auth_oracle: plain 200 OK (and exit_code=0 above) must record 0 verified Capabilities
             h_basic = await http_tool.execute(
                 url="http://10.99.2.20/admin",
                 cred_ref=cred_ref,
@@ -371,17 +372,39 @@ def test_a2_cred_ingest_scrub_inject_and_fail_closed(tmp_path: Path) -> None:
             assert seen_auth[0] == expected_basic
             assert secret not in h_basic.summary
             assert cred_ref in h_basic.summary
+            assert [c for c in bb.capabilities.values() if c.verified] == []
 
+            # With applicable cred_purpose + exact auth_oracle hit: verified=True, verified_gen==1 Capability recorded
             h_bearer = await http_tool.execute(
                 url="http://10.99.2.20/api/v1/me",
                 cred_ref=cred_ref,
                 cred_purpose="api",
+                auth_oracle="AUTH_CONFIRMED",
             )
             assert h_bearer.ok is True
             assert seen_auth[1] == f"Bearer {secret}"
             assert secret not in h_bearer.summary
+            assert cred_ref in h_bearer.summary
 
-            # Verified capabilities recorded for current gen
+            verified_http_caps = [c for c in bb.capabilities.values() if c.verified and c.verified_gen == 1]
+            assert len(verified_http_caps) == 1
+
+            # BashTool (ssh) & PythonTool (ftp) with explicit auth_oracle also record verified_gen==1 Capabilities
+            bres_v = await bash.execute(
+                command=py_cmd, cred_ref=cred_ref, cred_purpose="ssh", auth_oracle="AUTH_OK"
+            )
+            assert bres_v.ok is True and secret not in bres_v.summary
+            pres_v = await py_tool.execute(
+                code=(
+                    "import os\n"
+                    "print('FTP_OK' if os.environ.get('FTP_USER') == 'it_ops' and os.environ.get('FTP_PASS') else 'FTP_FAIL')\n"
+                ),
+                cred_ref=cred_ref,
+                cred_purpose="ftp",
+                auth_oracle="FTP_OK",
+            )
+            assert pres_v.ok is True and secret not in pres_v.summary
+
             verified_caps = [c for c in bb.capabilities.values() if c.verified and c.verified_gen == 1]
             assert len(verified_caps) >= 3
 
