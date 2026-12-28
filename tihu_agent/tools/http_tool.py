@@ -109,6 +109,10 @@ class HttpTool(BaseTool):
                 "type": "string",
                 "description": "Optional credential usage context (http_basic, api, bearer, http_form).",
             },
+            "auth_oracle": {
+                "type": "string",
+                "description": "Optional exact target-authentication marker required before recording a verified Capability.",
+            },
         },
         "required": ["url"],
         "additionalProperties": False,
@@ -435,6 +439,7 @@ class HttpTool(BaseTool):
         _, cur_gen = resolve_tool_scope_challenge_and_gen(scope)
         cred_ref = str(kwargs.get("cred_ref") or "").strip()
         cred_purpose = str(kwargs.get("cred_purpose") or "").strip().lower()
+        auth_oracle = str(kwargs.get("auth_oracle") or "").strip()
         if cred_ref:
             if self._broker is None:
                 return ToolResult(
@@ -480,7 +485,9 @@ class HttpTool(BaseTool):
                 req_headers["Authorization"] = f"Bearer {tok}"
                 headers = req_headers
             elif cred_purpose in ("http_form", "form") and method in ("POST", "PUT", "PATCH"):
-                if isinstance(json_body, dict):
+                if used_placeholder:
+                    pass
+                elif isinstance(json_body, dict):
                     json_body = dict(json_body)
                     json_body.setdefault("username", user)
                     json_body.setdefault("password", secret)
@@ -680,15 +687,23 @@ class HttpTool(BaseTool):
             f"Cookies: {cookie_summary}\n"
             f"Body ({len(body_text)} chars{cap_header_tag}):\n{body_text}"
         )
+        if self._broker is not None:
+            formatted = scrub_tool_output_with_broker(formatted, self._broker, cid)
         summary, truncated, full_log_path = truncate_output(
             formatted,
             max_chars=MAX_TOOL_SUMMARY_CHARS,
             log_dir=log_dir,
             tool_name=self.name,
         )
-        if self._broker is not None:
-            summary = scrub_tool_output_with_broker(summary, self._broker, cid)
-        if cred_ref and 200 <= int(status_code) < 300 and self._broker is not None:
+        if (
+            cred_ref
+            and cred_purpose
+            and auth_oracle
+            and 200 <= int(status_code) < 300
+            and self._broker is not None
+            and auth_oracle in body_text
+            and cred_purpose in ("http_basic", "basic", "api", "bearer", "token", "http_form", "form")
+        ):
             try:
                 rec_fn = getattr(self._broker, "record_auth_capability", None)
                 if callable(rec_fn):

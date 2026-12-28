@@ -8,6 +8,9 @@
 - **`dead_ends`（≤10 条，每条 <300 字符）**：优先写结构化对象 `{"item":"<精确对象>","tried":"<实际尝试>","observed":"<真实观察>","excluded":"<被排除范围/假设>"}`；`observed` 写状态码/长度/报错/回显，`excluded` 不机械重复 item，不将局部失败泛化为整面不可用。旧字符串与 `item/reason/step` 仅作兼容，不再依赖把三字段拼进 reason。已拒 Flag 仅在防重交时概括，不扩散伪 Flag；无则 `[]`。
 - **`summary_text`（2–4 句，<1200 字符）**：写当前阶段、gen、已验证 Flag 进度、活跃会话/当前代角色端点；保留真实在途 `proc://job_<id>` 与 `job_id`，已完成 digest 六字段为 `job_id/proc_uri/status/exit_code/tail_digest/log_path`。另保留未 Revive 的高价值 `parked_branches`（branch_key/revive_trigger）与首选下一步。提醒后续短命令同步、长任务才 `background=true`、禁止 sleep 轮询；`AsyncJobRegistry/InternalTypedBroker/park_branch` 均非公共工具。
 - **`next_priorities`（≤5 条，每条 <300 字符，无则 `[]`）**：按收益写真实公共工具、当前代目标/参数、显式超时与可证伪 Oracle；多 Flag 注明已收/剩余。优先 `unexplored_surfaces` 扣除 Deadends 与已测面后的差集及新证据解锁的 revive 分支；Observer 假设只作待验证线索，时间门与冷却以运行时配置为准。
+- **证据与恢复生命周期**：IP/路由/隧道/Cookie/当前代 Flag 证据按 `current_gen`；源码静态凭据可按 `cross_gen_static` 保存，但当前代须重新认证。内部 `observed_gen/validity_scope/verified_gen` 不写成公共参数。交接 PivotEdge 可用公共 `entry_type="pivot_edge"`，必填 `content`，保留真实 `evidence_refs/from_role/to_role/service/cred_id/oracle/priority`。`flag_slot_already_accepted` 的来源阶段不重复利用。
+- **脚本 DAG 元数据**：保留 `@stage/@role/@requires/@produces/@last_verified_gen`、脚本名与 produces token；已知阶段为 recon/foothold/loot/pivot/privesc/flag/custom。新代先重绑角色再执行必要恢复阶段；不生成复制旧地址的 genN 脚本。`dag_valid=false`、缺失或环依赖必须作为待修问题交接，注释不授权无差别执行历史脚本。
+- **Pro/Lease 信号**：`pro_novelty_gate_blocked` 后只交接新方向/新可证伪探针；切片让渡不必关闭容器。HotInstanceLease/RedAmonController 为内部实现，不能写成公共工具。
 
 ## 2. 输出
 仅输出单个 JSON 对象（首字符 `{` 末字符 `}`，禁围栏/多余文字/空对象），严格四键，键名不得增删；列表无内容用 `[]`：

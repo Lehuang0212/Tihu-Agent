@@ -23,13 +23,13 @@ from tihu_agent.tools.base import (
     parent_challenge_scope,
     resolve_scoped_url,
     resolve_tool_scope_challenge_and_gen,
-    scrub_tool_output_with_broker,
     truncate_output,
 )
 from tihu_agent.tools.http_tool import _substitute_cred_placeholders
 from tihu_agent.tools.bash_tool import (
     CROSS_CHALLENGE_IP_BLOCKED_SUMMARY,
     CROSS_CHALLENGE_IP_ERROR,
+    scrub_result_with_broker,
 )
 
 _LOOPBACK_HOSTS_EXCLUDE = frozenset({"127.0.0.1", "0.0.0.0", "::1", "localhost"})
@@ -451,7 +451,9 @@ class BatchProbeTool(BaseTool):
                 tok = str(auth_params.get("bearer_token") or secret)
                 base_headers["Authorization"] = f"Bearer {tok}"
             elif cred_purpose in ("http_form", "form") and method in ("POST", "PUT", "PATCH"):
-                if isinstance(base_json, dict):
+                if used_placeholder:
+                    pass
+                elif isinstance(base_json, dict):
                     base_json = dict(base_json)
                     base_json.setdefault("username", user)
                     base_json.setdefault("password", secret)
@@ -512,7 +514,7 @@ class BatchProbeTool(BaseTool):
                 log_dir=log_dir,
             )
             if self._broker is not None:
-                result.summary = scrub_tool_output_with_broker(result.summary, self._broker, cid)
+                result = scrub_result_with_broker(result, self._broker, cid)
             return result
 
         raw_burst = kwargs.get("burst") or 15
@@ -548,7 +550,7 @@ class BatchProbeTool(BaseTool):
             log_dir=log_dir,
         )
         if self._broker is not None:
-            result.summary = scrub_tool_output_with_broker(result.summary, self._broker, cid)
+            result = scrub_result_with_broker(result, self._broker, cid)
         return result
 
     async def _run_fuzz(

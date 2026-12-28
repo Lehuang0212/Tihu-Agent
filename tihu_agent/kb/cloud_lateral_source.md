@@ -276,3 +276,34 @@ for n in [x.strip() for x in names if x.strip()]:
 - **⑥假阳性排除**：旧 socks 端口仍监听≠可用（或连旧 gen）→ 经 socks 探角色并比对响应指纹。
 - **⑦止损**：单分支无新证据达到运行时 `solo_branch_park_sec` 即强制 Park 换面，Revive 仅由新线索触发；命中 `cross_challenge_ip_blocked`/`sleep_poll_loop_blocked`/`[代际变更警告: ...]` 按硬护栏处置禁绕过。
 - **⑧回退与恢复**：隧道断重跑幂等 `pivot.sh`（`ss -tlnp` 先查后启）再跑 `stageN.py --target <当前gen地址>`；脚本不内嵌 IP 只吃 `--target`。
+
+
+## cred:// 引用认证与 Capability 闭环（cred_ref cred_purpose auth_oracle credential oracle）
+- **触发信号**：源码/配置出现明文、哈希或会话秘密；明文与哈希并存先验证明文，仍有未测源码凭据时不跑通用字典。
+- **依赖核实**：`bash_exec/python_exec/http_client/batch_probe` 支持 `cred_ref/cred_purpose`；SSHPASS、FTP_USER/FTP_PASS、MYSQL_PWD/PGPASSWORD、TIHU_AUTH_TOKEN 是环境变量，不代表 mysql/psql CLI 已安装。
+- **参数化 payload**：`cred_ref="cred://<ID>"`、`cred_purpose="<真实用途>"`、`auth_oracle="<目标认证标记>"`；HTTP 自定义字段优先 `{{CRED_USER}}/{{CRED_SECRET}}`，禁止复制明文。
+- **可执行步骤**：Broker 按当前题/gen 解析并注入；执行真实 SSH/FTP/DB/API 请求；只有适用用途且 auth_oracle 精确出现在目标输出才记录 verified Capability。
+- **成功 Oracle**：目标返回非公开账户数据、SSH `id` 或明确认证标记；凭据注入与认证成功是独立事件。
+- **失败判定**：无关命令零退出、HTTP 2xx、公开页/登录页均非认证；`cred_ref_unauthorized/expired/not_found` fail-closed，禁止改写引用或回退明文。
+- **止损边界**：同引用同服务失败 ≤2 次；空/不适用用途或无 auth_oracle 不生成 Capability，环境错误不计策略失败。
+- **回退路径**：回源码找其他凭据/角色，静态凭据跨代后先重新认证；无明确 Oracle 只保留 candidate，不写 verified。
+
+## 跨代证据与角色化 PivotEdge（current_gen cross_gen_static pivot_edge evidence_refs）
+- **触发信号**：发现新角色、`.bash_history` 的 ssh/scp 行、跨服务凭据或容器代际变化。
+- **依赖核实**：公共 `update_blackboard` 支持 `entry_type="pivot_edge"`；`observed_gen/validity_scope/verified_gen` 是内部元数据，不是公共参数。
+- **参数化 payload**：必填 `content="<TO_ROLE>"`，可传 `from_role/to_role/service/cred_id/oracle/priority` 和真实 `evidence_refs=["tool:...:gen=<N>"]`。
+- **可执行步骤**：从历史行提取角色而非旧 IP；重绑当前 gen 地址；用 cred:// 做真实认证；将来源角色、目标角色、服务和 Oracle 写入 PivotEdge。
+- **成功 Oracle**：当前代认证返回受保护资源或 `uid=`，且 evidence_refs 指向真实工具输出；新边/能力才提升 verified。
+- **失败判定**：IP/路由/隧道/Cookie/当前代 Flag 证据属 current_gen，跨代失效；cross_gen_static 凭据可保留但当前代未重认证不算可用，未注册/跨作用域引用拒绝。
+- **止损边界**：旧代证据最多复核 1 次；`flag_slot_already_accepted` 后来源槽位停止提交，不用新随机值或实测提交探测。
+- **回退路径**：证据失效则回当前代指纹/角色采集；认证失败回源码凭据矩阵，保留恢复点，不写旧地址常量。
+
+## 脚本 DAG 与 FlagSlot 恢复（DAG produces last_verified_gen flag_slot_already_accepted）
+- **触发信号**：多阶段题需跨 CHAP/代际恢复，且已有多个 solve_scripts 或部分 Flag 已接受。
+- **依赖核实**：`python_exec` 读取文件头注释并拓扑排序；DAG 是恢复元数据，不授权自动执行全部历史脚本。
+- **参数化 payload**：`# @stage: recon`、`# @role: entry`、`# @requires: previous.py, capability_token`、`# @produces: entry_shell`、`# @last_verified_gen: 2`；阶段为 recon/foothold/loot/pivot/privesc/flag/custom。
+- **可执行步骤**：保存角色化脚本；requires 可指脚本名或其他脚本 produces token；每代先重绑角色地址，再按 DAG 执行必要恢复阶段。
+- **成功 Oracle**：排序确定、依赖已满足且各阶段重放得到原目标证据；缺失/环依赖输出 `dag_valid=false` 和 `dag_issues`，不得宣称可重放。
+- **失败判定**：多生产者、重复节点、自依赖、缺失/环依赖均需诊断；非法/缺失 gen 按未知处理，不能冒充当前代验证。
+- **止损边界**：仅执行缺失 Flag 所需阶段；`flag_slot_already_accepted` 后停止该来源槽位，不生成复制旧地址的 genN 脚本。
+- **回退路径**：先修 DAG 或手工执行最小必要脚本；恢复失败回角色重绑/认证，不重复已成功利用和提交。

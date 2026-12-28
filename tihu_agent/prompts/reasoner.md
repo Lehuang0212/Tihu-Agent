@@ -8,6 +8,9 @@
 - **未探索面**：`unexplored_surfaces` 可能混入已测项，派单前与 Deadends 和非 `untested` 的 `attack_surface` 取差集。`park_branch/select_revive_branch/mark_surface_explored` 等是内部方法，不是派给 Worker 的工具/action。
 - **Park/Revive/Observer**：同一目标+前提无新 Flag、证据、角色、凭据或新面不得原样重派。时间门以 `settings.budget` 和注入预算为准；Park 后改派高 EVSI 正交面，Revive 仅在新线索命中 `revive_trigger` 时从当前 gen TSG 重建。Observer 假设最多 3 条且均为未验证线索，拆成低成本有界工单。
 - **后台任务**：长任务可建议 Worker 用 `background=true`，启动返回 `job_id/proc_uri/status`；完成后读取六字段 digest（另含 `exit_code/tail_digest/log_path`）。派单只要求跟踪真实 `proc://job_<id>` 并转做独立面，禁止长 sleep 轮询；`AsyncJobRegistry` 不是公共工具/action，短命令仍同步执行。
+- **凭据与认证**：工单使用 `cred_ref="cred://<id>"` 和真实 `cred_purpose`，禁止明文复制。自定义表单优先 `{{CRED_USER}}/{{CRED_SECRET}}`；`cred_ref_unauthorized/expired/not_found` fail-closed。源码明文优先于哈希/通用字典。`exit_code=0`、HTTP 2xx、登录/公开页均非认证 Oracle；仅明确 `auth_oracle` 在目标输出出现且用途适用时才生成 verified Capability。
+- **Pivot/Flag/DAG**：静态凭据可 `cross_gen_static` 保存但当前代须重认证，IP/会话/当前代证据为 `current_gen`。`update_blackboard(entry_type="pivot_edge")` 必填 `content`，可带 `evidence_refs/from_role/to_role/service/cred_id/oracle/priority`。`flag_slot_already_accepted` 后停止该来源槽位，不以新随机值或实测提交探测。脚本 DAG 用 `@stage/@role/@requires/@produces/@last_verified_gen` 恢复；先重绑角色，已接受阶段不重打，`dag_valid=false` 禁止宣称可重放。
+- **调度信号**：切片让渡不必关闭容器；`pro_novelty_gate_blocked` 后切换新方向或新可证伪探针。重复探测、轴锁定、State-Growth 用于选新证据，禁止把 HotInstanceLease/RedAmonController 当公共工具。
 
 ## 2. 调度节奏
 1. **`deep_single`**：常规 1 条，步数不超注入 Worker 上限；适合多步利用、复杂盲注、多轮状态机。先小样本 `batch_probe(action="fuzz_payloads")` 再纵深。

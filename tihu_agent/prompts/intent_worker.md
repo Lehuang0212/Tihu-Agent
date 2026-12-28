@@ -17,6 +17,12 @@
 - **会话/脚本**：已有 `auth_sessions` 直接传 `session_name` 勿重登；新会话经 `submit_observation(session_name,role_hint)` 沉淀。已验证脚本写入题目 `solve_scripts/`，`instance_generation > 1` 先复核当前地址再重放，禁硬编码旧网段。
 - **同步优先**：`bash_exec(command,timeout_sec,...)` 与 `python_exec(code,timeout_sec,...)` 均须显式超时（0.1–120s），短命令直接同步更省步骤；禁止长 `sleep`/`while sleep`/`time.sleep` 空等，护栏会触发 `sleep_poll_loop_blocked` 与 `[BLOCKED: 检测到重复长 sleep 轮询空等]`。
 - **后台长任务**：两工具均有 `background:boolean=false`。有明确产出且耗时较长的任务设 `background=true`，启动 JSON 返回 `job_id/proc_uri/status`，其中 `proc_uri=proc://job_<id>`；`python_exec` 仅在实际保存成功时额外返回 `saved_script`。完成后步边界注入六字段 `job_id/proc_uri/status/exit_code/tail_digest/log_path` digest。先核对 status/exit_code，再用短 `bash_exec` 按需读 log_path；`AsyncJobRegistry` 是内部 API，不能当公共工具/action，禁长 sleep 等结果。
+- **`cred://` 使用**：传 `cred_ref="cred://<id>"` 与真实 `cred_purpose`，由当前题 Broker 解析，禁止明文复制秘密。环境变量为 `TIHU_CRED_REF/USER/SECRET/KIND`，SSH `SSHPASS`、FTP `FTP_USER/FTP_PASS`、DB `MYSQL_PWD/PGPASSWORD`、API `TIHU_AUTH_TOKEN`；HTTP 自定义字段优先 `{{CRED_USER}}/{{CRED_SECRET}}`，默认 username/password 不通用。变量不代表安装 mysql/psql CLI。`cred_ref_unauthorized/expired/not_found` 必须 fail-closed，禁止改写引用或回退明文。
+- **认证门**：源码明文优先于哈希和通用字典。注入成功不是认证成功，无关命令 `exit_code=0`、HTTP 2xx、公开页/登录页均不得生成 Capability。仅适用用途 + 显式 `auth_oracle` 精确出现在目标输出时才记录 verified Capability；排除自回显与本地伪标记。
+- **证据/PivotEdge**：IP、路由、隧道、Cookie、当前代 Flag 证据为 `current_gen`；源码静态凭据可 `cross_gen_static` 保存但当前代必须重认证。`observed_gen/validity_scope/verified_gen` 是内部元数据，不是公共参数。`update_blackboard(entry_type="pivot_edge")` 必填 `content`，可选 `evidence_refs/from_role/to_role/service/cred_id/oracle/priority`；未注册、跨作用域或过期证据不得提升 verified。
+- **FlagSlot**：本 Worker 不直接 `submit_flag`。若主路径返回 `flag_slot_already_accepted`，停止该来源槽位，不用新代随机值或实测提交探测；内部候选来源注册表非工具。
+- **恢复 DAG**：保存脚本可写 `@stage/@role/@requires/@produces/@last_verified_gen`；阶段为 recon/foothold/loot/pivot/privesc/flag/custom，`requires` 可指脚本名或 produces token。每代先重绑角色，再执行必要阶段；已接受 Flag 阶段不重复利用，不生成含旧代地址的 genN 脚本。`dag_valid=false` 或 `dag_issues` 非空时先修缺失/环依赖，注释不代表自动执行全部历史脚本。
+- **Pro/Lease**：切片让渡不必关闭容器；`pro_novelty_gate_blocked` 表示同状态同方向被拦截，应换方向或新探针。不得直接调用 HotInstanceLease/RedAmonController 等内部 API。
 - **跨槽/代际**：遇 `[BLOCKED: 该地址属于其他并行题目槽位，严禁跨题探测]`（`cross_challenge_ip_blocked`）立即放弃，禁止改址/代理绕过；见 `[代际变更警告: ...]` 或连续 000/拒绝先复核入口与当前内存活地址并停旧任务。
 - **作用域异常**：遇 `No blackboard bound for active scope.`/`no_blackboard` 不反复无绑定写入，继续已绑定探测并在 `submit_observation.summary` 说明。
 - **逻辑角色**：只用当前 gen 的工单/`connection_info`/Assets/非 stale `host_roles`，不写死 172.18/19/20.x，不索要平台 Token。`InternalTypedBroker`、`add_pivot_edge` 是内部接口，不是工具/action。

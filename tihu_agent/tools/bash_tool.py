@@ -273,6 +273,26 @@ def build_sleep_poll_loop_blocked_result() -> ToolResult:
     )
 
 
+def scrub_result_with_broker(result: ToolResult, broker: Any, challenge_id: str) -> ToolResult:
+    """Scrub summary and any generated full log; suppress the path if its file cannot be sanitized."""
+    result.summary = scrub_tool_output_with_broker(result.summary, broker, challenge_id)
+    raw_path = str(result.full_log_path or "").strip()
+    if raw_path:
+        path = Path(raw_path)
+        try:
+            raw = path.read_text(encoding="utf-8", errors="replace")
+            clean = scrub_tool_output_with_broker(raw, broker, challenge_id)
+            if clean != raw:
+                path.write_text(clean, encoding="utf-8")
+        except OSError:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            result.full_log_path = None
+    return result
+
+
 class BashTool(BaseTool):
     """Execute shell commands safely with process-group timeout cleanup and <=3000 char summaries."""
 
@@ -300,6 +320,10 @@ class BashTool(BaseTool):
             "cred_purpose": {
                 "type": "string",
                 "description": "Optional credential usage context (ssh, ftp, db, api, http_basic, http_form).",
+            },
+            "auth_oracle": {
+                "type": "string",
+                "description": "Optional exact target-authentication marker required before recording a verified Capability.",
             },
         },
         "required": ["command"],
@@ -521,6 +545,7 @@ class BashTool(BaseTool):
         _, cur_gen = resolve_tool_scope_challenge_and_gen(scope)
         cred_ref = str(kwargs.get("cred_ref") or "").strip()
         cred_purpose = str(kwargs.get("cred_purpose") or "").strip().lower()
+        auth_oracle = str(kwargs.get("auth_oracle") or "").strip()
         effective_env: dict[str, str] | None = dict(env) if env is not None else None
         if cred_ref:
             if self._broker is None:
@@ -594,9 +619,18 @@ class BashTool(BaseTool):
                 result.summary = (
                     result.summary[: max(0, 3000 - len(_POLL_WARNING_TEXT))] + _POLL_WARNING_TEXT
                 )
+        auth_output = str(result.summary or "")
         if self._broker is not None:
-            result.summary = scrub_tool_output_with_broker(result.summary, self._broker, cid)
-        if cred_ref and result.ok and self._broker is not None:
+            result = scrub_result_with_broker(result, self._broker, cid)
+        if (
+            cred_ref
+            and cred_purpose
+            and auth_oracle
+            and result.ok
+            and self._broker is not None
+            and auth_oracle in auth_output
+            and cred_purpose in ("ssh", "scp", "sftp", "ftp", "db", "mysql", "postgres", "postgresql", "sql", "api", "bearer", "token")
+        ):
             try:
                 rec_fn = getattr(self._broker, "record_auth_capability", None)
                 if callable(rec_fn):

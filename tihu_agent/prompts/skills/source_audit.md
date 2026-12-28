@@ -34,11 +34,11 @@ for dp,dns,fns in os.walk(sys.argv[1]):
 - **⑧回退与恢复**：AST 失败查 `search_docs(query="AST source slice")`；安全路径按 `tried/observed/excluded` 记 `rule_out`。
 
 ## 源码到凭据横向衔接（source config credential pivot cross-gen replay）
-- **①触发/前置**：源码/.env 审计出密钥、内部 Token、DB 口令或 SSH 私钥；用 `<TARGET>`/`<TOKEN>` 占位，禁写死代际 IP。
-- **②真实依赖与攻击链**：挖静态凭据（跨代稳定）→ 标定适用面（API/JWT/SSH/DB）→ 单门实证 → 作用域复用矩阵 → `stageN.py` 跨代重放。
-- **③执行步骤**：`code_inspect(action="search", pattern="password|secret|jwt|PRIVATE KEY", path="<SRC_DIR>", max_results=30)` 挖值；脚本 `save_name="stage1_<role>.py"` 落 `solve_scripts/` 并解析 `--target`。
-- **④参数化PoC**：`python_exec` 内 `import sys; T=sys.argv[sys.argv.index("--target")+1] if "--target" in sys.argv else "<TARGET>"`（含 `--target` 字样使 `manifest.json` 自动识别 `target_url_arg`）；JWT 用已装 `pyjwt`、SSH 用 `paramiko`（脚本见 KB 对应节）。
-- **⑤Oracle**：接口返非公开 JSON 或 SSH `id` 出 `uid=`；`update_blackboard(entry_type="fact", content="pivot_edge: <from_role>|<to_role>|<service>|<auth_ref>|gen<N>|verified", detail="<输出原文>")`（有 `detail` 才升 verified）。
-- **⑥假阳性排除**：200 但为 SPA 登录页/软 404 HTML → 校验 JSON 字段；库内假凭据须跨服务实测通过才入矩阵。
-- **⑦止损**：同凭据同服务连败 2 次即停；遇锁定/429 信号全停该面。
-- **⑧回退与恢复**：跨代后先跑幂等 `pivot.sh` 再 `stage1_<role>.py --target <新gen地址>`，只补未交 Flag；旧 gen IP 标 stale。
+- **①触发/前置**：源码/.env 出现密钥、Token、DB 口令或 SSH key；明文与哈希并存时先验证明文，仍有未测源码凭据时不跑通用字典。
+- **②真实依赖与攻击链**：`code_inspect` 挖值→Broker `cred://`→真实认证→`update_blackboard(entry_type="pivot_edge")`→`stageN.py`；JWT 用已装 pyjwt，SSH 用 paramiko。
+- **③执行步骤**：`code_inspect(action="search",path="<SRC_DIR>",pattern="password|secret|jwt|PRIVATE KEY",max_results=30)`；传 `cred_ref="cred://<id>"` 与真实 `cred_purpose`，禁止复制明文。
+- **④参数化PoC**：脚本 `save_name="stage1_<role>.py"`，解析 `--target <TARGET>`；文件头写 `@stage/@role/@requires/@produces/@last_verified_gen`，`requires` 可指脚本名或 produces token。
+- **⑤Oracle**：接口返回非公开 JSON 或 SSH `id` 出 `uid=`；只有适用用途且显式 `auth_oracle` 出现在目标输出才生成 verified Capability。PivotEdge 必填 `content`，可传 `evidence_refs/from_role/to_role/service/cred_id/oracle/priority`。
+- **⑥假阳性排除**：200 登录页/SPA、无关命令零退出均非认证；自回显不算 Oracle。静态凭据可 `cross_gen_static` 保存，但当前代必须重认证。
+- **⑦止损**：同凭据同服务连败 2 次即停；`cred_ref_unauthorized/expired/not_found` fail-closed；`dag_valid=false` 禁止宣称可重放。
+- **⑧回退与恢复**：先重绑角色并跑幂等 `pivot.sh`，再按 DAG 执行必要阶段；已接受 FlagSlot 不重复利用，旧 gen IP 标 stale，不生成复制旧地址的 genN 脚本。

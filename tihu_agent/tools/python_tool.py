@@ -27,7 +27,6 @@ from tihu_agent.tools.base import (
     get_active_tool_scope,
     resolve_tool_scope_challenge_and_gen,
     run_subprocess_safe,
-    scrub_tool_output_with_broker,
     truncate_output,
 )
 from tihu_agent.tools.bash_tool import (
@@ -39,6 +38,7 @@ from tihu_agent.tools.bash_tool import (
     build_sleep_poll_loop_blocked_result,
     detect_harness_introspection,
     is_blocked_harness_path,
+    scrub_result_with_broker,
 )
 
 
@@ -101,7 +101,8 @@ def topological_sort_manifest_entries(entries: list[dict[str, Any]]) -> list[dic
     Each entry carries: name, replay_order, target_url_arg, stage, role, requires, produces, last_verified_gen.
     Dependencies in `requires` may reference either another entry's `name` or a token in another
     entry's `produces`. Ties break by stage rank (recon < foothold < loot < pivot < privesc < flag < custom),
-    prior replay_order, then name.
+    prior replay_order, then name. Each result includes `dag_valid` and diagnostic `dag_issues`;
+    cycles/missing dependencies are retained deterministically but never marked replay-valid.
     """
     n = len(entries)
     if n == 0:
@@ -110,6 +111,7 @@ def topological_sort_manifest_entries(entries: list[dict[str, Any]]) -> list[dic
     normalized: list[dict[str, Any]] = []
     name_to_idx: dict[str, int] = {}
     producers: dict[str, list[int]] = {}
+    issues: list[set[str]] = [set() for _ in entries]
     for idx, raw in enumerate(entries):
         name = str(raw.get("name") or "")
         stage = str(raw.get("stage") or "custom").strip().lower() or "custom"
@@ -138,9 +140,18 @@ def topological_sort_manifest_entries(entries: list[dict[str, Any]]) -> list[dic
         }
         normalized.append(item)
         if name:
-            name_to_idx[name] = idx
+            if name in name_to_idx:
+                issues[name_to_idx[name]].add(f"duplicate_node:{name}")
+                issues[idx].add(f"duplicate_node:{name}")
+            else:
+                name_to_idx[name] = idx
         for tok in produces:
             producers.setdefault(tok, []).append(idx)
+
+    for token, producer_indices in producers.items():
+        if len(producer_indices) > 1:
+            for producer_idx in producer_indices:
+                issues[producer_idx].add(f"ambiguous_producer:{token}")
 
     adj: list[set[int]] = [set() for _ in range(n)]
     in_degree: list[int] = [0] * n
@@ -151,8 +162,12 @@ def topological_sort_manifest_entries(entries: list[dict[str, Any]]) -> list[dic
                 dep_indices.append(name_to_idx[req])
             for p_idx in producers.get(req, ()):
                 dep_indices.append(p_idx)
+            if not dep_indices:
+                issues[idx].add(f"missing_dependency:{req}")
             for dep_idx in dep_indices:
-                if dep_idx != idx and idx not in adj[dep_idx]:
+                if dep_idx == idx:
+                    issues[idx].add(f"self_dependency:{item['name']}")
+                elif idx not in adj[dep_idx]:
                     adj[dep_idx].add(idx)
                     in_degree[idx] += 1
 
@@ -182,9 +197,11 @@ def topological_sort_manifest_entries(entries: list[dict[str, Any]]) -> list[dic
             if in_degree[nxt] == 0:
                 heapq.heappush(heap, (_priority_key(nxt), nxt))
 
-    # Cycle-safe fallback: append remaining nodes deterministically by priority key
+    # Cycle-safe fallback retains deterministic order but marks the DAG as not replay-verified.
     if len(ordered_indices) < n:
         remaining = [i for i in range(n) if i not in visited]
+        for i in remaining:
+            issues[i].add("cycle_or_unresolved_dependency")
         remaining.sort(key=_priority_key)
         ordered_indices.extend(remaining)
 
@@ -192,6 +209,8 @@ def topological_sort_manifest_entries(entries: list[dict[str, Any]]) -> list[dic
     for seq, idx in enumerate(ordered_indices, start=1):
         entry = dict(normalized[idx])
         entry["replay_order"] = seq
+        entry["dag_issues"] = sorted(issues[idx])
+        entry["dag_valid"] = not issues[idx]
         ordered.append(entry)
     return ordered
 
@@ -220,6 +239,10 @@ class PythonTool(BaseTool):
             "cred_purpose": {
                 "type": "string",
                 "description": "Optional credential usage context (ssh, ftp, db, api, http_basic, http_form).",
+            },
+            "auth_oracle": {
+                "type": "string",
+                "description": "Optional exact target-authentication marker required before recording a verified Capability.",
             },
         },
         "required": ["code"],
@@ -580,6 +603,7 @@ class PythonTool(BaseTool):
         cid = self._resolve_challenge_id() or scope_cid
         cred_ref = str(kwargs.get("cred_ref") or "").strip()
         cred_purpose = str(kwargs.get("cred_purpose") or "").strip().lower()
+        auth_oracle = str(kwargs.get("auth_oracle") or "").strip()
         if cred_ref:
             if self._broker is None:
                 return ToolResult(
@@ -702,9 +726,18 @@ class PythonTool(BaseTool):
                     keep_len = MAX_TOOL_SUMMARY_CHARS - len(suffix)
                     result.summary = f"{result.summary[:keep_len]}{suffix}"
                     result.truncated = True
+            auth_output = str(result.summary or "")
             if self._broker is not None:
-                result.summary = scrub_tool_output_with_broker(result.summary, self._broker, cid)
-            if cred_ref and result.ok and self._broker is not None:
+                result = scrub_result_with_broker(result, self._broker, cid)
+            if (
+                cred_ref
+                and cred_purpose
+                and auth_oracle
+                and result.ok
+                and self._broker is not None
+                and auth_oracle in auth_output
+                and cred_purpose in ("ssh", "scp", "sftp", "ftp", "db", "mysql", "postgres", "postgresql", "sql", "api", "bearer", "token")
+            ):
                 try:
                     rec_fn = getattr(self._broker, "record_auth_capability", None)
                     if callable(rec_fn):
