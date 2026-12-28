@@ -92,11 +92,11 @@ def _make_router(
     fast_model: str = "fast-test",
     pro_model: str = "pro-test",
 ) -> tuple[LLMRouter, LLMConfig]:
+    _ = pro_model
     cfg = LLMConfig(
         api_key="sk-test-dummy-key",
         base_url="http://mock-llm.local/v1",
         fast_model=fast_model,
-        pro_model=pro_model,
         send_reasoning_effort=send_reasoning_effort,
         max_retries=1,
         request_timeout=10.0,
@@ -777,9 +777,9 @@ async def test_dynamic_reasoning_effort_threaded_through_pro_fallback(tmp_path: 
     def _handler(req: httpx.Request) -> httpx.Response:
         body = json.loads(req.content.decode("utf-8"))
         requests_seen.append(body)
-        if body.get("model") == "fast-test":
+        if len(requests_seen) == 1:
             return _chat_completion_response("", model="fast-test")
-        return _chat_completion_response("pro recovered", model="pro-test")
+        return _chat_completion_response("fast retry recovered", model="fast-test")
 
     router, llm_cfg = _make_router(_handler, send_reasoning_effort="always")
     loop, _tracker, logger = _make_solver_loop(tmp_path, router, llm_cfg)
@@ -797,11 +797,10 @@ async def test_dynamic_reasoning_effort_threaded_through_pro_fallback(tmp_path: 
             effort_role="decide",
         )
         assert resp is not None
+        assert tier_used == "fast"
         assert any(r.get("reasoning_effort") == mapped["decide"] for r in requests_seen)
-        fast_count = sum(1 for r in requests_seen if r.get("model") == "fast-test")
-        pro_count = sum(1 for r in requests_seen if r.get("model") == "pro-test")
-        assert fast_count >= 1
-        assert pro_count >= 1 or tier_used == "pro"
+        assert all(r.get("model") == "fast-test" for r in requests_seen)
+        assert len(requests_seen) == 2
     finally:
         logger.close() if hasattr(logger, "close") else None
         await router.aclose()

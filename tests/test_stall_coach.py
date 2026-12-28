@@ -237,8 +237,8 @@ def test_stream_mode_points_100_triggers_pro_takeover_in_continuous_and_cairn(tm
                     }
                 )
                 return httpx.Response(200, json=_openai_resp(content=sup_json, model=model))
-            # Tool-calling Pro Takeover call
-            if "pro" in model.lower() or model == settings_cont.llm.pro_model:
+            # Tool-calling Hot Boost call (pure Flash v1.2.0: stays on fast_model)
+            if tools:
                 pro_calls_cont.append(body)
                 return httpx.Response(
                     200,
@@ -331,7 +331,7 @@ def test_stream_mode_points_100_triggers_pro_takeover_in_continuous_and_cairn(tm
                     "reason_note": "keep probing",
                 }
                 return httpx.Response(200, json=_openai_resp(content=json.dumps(dec), model=model))
-            if model == settings_cairn.llm.pro_model:
+            if tools:
                 pro_takeover_cairn_calls += 1
                 return httpx.Response(
                     200,

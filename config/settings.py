@@ -15,6 +15,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 PlatformAdapterMode = Literal["mock", "tsecbench", "aliyun"]
 HintMode = Literal["disabled", "extreme_fallback", "roi_policy"]
+ReasoningEffort = Literal["low", "high", "max"]
 
 
 class ModelPricing(BaseModel):
@@ -26,10 +27,10 @@ class ModelPricing(BaseModel):
 
 
 class ModelTierConfig(BaseModel):
-    """Configuration for a single model tier (fast or pro)."""
+    """Configuration for the single pure-Flash model tier."""
 
     model: str
-    default_reasoning_effort: Literal["low", "medium", "high"] = "low"
+    default_reasoning_effort: ReasoningEffort = "low"
     max_context_tokens: int = 64000
     max_output_tokens: int = 4096
     pricing_per_1m: ModelPricing = Field(default_factory=ModelPricing)
@@ -37,20 +38,15 @@ class ModelTierConfig(BaseModel):
 
 
 class LLMConfig(BaseModel):
-    """OpenAI-compatible LLM routing settings supporting single or split endpoints."""
+    """OpenAI-compatible LLM routing settings for pure-Flash deployment."""
 
     base_url: str = "https://api.deepseek.com/v1"
     api_key: str = "sk-mock-key"
 
     fast_model: str = "deepseek-flash"
-    fast_reasoning_effort: Literal["low", "medium", "high", ""] | None = "medium"
+    fast_reasoning_effort: Literal["low", "high", "max", ""] | None = "low"
     fast_base_url: str | None = None
     fast_api_key: str | None = None
-
-    pro_model: str = "deepseek-v4-pro"
-    pro_reasoning_effort: Literal["low", "medium", "high", ""] | None = "high"
-    pro_base_url: str | None = None
-    pro_api_key: str | None = None
 
     request_timeout_sec: float = 90.0
     max_retries: int = 3
@@ -61,15 +57,10 @@ class LLMConfig(BaseModel):
     strict_role_alternation: bool | None = None
     vendor_profile: Literal["default", "deepseek_flash", "minimax_m31_flash"] = "default"
 
-    def resolve_tier_endpoint(self, tier: Literal["fast", "pro"]) -> tuple[str, str, str, str | None]:
-        """Return (base_url, api_key, model, reasoning_effort) for the requested tier."""
-        if tier == "pro":
-            return (
-                (self.pro_base_url or self.base_url).rstrip("/"),
-                self.pro_api_key or self.api_key,
-                self.pro_model,
-                self.pro_reasoning_effort or None,
-            )
+    def resolve_tier_endpoint(self, tier: Literal["fast"] = "fast") -> tuple[str, str, str, str | None]:
+        """Return (base_url, api_key, model, reasoning_effort) for the fast tier only."""
+        if tier != "fast":
+            raise ValueError(f"Unsupported tier {tier!r}; v1.2.0 pure Flash supports only 'fast'.")
         return (
             (self.fast_base_url or self.base_url).rstrip("/"),
             self.fast_api_key or self.api_key,
@@ -94,7 +85,7 @@ class BudgetConfig(BaseModel):
     chap_step_threshold: int = 12
     chap_token_threshold: int = 220000
     context_archive_max_tokens: int = 160000
-    context_archive_low_watermark_tokens: int = 100000
+    context_archive_low_watermark_tokens: int = 80000
     context_archive_keep_recent_turns: int = 8
     repeat_error_threshold: int = 2
     stagnant_escalate_threshold: int = 3
@@ -156,7 +147,25 @@ class BudgetConfig(BaseModel):
     max_failed_flag_submits_per_slice: int = 3
     pro_takeover_min_cairn_round: int = 3
     pro_takeover_min_global_step: int = 18
-    reasoner_tier: Literal["pro", "fast"] = "pro"
+    reasoner_tier: Literal["fast"] = "fast"
+
+    # v1.2.0 Pure Flash (DeepSeek-V4.1-Flash-1214) effort routing, hot-boost & tool parallelism knobs
+    hot_boost_effort_switch_enabled: bool = True
+    hot_boost_max_steps: int = 3
+    hot_boost_effort: ReasoningEffort = "high"
+    hot_boost_max_per_challenge: int = 2
+    hot_boost_cooldown_steps: int = 20
+    reasoner_reasoning_effort: ReasoningEffort = "high"
+    supervisor_reasoning_effort: ReasoningEffort = "high"
+    worker_reasoning_effort: ReasoningEffort = "low"
+    tool_parallelism: int = 4
+    obs_mask_min_chars: int = 1500
+    obs_mask_keep_recent_turns: int = 6
+
+    @model_validator(mode="after")
+    def _validate_tool_parallelism(self) -> "BudgetConfig":
+        self.tool_parallelism = max(1, int(self.tool_parallelism))
+        return self
     schedule_mode: Literal["multi_slot_coverage", "single_challenge_stream"] = "multi_slot_coverage"
     stream_poll_interval_sec: float = 5.0
     enforce_local_session_timeout: bool | None = None
@@ -284,13 +293,10 @@ class Settings(BaseSettings):
         if profile == "deepseek_flash":
             self.llm.base_url = "https://api.deepseek.com/v1"
             self.llm.fast_model = "deepseek-flash"
-            self.llm.pro_model = "deepseek-v4-pro"
-            self.llm.fast_reasoning_effort = "medium"
-            self.llm.pro_reasoning_effort = "high"
+            self.llm.fast_reasoning_effort = "low"
         elif profile == "minimax_m31_flash":
             self.llm.base_url = "https://api.minimax.chat/v1"
             self.llm.fast_model = "MiniMax-M3.1-Flash"
-            self.llm.pro_model = "MiniMax-M3.1-Flash"
             self.llm.strict_role_alternation = True
 
         if (
@@ -358,12 +364,20 @@ class Settings(BaseSettings):
         if parsed_tiers:
             self.tiers = parsed_tiers
 
-    def get_tier_pricing(self, tier: Literal["fast", "pro"]) -> tuple[ModelPricing, float]:
-        """Return pricing table and offpeak multiplier for a tier."""
-        tier_cfg = self.tiers.get(tier)
+    def get_model_pricing(self, model_name: str) -> tuple[ModelPricing, float]:
+        """Return pricing table and offpeak multiplier for a concrete model name."""
+        norm = str(model_name or "").strip().lower()
+        for tier_cfg in self.tiers.values():
+            if tier_cfg.model.strip().lower() == norm:
+                return tier_cfg.pricing_per_1m, tier_cfg.offpeak_discount
+        return self.get_tier_pricing("fast")
+
+    def get_tier_pricing(self, tier: Literal["fast"] = "fast") -> tuple[ModelPricing, float]:
+        """Return pricing table and offpeak multiplier for the fast tier."""
+        if tier != "fast":
+            raise ValueError(f"Unsupported tier {tier!r}; v1.2.0 pure Flash supports only 'fast'.")
+        tier_cfg = self.tiers.get("fast")
         if tier_cfg is None:
-            if tier == "pro":
-                return ModelPricing(input=1.32, cached_input=0.044, output=3.96), 0.5
             return ModelPricing(input=0.30, cached_input=0.006, output=1.20), 0.5
         return tier_cfg.pricing_per_1m, tier_cfg.offpeak_discount
 
@@ -388,7 +402,9 @@ def resolve_context_thresholds(settings: Settings, tier: str = "fast") -> dict[s
     if max_ctx >= 500000:
         chap_threshold = min(cfg_chap, max(3, int(max_ctx * 0.75)))
         archive_max = min(cfg_archive_max, max(2, min(int(max_ctx * 0.585), chap_threshold - 1)))
-        low_watermark = min(cfg_low_watermark, max(1, archive_max - 1))
+        low_watermark = min(cfg_low_watermark, int(archive_max * 0.65))
+        if low_watermark >= archive_max:
+            low_watermark = max(1, archive_max - 1)
     else:
         chap_threshold = min(cfg_chap, max(3, int(max_ctx * 0.75)))
         archive_max = min(cfg_archive_max, int(max_ctx * 0.585))

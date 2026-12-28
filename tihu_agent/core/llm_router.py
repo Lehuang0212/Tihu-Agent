@@ -36,7 +36,8 @@ from tihu_agent.core.receipts import CostEstimateBasis, ReceiptStatus, UsageRece
 if TYPE_CHECKING:
     from tihu_agent.core.budget import BudgetTracker
 
-ModelTier = Literal["fast", "pro"]
+ModelTier = Literal["fast"]
+ThinkingMode = Literal["enabled", "disabled"]
 
 
 class LLMUsage(BaseModel):
@@ -45,6 +46,7 @@ class LLMUsage(BaseModel):
     prompt_tokens: int = 0
     cached_tokens: int = 0
     completion_tokens: int = 0
+    reasoning_tokens: int = 0
     total_tokens: int = 0
     input_known: bool = True
     output_known: bool = True
@@ -52,6 +54,14 @@ class LLMUsage(BaseModel):
     cache_known: bool = True
     cost_estimate_basis: CostEstimateBasis = "observed"
     receipts: list[UsageReceipt] = Field(default_factory=list)
+
+    @property
+    def input_cache_hit_tokens(self) -> int:
+        return int(self.cached_tokens)
+
+    @property
+    def input_cache_miss_tokens(self) -> int:
+        return max(0, int(self.prompt_tokens) - int(self.cached_tokens))
 
 
 class ToolCallRequest(BaseModel):
@@ -99,6 +109,7 @@ class LLMResponse(BaseModel):
     attempts: int = 1
     latency_ms: float = 0.0
     reasoning_effort_sent: str | None = None
+    thinking_mode_sent: str | None = None
     input_known: bool = True
     output_known: bool = True
     usage_known: bool = True
@@ -114,10 +125,20 @@ def build_usage_log_payload(resp: LLMResponse, cost_usd: float | None = None) ->
     output_known = bool(getattr(resp, "output_known", getattr(resp, "usage_known", False)))
     cache_known = bool(getattr(resp, "cache_known", False))
     usage_known = bool(getattr(resp, "usage_known", input_known and output_known))
+    hit_tokens = usage_obj.input_cache_hit_tokens if (usage_obj is not None and cache_known) else None
+    miss_tokens = (
+        usage_obj.input_cache_miss_tokens if (usage_obj is not None and input_known and cache_known) else None
+    )
+    out_tokens = usage_obj.completion_tokens if (usage_obj is not None and output_known) else None
+    reas_tokens = int(getattr(usage_obj, "reasoning_tokens", 0) or 0) if usage_obj is not None else 0
     return {
         "prompt_tokens": usage_obj.prompt_tokens if (usage_obj is not None and input_known) else None,
         "cached_tokens": usage_obj.cached_tokens if (usage_obj is not None and cache_known) else None,
-        "completion_tokens": usage_obj.completion_tokens if (usage_obj is not None and output_known) else None,
+        "input_cache_hit_tokens": hit_tokens,
+        "input_cache_miss_tokens": miss_tokens,
+        "completion_tokens": out_tokens,
+        "output_tokens": out_tokens,
+        "reasoning_tokens": reas_tokens,
         "usage_known": usage_known,
         "cache_known": cache_known,
         "cost_usd": cost_usd if usage_known else None,
@@ -534,6 +555,15 @@ class LLMRouter:
             or raw_usage.get("prompt_cache_hit_tokens")
             or 0
         )
+        comp_details = raw_usage.get("completion_tokens_details")
+        reasoning_tokens = int(
+            (
+                comp_details.get("reasoning_tokens")
+                if isinstance(comp_details, dict) and comp_details.get("reasoning_tokens") is not None
+                else 0
+            )
+            or 0
+        )
         # usage_known is strictly True ONLY when both input & output are returned!
         usage_known = bool(has_input and has_output)
         if usage_known:
@@ -544,6 +574,7 @@ class LLMRouter:
             prompt_tokens=prompt_tokens,
             cached_tokens=cached_tokens,
             completion_tokens=completion_tokens,
+            reasoning_tokens=reasoning_tokens,
             total_tokens=total_tokens,
             input_known=has_input,
             output_known=has_output,
@@ -584,13 +615,39 @@ class LLMRouter:
             )
         return parsed
 
+    @staticmethod
+    def _is_unsupported_thinking_param_error(status_code: int, body_text: str) -> bool:
+        """Return True ONLY for HTTP 400 errors rejecting thinking or reasoning_effort params (never reasoning_content)."""
+        if int(status_code) != 400:
+            return False
+        low = str(body_text or "").lower()
+        if "reasoning_content" in low:
+            return False
+        mentions_param = ("reasoning_effort" in low) or ("thinking" in low)
+        if not mentions_param:
+            return False
+        markers = (
+            "unsupported",
+            "unknown",
+            "unrecognized",
+            "extra",
+            "not allowed",
+            "not permitted",
+            "invalid parameter",
+            "unexpected",
+            "does not support",
+            "not support",
+        )
+        return any(m in low for m in markers)
+
     async def chat(
         self,
         *,
-        tier: ModelTier,
+        tier: ModelTier = "fast",
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
         reasoning_effort: str | None = None,
+        thinking_mode: ThinkingMode | None = None,
         temperature: float = 0.2,
         record_payload: bool = True,
         scope_key: str = "default",
@@ -609,6 +666,7 @@ class LLMRouter:
                 messages=messages,
                 tools=tools,
                 reasoning_effort=reasoning_effort,
+                thinking_mode=thinking_mode,
                 temperature=temperature,
                 record_payload=record_payload,
                 scope_key=scope_key,
@@ -629,6 +687,7 @@ class LLMRouter:
                     messages=messages,
                     tools=tools,
                     reasoning_effort=reasoning_effort,
+                    thinking_mode=thinking_mode,
                     temperature=temperature,
                     record_payload=record_payload,
                     scope_key=scope_key,
@@ -649,10 +708,11 @@ class LLMRouter:
     async def _chat_impl(
         self,
         *,
-        tier: ModelTier,
+        tier: ModelTier = "fast",
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
         reasoning_effort: str | None = None,
+        thinking_mode: ThinkingMode | None = None,
         temperature: float = 0.2,
         record_payload: bool = True,
         scope_key: str = "default",
@@ -665,7 +725,9 @@ class LLMRouter:
     ) -> LLMResponse:
         """Inner OpenAI-compatible chat completion request with exponential-backoff retries."""
         base_url, api_key, model_name, default_effort = self.settings.llm.resolve_tier_endpoint(tier)
-        effort = reasoning_effort or default_effort
+        raw_effort = (reasoning_effort or "").strip().lower()
+        explicit_disabled = (thinking_mode == "disabled") or (raw_effort == "disabled")
+        effort = None if explicit_disabled else (reasoning_effort or default_effort)
         lcall_id = logical_call_id or f"lcall_{uuid4().hex[:12]}"
 
         # Construct payload preserving exact message and tool list order for Prefix Caching
@@ -675,11 +737,10 @@ class LLMRouter:
             else messages
         )
         send_effort_mode = getattr(self.settings.llm, "send_reasoning_effort", "auto")
-        should_send_effort = bool(effort) and (
+        endpoint_supports_thinking = (
             send_effort_mode == "always"
             or (send_effort_mode == "auto" and supports_reasoning_effort(base_url, model_name))
         )
-        effective_effort = effort if should_send_effort else None
 
         payload: dict[str, Any] = {
             "model": model_name,
@@ -689,8 +750,23 @@ class LLMRouter:
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
-        if effective_effort:
-            payload["reasoning_effort"] = effective_effort
+
+        effective_effort: str | None = None
+        thinking_mode_sent: str | None = None
+        if endpoint_supports_thinking:
+            if explicit_disabled:
+                payload["thinking"] = {"type": "disabled"}
+                thinking_mode_sent = "disabled"
+                effective_effort = None
+            elif effort:
+                payload["thinking"] = {"type": "enabled"}
+                payload["reasoning_effort"] = effort
+                thinking_mode_sent = "enabled"
+                effective_effort = effort
+            elif thinking_mode == "enabled":
+                payload["thinking"] = {"type": "enabled"}
+                thinking_mode_sent = "enabled"
+                effective_effort = None
 
         url = f"{base_url}/chat/completions"
         headers = {
@@ -776,10 +852,10 @@ class LLMRouter:
                 estimated_output_tokens=est_out,
             )
 
-        def _compute_cost_usd(usage_obj: LLMUsage | None) -> float | None:
+        def _compute_cost_usd(usage_obj: LLMUsage | None, pricing_model: str = model_name) -> float | None:
             if usage_obj is None or not (usage_obj.input_known and usage_obj.output_known):
                 return None
-            pricing, offpeak_discount = self.settings.get_tier_pricing(tier)
+            pricing, offpeak_discount = self.settings.get_model_pricing(pricing_model)
             c_tokens = usage_obj.cached_tokens if usage_obj.cache_known else 0
             uncached_prompt = max(0, usage_obj.prompt_tokens - c_tokens)
             cost = (
@@ -800,26 +876,31 @@ class LLMRouter:
             usage_known: bool = False,
             cache_known: bool = False,
             usage_obj: LLMUsage | None = None,
+            model_override: str | None = None,
         ) -> UsageReceipt:
             in_known = bool(usage_obj.input_known) if usage_obj else False
             out_known = bool(usage_obj.output_known) if usage_obj else False
             full_known = bool(in_known and out_known)
+            receipt_model = model_override or model_name
             basis: CostEstimateBasis = (
                 usage_obj.cost_estimate_basis if usage_obj is not None else "unknown"
             )
-            cost_val = _compute_cost_usd(usage_obj) if full_known else None
+            cost_val = _compute_cost_usd(usage_obj, receipt_model) if full_known else None
             rec = UsageReceipt(
                 scope_key=scope_key,
                 logical_call_id=lcall_id,
                 attempt_id=f"{lcall_id}:a{attempt_num}",
                 role=role,
-                model=model_name,
+                model=receipt_model,
                 started_at=attempt_started_at,
                 finished_at=datetime.now(timezone.utc),
                 elapsed_ms=round((time.monotonic() - att_t0) * 1000.0, 2),
                 input_tokens=usage_obj.prompt_tokens if (in_known and usage_obj) else None,
                 cached_tokens=usage_obj.cached_tokens if (cache_known and usage_obj) else None,
+                input_cache_hit_tokens=usage_obj.input_cache_hit_tokens if (cache_known and usage_obj) else None,
+                input_cache_miss_tokens=usage_obj.input_cache_miss_tokens if (in_known and cache_known and usage_obj) else None,
                 output_tokens=usage_obj.completion_tokens if (out_known and usage_obj) else None,
+                reasoning_tokens=int(getattr(usage_obj, "reasoning_tokens", 0) or 0) if usage_obj else 0,
                 input_known=in_known,
                 output_known=out_known,
                 usage_known=full_known,
@@ -843,6 +924,7 @@ class LLMRouter:
 
         team_limit_max_attempts = max(max_attempts, 5)
         retried_413 = False
+        retried_unsupported_param = False
         attempt = 0
         client = self._get_or_create_client(self.settings.llm.request_timeout_sec)
         while attempt < team_limit_max_attempts:
@@ -896,6 +978,34 @@ class LLMRouter:
                                 "attempt": attempt + 1,
                             },
                         )
+                        if (
+                            resp.status_code == 400
+                            and not retried_unsupported_param
+                            and self._is_unsupported_thinking_param_error(resp.status_code, resp.text)
+                        ):
+                            retried_unsupported_param = True
+                            payload.pop("reasoning_effort", None)
+                            payload.pop("thinking", None)
+                            effective_effort = None
+                            thinking_mode_sent = None
+                            wire_bytes = serialize_compact_json_bytes(payload)
+                            self._emit_gateway_event(
+                                "llm_gateway_diagnostic",
+                                {
+                                    "action": "strip_unsupported_thinking_param",
+                                    "status_code": 400,
+                                    "detail": resp.text[:240],
+                                    "attempt": attempt + 1,
+                                },
+                            )
+                            _emit_receipt(
+                                attempt_num=attempt + 1,
+                                attempt_started_at=attempt_started_at,
+                                att_t0=att_t0,
+                                status="http_4xx",
+                            )
+                            attempt += 1
+                            continue
                         if gw_err.compress_payload and not retried_413:
                             retried_413 = True
                             _emit_receipt(
@@ -980,6 +1090,7 @@ class LLMRouter:
                             )
                     try:
                         data = resp.json()
+                        resp_model = str(data.get("model") or model_name).strip() or model_name
                         choices = data.get("choices") or []
                         if not choices:
                             raise ValueError("LLM response contained no choices.")
@@ -1011,6 +1122,7 @@ class LLMRouter:
                         usage_known=usage_known,
                         cache_known=cache_known,
                         usage_obj=usage,
+                        model_override=resp_model,
                     )
                     usage.receipts = list(attempt_receipts)
 
@@ -1027,13 +1139,14 @@ class LLMRouter:
                         content=content,
                         tool_calls=tool_calls,
                         usage=usage,
-                        model=model_name,
+                        model=resp_model,
                         tier=tier,
                         finish_reason=str(choice.get("finish_reason") or "stop"),
                         raw_assistant_message=assistant_msg,
                         attempts=attempt + 1,
                         latency_ms=round((time.monotonic() - call_t0) * 1000.0, 2),
                         reasoning_effort_sent=effective_effort,
+                        thinking_mode_sent=thinking_mode_sent,
                         input_known=usage.input_known,
                         output_known=usage.output_known,
                         usage_known=usage_known,
@@ -1138,8 +1251,6 @@ class LLMRouter:
             est_out = 4000
         elif eff_low == "high":
             est_out = 2400
-        elif eff_low == "medium":
-            est_out = 1600
         else:
             est_out = 1000
         return est_prompt, est_out
@@ -1153,11 +1264,17 @@ class LLMRouter:
         challenge_id: str | None = None,
     ) -> tuple[dict[str, Any] | None, LLMUsage, str]:
         """Ask Flash to compact recent epoch history into JSON for CHAP handoff, returning usage."""
-        prompt_tpl = (
+        slot_directive = (
+            "输出 summary_text 时请严格按固定 6 槽位结构压缩："
+            "目标 / 已验证资产 / 凭据引用 / 已接受槽位 / 死路 / 未测边；"
+            "同时保留 JSON 键：summary_text, new_facts, dead_ends, next_priorities。"
+        )
+        base_prompt_tpl = (
             template_path.read_text(encoding="utf-8")
             if template_path and template_path.exists()
             else "Summarize the session into JSON keys: summary_text, new_facts, dead_ends, next_priorities."
         )
+        prompt_tpl = f"{base_prompt_tpl.rstrip()}\n\n{slot_directive}"
         sanitized_recent = [
             {k: v for k, v in m.items() if k != "reasoning_content"}
             for m in recent_messages[-12:]
@@ -1183,7 +1300,8 @@ class LLMRouter:
                 },
             ],
             tools=None,
-            reasoning_effort="low",
+            reasoning_effort=None,
+            thinking_mode="disabled",
             temperature=0.1,
             record_payload=False,
             scope_key=f"chap:{challenge_id or 'unknown'}",
@@ -1224,7 +1342,8 @@ class LLMRouter:
                 },
             ],
             tools=None,
-            reasoning_effort="low",
+            reasoning_effort=None,
+            thinking_mode="disabled",
             temperature=0.1,
             record_payload=False,
             scope_key=f"post_mortem:{challenge.challenge_id}",

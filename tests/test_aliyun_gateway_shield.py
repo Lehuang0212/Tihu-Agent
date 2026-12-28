@@ -30,7 +30,6 @@ def _make_aliyun_settings(tmp_dir: Path, *, max_inflight: int = 4) -> Settings:
     settings.llm.api_key = "test-key"
     settings.llm.base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     settings.llm.fast_model = "qwen3-flash"
-    settings.llm.pro_model = "qwen3-max"
     settings.llm.max_inflight_requests = max_inflight
     settings.llm.strict_aliyun_gateway_shield = True
     settings.llm.max_retries = 2

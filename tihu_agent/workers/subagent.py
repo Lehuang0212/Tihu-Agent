@@ -33,11 +33,16 @@ from tihu_agent.tools.base import (
     BaseTool,
     ToolRegistry,
     ToolResult,
+    execute_tool_calls_two_phase,
     scoped_tool_context,
     terminate_scope_subprocesses,
     truncate_output,
 )
-from tihu_agent.tools.context_tool import archive_overflow_messages
+from tihu_agent.tools.context_tool import (
+    archive_overflow_messages,
+    estimate_messages_tokens,
+    mask_old_tool_observations,
+)
 from tihu_agent.utils.logger import TraceLogger
 
 _WORKER_SNIPPET_EXCLUDED_TOOLS: frozenset[str] = frozenset(
@@ -405,20 +410,25 @@ class SubagentWorker:
                     )
 
                 steps_used = step
+                tier = "fast"
+                worker_effort = getattr(self.settings.budget, "worker_reasoning_effort", "low")
                 resp = await self.llm_router.chat(
-                    tier=tier,
+                    tier="fast",
                     messages=messages,
                     tools=tool_schemas or None,
                     record_payload=False,
                     scope_key=f"{self.budget.run_clock.run_id}:{challenge_id}:subagent",
                     role="subagent",
                     challenge_id=challenge_id,
+                    reasoning_effort=worker_effort,
                 )
+                if hasattr(self.budget, "record_round_trip"):
+                    self.budget.record_round_trip(challenge_id)
                 call_cost = 0.0
                 if resp.receipts:
                     for rec in resp.receipts:
                         accepted, c_delta = self.budget.record_receipt(
-                            self.settings, rec, challenge_id=challenge_id, tier=tier
+                            self.settings, rec, challenge_id=challenge_id, tier="fast"
                         )
                         if accepted and c_delta is not None:
                             call_cost = round(call_cost + c_delta, 8)
@@ -428,7 +438,7 @@ class SubagentWorker:
                     call_cost = self.budget.record_llm_usage(
                         self.settings,
                         challenge_id=challenge_id,
-                        tier=tier,
+                        tier="fast",
                         prompt_tokens=resp.usage.prompt_tokens,
                         cached_tokens=resp.usage.cached_tokens,
                         completion_tokens=resp.usage.completion_tokens,
@@ -436,6 +446,7 @@ class SubagentWorker:
                         cache_known=resp.cache_known,
                         role="subagent",
                         model=resp.model,
+                        reasoning_tokens=int(getattr(resp.usage, "reasoning_tokens", 0) or 0),
                     )
                 total_cost = round(total_cost + call_cost, 8)
                 if self.logger is not None:
@@ -443,14 +454,8 @@ class SubagentWorker:
                         "subagent_llm_call",
                         challenge_id=challenge_id,
                         model=resp.model,
-                        tier=tier,
-                        usage={
-                            "prompt_tokens": resp.usage.prompt_tokens if resp.usage_known else None,
-                            "cached_tokens": resp.usage.cached_tokens if resp.cache_known else None,
-                            "completion_tokens": resp.usage.completion_tokens if resp.usage_known else None,
-                            "usage_known": resp.usage_known,
-                            "cost_usd": call_cost if resp.usage_known else None,
-                        },
+                        tier="fast",
+                        usage=build_usage_log_payload(resp, call_cost),
                         data={"step": step, "tools": [tc.name for tc in resp.tool_calls]},
                     )
 
@@ -492,24 +497,36 @@ class SubagentWorker:
                         full_log_path=full_log,
                     )
 
-                for idx, tc in enumerate(resp.tool_calls):
-                    tool_calls_count += 1
-                    tool = self.registry.get(tc.name)
+                async def _exec_one_sub(_pos: int, tc_item: Any) -> ToolResult:
+                    tool = self.registry.get(tc_item.name)
                     if tool is None:
-                        res = ToolResult(
+                        return ToolResult(
                             ok=False,
-                            summary=f"Tool '{tc.name}' is not enabled in this subagent.",
+                            summary=f"Tool '{tc_item.name}' is not enabled in this subagent.",
                             error="tool_not_allowed",
                         )
-                    else:
-                        exec_kwargs = dict(tc.arguments)
-                        if deadline is not None:
-                            rem = max(0.5, deadline - time.monotonic())
-                            exec_kwargs.setdefault("timeout_sec", rem)
-                        res = await tool.safe_execute(
-                            log_dir=log_dir or self.settings.logs_dir,
-                            **exec_kwargs,
-                        )
+                    exec_kwargs = dict(tc_item.arguments)
+                    if deadline is not None:
+                        rem = max(0.5, deadline - time.monotonic())
+                        exec_kwargs.setdefault("timeout_sec", rem)
+                    return await tool.safe_execute(
+                        log_dir=log_dir or self.settings.logs_dir,
+                        **exec_kwargs,
+                    )
+
+                _sub_parallel = max(1, int(getattr(self.settings.budget, "tool_parallelism", 1) or 1))
+                sub_results, sub_wait_ms = await execute_tool_calls_two_phase(
+                    resp.tool_calls,
+                    _exec_one_sub,
+                    max_parallel=_sub_parallel,
+                )
+                tool_calls_count += len(resp.tool_calls)
+                if hasattr(self.budget, "record_tool_telemetry"):
+                    self.budget.record_tool_telemetry(challenge_id, len(resp.tool_calls), sub_wait_ms)
+
+                # Phase 2: strictly serial ordered post-processing
+                for idx, tc in enumerate(resp.tool_calls):
+                    res = sub_results[idx]
                     content = res.summary
                     if self._broker is not None and hasattr(self._broker, "scrub_secrets") and content:
                         try:
@@ -691,7 +708,7 @@ class SubagentTool(BaseTool):
         "properties": {
             "task": {"type": "string", "description": "Investigation task."},
             "context": {"type": "string", "description": "Paths, URLs, or facts."},
-            "tier": {"type": "string", "enum": ["fast", "pro"], "description": "Model tier (default fast)."},
+            "tier": {"type": "string", "enum": ["fast"], "description": "Model tier (pure Flash: fast only)."},
             "max_steps": {"type": "integer", "description": "Max steps (1-12, default 6)."},
         },
         "required": ["task"],
@@ -756,7 +773,7 @@ class SubagentTool(BaseTool):
         if not task:
             return ToolResult(ok=False, summary="Empty subagent task.", error="empty_task")
         context = str(kwargs.get("context", ""))
-        tier: ModelTier = "pro" if kwargs.get("tier") == "pro" else "fast"
+        tier: ModelTier = "fast"
         max_steps = int(kwargs.get("max_steps", 6))
         timeout_sec = kwargs.get("timeout_sec")
         inner_timeout = max(5.0, float(timeout_sec) - 2.0) if timeout_sec is not None else self.default_timeout_sec - 2.0
@@ -1324,15 +1341,25 @@ class IntentWorker:
 
                     steps_used = step
                     ctx_thr = _resolve_context_thresholds(self.settings, "fast")
-                    messages[:], _arch_id = archive_overflow_messages(
+                    messages[:], _masked_iw = mask_old_tool_observations(
                         messages,
                         logs_dir=log_dir or self.settings.logs_dir,
                         scope_key=worker_scope,
                         challenge_id=challenge.challenge_id,
-                        max_est_tokens=ctx_thr["archive_max_tokens"],
-                        low_watermark_tokens=ctx_thr["low_watermark_tokens"],
-                        keep_recent_turns=ctx_thr["keep_recent_turns"],
+                        min_chars=int(getattr(self.settings.budget, "obs_mask_min_chars", 1500) or 1500),
+                        keep_recent_turns=int(getattr(self.settings.budget, "obs_mask_keep_recent_turns", 6) or 6),
                     )
+                    if estimate_messages_tokens(messages) > ctx_thr["archive_max_tokens"]:
+                        messages[:], _arch_id = archive_overflow_messages(
+                            messages,
+                            logs_dir=log_dir or self.settings.logs_dir,
+                            scope_key=worker_scope,
+                            challenge_id=challenge.challenge_id,
+                            max_est_tokens=ctx_thr["archive_max_tokens"],
+                            low_watermark_tokens=ctx_thr["low_watermark_tokens"],
+                            keep_recent_turns=ctx_thr["keep_recent_turns"],
+                        )
+                    worker_effort_iw = getattr(self.settings.budget, "worker_reasoning_effort", "low")
                     resp = await self.llm_router.chat(
                         tier="fast",
                         messages=messages,
@@ -1341,7 +1368,10 @@ class IntentWorker:
                         scope_key=scope_key,
                         role="intent_worker",
                         challenge_id=challenge.challenge_id,
+                        reasoning_effort=worker_effort_iw,
                     )
+                    if hasattr(self.budget, "record_round_trip"):
+                        self.budget.record_round_trip(challenge.challenge_id)
                     call_cost = 0.0
                     if resp.receipts:
                         for rec in resp.receipts:
@@ -1364,6 +1394,7 @@ class IntentWorker:
                             cache_known=resp.cache_known,
                             role="intent_worker",
                             model=resp.model,
+                            reasoning_tokens=int(getattr(resp.usage, "reasoning_tokens", 0) or 0),
                         )
                     total_cost = round(total_cost + call_cost, 8)
                     if self.logger is not None:
@@ -1372,13 +1403,7 @@ class IntentWorker:
                             challenge_id=challenge.challenge_id,
                             model=resp.model,
                             tier="fast",
-                            usage={
-                                "prompt_tokens": resp.usage.prompt_tokens if resp.input_known else None,
-                                "cached_tokens": resp.usage.cached_tokens if resp.cache_known else None,
-                                "completion_tokens": resp.usage.completion_tokens if resp.output_known else None,
-                                "usage_known": resp.usage_known,
-                                "cost_usd": call_cost if resp.usage_known else None,
-                            },
+                            usage=build_usage_log_payload(resp, call_cost),
                             data={
                                 "intent_id": ticket.intent_id,
                                 "execution_mode": execution_mode,
@@ -1405,24 +1430,39 @@ class IntentWorker:
                     step_had_err = False
                     step_err_sig: str | None = None
                     step_resp_sigs: list[str] = []
-                    for idx, tc in enumerate(resp.tool_calls):
-                        tool_calls_count += 1
-                        tool = self.registry.get(tc.name)
+
+                    async def _exec_one_iw(_pos: int, tc_item: Any) -> ToolResult:
+                        tool = self.registry.get(tc_item.name)
                         if tool is None:
-                            res = ToolResult(
+                            return ToolResult(
                                 ok=False,
-                                summary=f"Tool '{tc.name}' is not allowed in IntentWorker.",
+                                summary=f"Tool '{tc_item.name}' is not allowed in IntentWorker.",
                                 error="tool_not_allowed",
                             )
-                        else:
-                            exec_kwargs = dict(tc.arguments)
-                            if deadline_mono is not None:
-                                rem = max(0.5, deadline_mono - time.monotonic())
-                                exec_kwargs.setdefault("timeout_sec", rem)
-                            res = await tool.safe_execute(
-                                log_dir=log_dir or self.settings.logs_dir,
-                                **exec_kwargs,
-                            )
+                        exec_kwargs = dict(tc_item.arguments)
+                        if deadline_mono is not None:
+                            rem = max(0.5, deadline_mono - time.monotonic())
+                            exec_kwargs.setdefault("timeout_sec", rem)
+                        return await tool.safe_execute(
+                            log_dir=log_dir or self.settings.logs_dir,
+                            **exec_kwargs,
+                        )
+
+                    _iw_parallel = max(1, int(getattr(self.settings.budget, "tool_parallelism", 1) or 1))
+                    iw_results, iw_wait_ms = await execute_tool_calls_two_phase(
+                        resp.tool_calls,
+                        _exec_one_iw,
+                        max_parallel=_iw_parallel,
+                    )
+                    tool_calls_count += len(resp.tool_calls)
+                    if hasattr(self.budget, "record_tool_telemetry"):
+                        self.budget.record_tool_telemetry(
+                            challenge.challenge_id, len(resp.tool_calls), iw_wait_ms
+                        )
+
+                    # Phase 2: strictly serial ordered post-processing
+                    for idx, tc in enumerate(resp.tool_calls):
+                        res = iw_results[idx]
 
                         _validation_errors = {
                             "invalid_url",

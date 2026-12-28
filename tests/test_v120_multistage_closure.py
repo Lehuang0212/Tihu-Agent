@@ -740,29 +740,29 @@ def test_a5_pro_novelty_gate_and_supervisor_slot_filter(tmp_path: Path) -> None:
     bb = Blackboard(challenge_id="nov-1", category="web", total_flags=4, instance_generation=1)
     state = ChallengeCheckpoint(challenge_id="nov-1", category="web", blackboard=bb, instance_generation=1)
 
-    # 1) New direction -> allowed
+    # Pure Flash v1.2.0: pro_novelty_gate_blocked is retired; Hot Boost always allowed
     ok1, r1, d1 = solver._evaluate_pro_takeover_novelty(state, direction_key="sqli_login")
-    assert ok1 is True and r1 == "new_direction_key"
+    assert ok1 is True and r1 == "hot_boost_allowed"
 
     # Simulate used direction + digest
     state.pro_takeover_directions_used.append("sqli_login")
     state.last_takeover_state_digest = d1
     state.last_takeover_exit_abnormal = False
 
-    # 2) Same state digest + same direction -> blocked
+    # 2) Same state digest + same direction -> still allowed under retired novelty gate
     ok2, r2, _ = solver._evaluate_pro_takeover_novelty(state, direction_key="sqli_login")
-    assert ok2 is False and r2 == "pro_novelty_gate_blocked"
+    assert ok2 is True and r2 == "hot_boost_allowed"
 
     # 3) New credential/capability changes state_digest -> allowed
     bb.add_capability(role="app", access_level="api_admin", verified=True)
     ok3, r3, _ = solver._evaluate_pro_takeover_novelty(state, direction_key="sqli_login")
-    assert ok3 is True and r3 == "state_digest_changed"
+    assert ok3 is True and r3 == "hot_boost_allowed"
 
-    # 4) Abnormal exit overrides novelty gate -> allowed
+    # 4) Abnormal exit -> allowed
     state.last_takeover_state_digest = solver._compute_pro_state_digest(bb)
     state.last_takeover_exit_abnormal = True
     ok4, r4, _ = solver._evaluate_pro_takeover_novelty(state, direction_key="sqli_login")
-    assert ok4 is True and r4 == "prior_takeover_exit_abnormal"
+    assert ok4 is True and r4 == "hot_boost_allowed"
 
     # Supervisor filter blocks suggestion to resubmit already-accepted FlagSlot
     bb.bind_accepted_flag_slot(

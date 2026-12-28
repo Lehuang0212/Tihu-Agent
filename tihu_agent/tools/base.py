@@ -1354,3 +1354,115 @@ class AsyncJobRegistry:
 
 
 SHARED_ASYNC_JOB_REGISTRY = AsyncJobRegistry()
+
+
+# ---------------------------------------------------------------------------
+# v1.2.0: Bounded Read-Only Whitelist Two-Phase Ordered Parallel Executor
+# ---------------------------------------------------------------------------
+
+_READONLY_ALWAYS_SAFE_TOOLS = frozenset({"search_docs", "read_context"})
+_READONLY_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_HTTP_STATEFUL_OR_MUTATING_KEYS = frozenset(
+    {
+        "session_name",
+        "cred_ref",
+        "cookies",
+        "data",
+        "json",
+        "json_body",
+        "body",
+        "files",
+        "auth_oracle",
+        "save_to",
+        "download_path",
+        "form_data",
+    }
+)
+
+
+def is_readonly_parallel_safe(tool_name: str, tool_args: dict[str, Any] | None) -> bool:
+    """Return True ONLY for strictly read-only, stateless, side-effect-free tool calls."""
+    name = (tool_name or "").strip()
+    if name in _READONLY_ALWAYS_SAFE_TOOLS:
+        return True
+    if name != "http_client":
+        return False
+    args = tool_args if isinstance(tool_args, dict) else {}
+    raw_method = args.get("method", "GET")
+    method = str(raw_method if raw_method is not None else "GET").strip().upper() or "GET"
+    if method not in _READONLY_HTTP_METHODS:
+        return False
+    for key in _HTTP_STATEFUL_OR_MUTATING_KEYS:
+        if key in args and args[key] not in (None, "", {}, []):
+            return False
+    return True
+
+
+async def execute_tool_calls_two_phase(
+    tool_calls: list[Any],
+    execute_one: Any,
+    *,
+    max_parallel: int = 1,
+) -> tuple[list[Any], float]:
+    """Execute tool calls in Phase 1 (bounded parallel read-only batches, serial barriers).
+
+    Consecutive `is_readonly_parallel_safe(...)` calls are grouped into a parallel
+    batch bounded by `asyncio.Semaphore(max(1, int(max_parallel)))`. Non-whitelisted
+    calls execute strictly serially in place as barriers.
+
+    Returns `(results_in_original_order, tool_wait_ms)` so the caller can perform
+    Phase 2 post-processing (secret scrubbing, TSG ingest, Blackboard updates,
+    telemetry, and appending `role="tool"` messages) STRICTLY SERIALLY in exact
+    `tool_calls` index order.
+    """
+    n = len(tool_calls)
+    if n == 0:
+        return [], 0.0
+
+    cap = max(1, int(max_parallel or 1))
+    results: list[Any] = [None] * n
+    t_start = time.perf_counter()
+
+    # Build contiguous segments: ("parallel", [indices]) or ("serial", [idx])
+    segments: list[tuple[bool, list[int]]] = []
+    idx = 0
+    while idx < n:
+        tc = tool_calls[idx]
+        tc_name = str(getattr(tc, "name", "") or "")
+        tc_args = getattr(tc, "arguments", None)
+        if cap > 1 and is_readonly_parallel_safe(tc_name, tc_args):
+            batch: list[int] = [idx]
+            idx += 1
+            while idx < n:
+                nxt = tool_calls[idx]
+                if is_readonly_parallel_safe(
+                    str(getattr(nxt, "name", "") or ""),
+                    getattr(nxt, "arguments", None),
+                ):
+                    batch.append(idx)
+                    idx += 1
+                else:
+                    break
+            segments.append((len(batch) > 1, batch))
+        else:
+            segments.append((False, [idx]))
+            idx += 1
+
+    for is_parallel, indices in segments:
+        if not is_parallel:
+            i = indices[0]
+            results[i] = await execute_one(i, tool_calls[i])
+            continue
+        sem = asyncio.Semaphore(cap)
+
+        async def _run_bounded(pos: int) -> tuple[int, Any]:
+            async with sem:
+                res = await execute_one(pos, tool_calls[pos])
+                return pos, res
+
+        pairs = await asyncio.gather(*(_run_bounded(i) for i in indices))
+        for pos, res in pairs:
+            results[pos] = res
+
+    wait_ms = round((time.perf_counter() - t_start) * 1000.0, 3)
+    return results, wait_ms

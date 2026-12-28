@@ -216,15 +216,18 @@ class TestKvCacheAndNonceFence(unittest.IsolatedAsyncioTestCase):
             s_thr = _make_settings(ws_a)
             s_thr.tiers = {
                 "fast": ModelTierConfig(model="fast-1m", max_context_tokens=1_000_000),
-                "pro": ModelTierConfig(model="pro-64k", max_context_tokens=64_000),
             }
             thr_1m = resolve_context_thresholds(s_thr, "fast")
             self.assertEqual(thr_1m["archive_max_tokens"], 160000)
-            self.assertEqual(thr_1m["archive_low_watermark_tokens"], 100000)
+            self.assertEqual(thr_1m["archive_low_watermark_tokens"], 80000)
             self.assertEqual(thr_1m["archive_keep_recent_turns"], 8)
             self.assertEqual(thr_1m["chap_token_threshold"], 220000)
 
-            thr_64k = resolve_context_thresholds(s_thr, "pro")
+            s_thr_64k = _make_settings(ws_a)
+            s_thr_64k.tiers = {
+                "fast": ModelTierConfig(model="fast-64k", max_context_tokens=64_000),
+            }
+            thr_64k = resolve_context_thresholds(s_thr_64k, "fast")
             self.assertLess(thr_64k["archive_low_watermark_tokens"], thr_64k["archive_max_tokens"])
             self.assertLess(thr_64k["archive_max_tokens"], thr_64k["chap_token_threshold"])
             self.assertLess(thr_64k["chap_token_threshold"], 64_000)

@@ -19,9 +19,13 @@ from tihu_agent.tools.base import (
 
 _ARCHIVE_SUBDIR = "context_archives"
 _DEFAULT_KEEP_RECENT_TURNS = 4
+_DEFAULT_OBS_MASK_MIN_CHARS = 1500
+_DEFAULT_OBS_MASK_KEEP_RECENT_TURNS = 6
 _DEFAULT_MAX_EST_TOKENS = 42000
 _MAX_READ_LIMIT = 20
 _SAFE_ID_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+_MASKED_OBS_PREFIX = "[已落盘:"
+_FULL_LOG_PATH_RE = re.compile(r"\[full_log_path=([^\r\n\]]+)\]")
 
 
 def _sanitize_component(value: str) -> str:
@@ -309,34 +313,173 @@ def archive_overflow_messages(
     return [*prefix, index_msg, *keep_msgs], archive_id
 
 
+def _resolve_scope_cid(scope_key: str, challenge_id: str | None = None) -> str:
+    raw_cid = (challenge_id or "").strip()
+    if not raw_cid:
+        if "::" in scope_key:
+            raw_cid = scope_key.split("::", 1)[0]
+        else:
+            active_s = get_active_tool_scope()
+            raw_cid = active_s.split("::", 1)[0] if active_s else scope_key
+    return _sanitize_component(raw_cid)
+
+
+def _is_within_dir(path: Path, base_dir: Path) -> bool:
+    try:
+        path.resolve().relative_to(base_dir.resolve())
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+def mask_old_tool_observations(
+    messages: list[dict[str, Any]],
+    *,
+    logs_dir: Path | str,
+    scope_key: str,
+    challenge_id: str | None = None,
+    min_chars: int = _DEFAULT_OBS_MASK_MIN_CHARS,
+    keep_recent_turns: int = _DEFAULT_OBS_MASK_KEEP_RECENT_TURNS,
+) -> tuple[list[dict[str, Any]], int]:
+    """Losslessly mask oversized old `role="tool"` observations onto disk.
+
+    Invariants:
+    - `messages[:2]` are NEVER modified (byte-for-byte identical for KV-Cache).
+    - Uses `_split_into_turns(messages[2:])` so `assistant(tool_calls)` and all of
+      its `role="tool"` responses remain atomic, and `reasoning_content` is preserved
+      on every assistant message.
+    - The most recent `keep_recent_turns` turns stay completely untouched.
+    - Already-masked observations (`[已落盘:`) are skipped (idempotent).
+    - Returns `(new_messages, masked_count)`.
+    """
+    if len(messages) <= 2:
+        return messages, 0
+
+    prefix = messages[:2]
+    tail = messages[2:]
+    turns = _split_into_turns(tail)
+    keep_n = max(1, int(keep_recent_turns))
+    if len(turns) <= keep_n:
+        return messages, 0
+
+    threshold = max(1, int(min_chars))
+    cutoff = len(turns) - keep_n
+    cid_part = _resolve_scope_cid(scope_key, challenge_id)
+    obs_dir = Path(logs_dir) / _ARCHIVE_SUBDIR / cid_part
+
+    masked_count = 0
+    new_turns: list[list[dict[str, Any]]] = []
+    obs_idx = 0
+
+    for turn_idx, group in enumerate(turns):
+        if turn_idx >= cutoff:
+            new_turns.append(group)
+            continue
+        new_group: list[dict[str, Any]] = []
+        for msg in group:
+            obs_idx += 1
+            if msg.get("role") != "tool":
+                new_group.append(msg)
+                continue
+            content = msg.get("content")
+            if not isinstance(content, str) or len(content) <= threshold:
+                new_group.append(msg)
+                continue
+            if content.lstrip().startswith(_MASKED_OBS_PREFIX):
+                new_group.append(msg)
+                continue
+
+            raw_bytes = content.encode("utf-8", errors="replace")
+            sha8 = hashlib.sha256(raw_bytes).hexdigest()[:8]
+            chosen_path: Path | None = None
+
+            m_log = _FULL_LOG_PATH_RE.search(content)
+            if m_log:
+                cand_str = m_log.group(1).strip().strip('"').strip("'")
+                if cand_str:
+                    cand_path = Path(cand_str)
+                    try:
+                        if cand_path.is_file() and _is_within_dir(cand_path, obs_dir):
+                            chosen_path = cand_path.resolve()
+                    except OSError:
+                        chosen_path = None
+
+            if chosen_path is None:
+                obs_dir.mkdir(parents=True, exist_ok=True)
+                target_path = obs_dir / f"obs_{sha8}_{obs_idx}.log"
+                if not target_path.exists():
+                    target_path.write_text(content, encoding="utf-8")
+                chosen_path = target_path.resolve()
+
+            replacement_msg = dict(msg)
+            replacement_msg["content"] = (
+                f"{_MASKED_OBS_PREFIX} {chosen_path} | bytes={len(raw_bytes)} | sha256={sha8}]"
+            )
+            new_group.append(replacement_msg)
+            masked_count += 1
+        new_turns.append(new_group)
+
+    if masked_count == 0:
+        return messages, 0
+    return [*prefix, *(m for g in new_turns for m in g)], masked_count
+
+
+_NON_CID_SCOPE_SEGMENT_RE = re.compile(
+    r"^(?:gen=\d+|g\d+|react|continuous|continuous_resume|supervisor|subagent|worker|deep|hot_boost|pro_takeover)$",
+    re.IGNORECASE,
+)
+
+
+def _extract_allowed_challenge_ids(scope_key: str) -> tuple[str, ...]:
+    """Extract allowed sanitized challenge_id component(s) from a `::`-delimited scope key.
+
+    Supports both `<challenge_id>::gen=<n>` (parts[0]) and `<run_id>::<challenge_id>::g<n>::...`
+    (parts[1]) while keeping strict isolation against other challenges.
+    """
+    parts = [p.strip() for p in (scope_key or "default").split("::") if p.strip()]
+    if not parts:
+        return ("default",)
+    allowed: list[str] = [_sanitize_component(parts[0])]
+    if len(parts) >= 2 and not _NON_CID_SCOPE_SEGMENT_RE.match(parts[1]):
+        cand = _sanitize_component(parts[1])
+        if cand and cand not in allowed:
+            allowed.append(cand)
+    return tuple(allowed)
+
+
 class ReadContextTool(BaseTool):
-    """Scoped read-only pagination reader for archived conversation slices."""
+    """Scoped read-only pagination reader for archived conversation slices and masked observations."""
 
     name = "read_context"
     description = (
-        "Read paginated historical turns from a context archive created during this challenge "
-        "(read_context). Enforces challenge-scope isolation and max 20 records per call."
-        " 选用铁律：只读本挑战归档历史；查工作区源码/原始日志用 code_inspect。"
+        "Read paginated historical turns from a context archive or a masked tool observation "
+        "file (`[已落盘: ...]`) created during this challenge (read_context). Enforces "
+        "challenge-scope isolation and max 20 records/lines per call."
+        " 选用铁律：只读本挑战归档历史或已落盘工具观察；查工作区源码/原始日志用 code_inspect。"
     )
     parameters_schema = {
         "type": "object",
         "properties": {
             "archive_id": {
                 "type": "string",
-                "description": "Archive identifier shown in [上下文归档索引].",
+                "description": "Archive identifier shown in [上下文归档索引], or obs_<sha8>_<idx>.log filename.",
+            },
+            "log_path": {
+                "type": "string",
+                "description": "Persisted observation log path shown in [已落盘: <log_path> | ...].",
             },
             "offset": {
                 "type": "integer",
-                "description": "0-based record offset to start reading from.",
+                "description": "0-based record/line offset to start reading from.",
                 "default": 0,
             },
             "limit": {
                 "type": "integer",
-                "description": "Max number of records to return (1-20, default 10).",
+                "description": "Max number of records/lines to return (1-20, default 10).",
                 "default": 10,
             },
         },
-        "required": ["archive_id"],
+        "required": [],
     }
 
     def __init__(self, logs_dir: Path | str = "workspace_data/logs") -> None:
@@ -345,8 +488,122 @@ class ReadContextTool(BaseTool):
     def set_logs_dir(self, logs_dir: Path | str) -> None:
         self._logs_dir = Path(logs_dir)
 
+    def _read_obs_file(
+        self,
+        *,
+        candidate_path: Path,
+        base_logs: Path,
+        log_dir: Path | None,
+        active_cid: str | None,
+        allowed_cids: tuple[str, ...] = (),
+        offset: int,
+        limit: int,
+    ) -> ToolResult:
+        try:
+            resolved = candidate_path.resolve()
+        except OSError:
+            return ToolResult(ok=False, summary="Invalid observation log path.", error="invalid_log_path")
+
+        roots = [base_logs / _ARCHIVE_SUBDIR]
+        if log_dir is not None:
+            alt_root = Path(log_dir) / _ARCHIVE_SUBDIR
+            if alt_root != roots[0]:
+                roots.append(alt_root)
+
+        eff_cids = allowed_cids or ((active_cid,) if active_cid else ())
+        if eff_cids:
+            scoped_roots = [r / cid for r in roots for cid in eff_cids]
+            in_any_archive_root = any(_is_within_dir(resolved, r) for r in roots)
+            in_active_scope = any(_is_within_dir(resolved, sr) for sr in scoped_roots)
+            if not in_active_scope:
+                return ToolResult(
+                    ok=False,
+                    summary=(
+                        f"Access denied: observation log `{candidate_path}` does not belong to "
+                        f"current challenge scope `{eff_cids[0]}`."
+                    ),
+                    error="scope_violation",
+                )
+            if not in_any_archive_root:
+                return ToolResult(
+                    ok=False,
+                    summary=(
+                        f"Access denied: observation log `{candidate_path}` is outside the "
+                        f"scoped archive directory."
+                    ),
+                    error="scope_violation",
+                )
+        else:
+            if not any(_is_within_dir(resolved, r) for r in roots):
+                return ToolResult(
+                    ok=False,
+                    summary=(
+                        f"Access denied: observation log `{candidate_path}` is outside the "
+                        f"archive directory."
+                    ),
+                    error="scope_violation",
+                )
+
+        if not resolved.is_file():
+            return ToolResult(
+                ok=False,
+                summary=f"Observation log not found: {candidate_path}",
+                error="archive_not_found",
+            )
+
+        with resolved.open("r", encoding="utf-8", errors="replace") as fh:
+            sliced = [ln.rstrip("\r\n") for ln in itertools.islice(fh, offset, offset + limit)]
+            has_more = bool(fh.readline())
+
+        header = (
+            f"ObservationLog={resolved.name} | limit={limit} | has_more={has_more} | "
+            f"showing={offset}..{offset + len(sliced) - 1 if sliced else offset}"
+        )
+        body = "\n".join(f"[{offset + i}] {line}" for i, line in enumerate(sliced))
+        text = f"{header}\n{body}" if body else header
+        summary, truncated, full_log = truncate_output(
+            text,
+            max_chars=MAX_TOOL_SUMMARY_CHARS,
+            log_dir=log_dir or base_logs,
+            tool_name=self.name,
+        )
+        return ToolResult(
+            ok=True,
+            summary=summary,
+            truncated=truncated,
+            full_log_path=full_log or str(resolved),
+        )
+
     async def execute(self, *, log_dir: Path | None = None, **kwargs: Any) -> ToolResult:
         archive_id = str(kwargs.get("archive_id") or "").strip()
+        log_path_arg = str(kwargs.get("log_path") or "").strip()
+
+        base_logs = self._logs_dir
+        active_scope = get_active_tool_scope()
+        active_cid = _extract_challenge_id(active_scope) if active_scope else None
+        allowed_cids = _extract_allowed_challenge_ids(active_scope) if active_scope else ()
+
+        try:
+            offset = max(0, int(kwargs.get("offset", 0)))
+        except (TypeError, ValueError):
+            offset = 0
+        try:
+            limit = max(1, min(int(kwargs.get("limit", 10)), _MAX_READ_LIMIT))
+        except (TypeError, ValueError):
+            limit = 10
+
+        # Branch 1: Explicit `log_path` for masked tool observation read-back
+        if log_path_arg:
+            return self._read_obs_file(
+                candidate_path=Path(log_path_arg),
+                base_logs=base_logs,
+                log_dir=log_dir,
+                active_cid=active_cid,
+                allowed_cids=allowed_cids,
+                offset=offset,
+                limit=limit,
+            )
+
         if not archive_id or "/" in archive_id or "\\" in archive_id or ".." in archive_id:
             return ToolResult(
                 ok=False,
@@ -360,15 +617,39 @@ class ReadContextTool(BaseTool):
                 error="invalid_archive_id",
             )
 
-        base_logs = self._logs_dir
+        # Branch 2: `archive_id` referencing a masked observation filename (`obs_*.log`)
+        if archive_id.startswith("obs_") and archive_id.endswith(".log"):
+            search_dirs: list[Path] = []
+            if allowed_cids:
+                for cid in allowed_cids:
+                    search_dirs.append(base_logs / _ARCHIVE_SUBDIR / cid)
+                    if log_dir is not None:
+                        search_dirs.append(Path(log_dir) / _ARCHIVE_SUBDIR / cid)
+            else:
+                search_dirs.append(base_logs / _ARCHIVE_SUBDIR)
+            for sdir in search_dirs:
+                cand = sdir / archive_id
+                if cand.is_file():
+                    return self._read_obs_file(
+                        candidate_path=cand,
+                        base_logs=base_logs,
+                        log_dir=log_dir,
+                        active_cid=active_cid,
+                        allowed_cids=allowed_cids,
+                        offset=offset,
+                        limit=limit,
+                    )
+            return ToolResult(
+                ok=False,
+                summary=f"Observation log not found in current scope: {archive_id}",
+                error="archive_not_found",
+            )
+
         archive_path = base_logs / _ARCHIVE_SUBDIR / f"{archive_id}.jsonl"
         if not archive_path.is_file() and log_dir is not None:
             alt_path = Path(log_dir) / _ARCHIVE_SUBDIR / f"{archive_id}.jsonl"
             if alt_path.is_file():
                 archive_path = alt_path
-
-        active_scope = get_active_tool_scope()
-        active_cid = _extract_challenge_id(active_scope) if active_scope else None
 
         if not archive_path.is_file():
             if active_cid and not archive_id.startswith(f"{active_cid}__"):
@@ -385,15 +666,6 @@ class ReadContextTool(BaseTool):
                 summary=f"Archive not found: {archive_id}",
                 error="archive_not_found",
             )
-
-        try:
-            offset = max(0, int(kwargs.get("offset", 0)))
-        except (TypeError, ValueError):
-            offset = 0
-        try:
-            limit = max(1, min(int(kwargs.get("limit", 10)), _MAX_READ_LIMIT))
-        except (TypeError, ValueError):
-            limit = 10
 
         with archive_path.open("r", encoding="utf-8", errors="replace") as fh:
             first_line = fh.readline()

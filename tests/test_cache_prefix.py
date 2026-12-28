@@ -146,7 +146,6 @@ class TestCachePrefix(unittest.IsolatedAsyncioTestCase):
             settings.ensure_directories()
 
             self.assertEqual(settings.llm.fast_model, "deepseek-flash")
-            self.assertEqual(settings.llm.pro_model, "deepseek-v4-pro")
 
             adapter = MockAdapter(
                 challenges=[
@@ -239,8 +238,8 @@ class TestCachePrefix(unittest.IsolatedAsyncioTestCase):
             challenges = await adapter.list_challenges()
             outcome = await solver.solve_challenge(challenges[0])
             self.assertTrue(outcome.solved)
-            # Both Pro (Turn 1 planning) and Flash (Turn 2 execution) are invoked in the same run
-            self.assertEqual(models_called, ["deepseek-v4-pro", "deepseek-flash"])
+            # Pure Flash v1.2.0: all turns stay on deepseek-flash
+            self.assertEqual(models_called, ["deepseek-flash", "deepseek-flash"])
 
     async def test_http_4xx_includes_response_body_snippet_without_retries(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

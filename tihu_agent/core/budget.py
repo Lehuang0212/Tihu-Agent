@@ -40,6 +40,12 @@ class ChallengeBudgetStats(BaseModel):
     prompt_tokens: int = 0
     cached_tokens: int = 0
     completion_tokens: int = 0
+    reasoning_tokens: int = 0
+    input_cache_hit_tokens: int = 0
+    input_cache_miss_tokens: int = 0
+    tool_calls_count: int = 0
+    tool_wait_ms: float = 0.0
+    round_trips: int = 0
     cost_usd: float = 0.0
     elapsed_sec: float = 0.0
     cost_limit_multiplier: float = 1.0
@@ -59,6 +65,12 @@ class BudgetTracker(BaseModel):
     total_prompt_tokens: int = 0
     total_cached_tokens: int = 0
     total_completion_tokens: int = 0
+    total_reasoning_tokens: int = 0
+    total_input_cache_hit_tokens: int = 0
+    total_input_cache_miss_tokens: int = 0
+    total_tool_calls: int = 0
+    total_tool_wait_ms: float = 0.0
+    total_round_trips: int = 0
     total_cost_usd: float = 0.0
     wait_window_cost_usd: float = 0.0
     reserved_usd: float = 0.0
@@ -97,7 +109,7 @@ class BudgetTracker(BaseModel):
     def estimate_reservation_usd(
         self,
         settings: Settings,
-        tier: Literal["fast", "pro"],
+        tier: Literal["fast"] = "fast",
         *,
         estimated_prompt_tokens: int = 4000,
         estimated_output_tokens: int = 800,
@@ -116,7 +128,7 @@ class BudgetTracker(BaseModel):
         settings: Settings,
         *,
         reservation_id: str,
-        tier: Literal["fast", "pro"],
+        tier: Literal["fast"] = "fast",
         challenge_id: str | None = None,
         estimated_cost_usd: float | None = None,
         cost_limit_multiplier: float | None = None,
@@ -198,7 +210,7 @@ class BudgetTracker(BaseModel):
         reservation_id: str,
         receipt: UsageReceipt,
         challenge_id: str,
-        tier: Literal["fast", "pro"] | None = None,
+        tier: Literal["fast"] | None = None,
     ) -> tuple[bool, float | None]:
         """Atomically record receipt and release its reservation with zero gap."""
         with self._sync_lock:
@@ -232,13 +244,18 @@ class BudgetTracker(BaseModel):
     def estimate_call_cost(
         self,
         settings: Settings,
-        tier: Literal["fast", "pro"],
-        prompt_tokens: int,
-        cached_tokens: int,
-        completion_tokens: int,
+        tier: Literal["fast"] = "fast",
+        prompt_tokens: int = 0,
+        cached_tokens: int = 0,
+        completion_tokens: int = 0,
+        *,
+        model: str | None = None,
     ) -> float:
         """Compute USD cost applying 1/50 cache discount and optional off-peak discount."""
-        pricing, offpeak_discount = settings.get_tier_pricing(tier)
+        if model:
+            pricing, offpeak_discount = settings.get_model_pricing(model)
+        else:
+            pricing, offpeak_discount = settings.get_tier_pricing(tier)
         uncached_prompt = max(0, prompt_tokens - cached_tokens)
         cost = (
             (uncached_prompt / 1_000_000.0) * pricing.input
@@ -258,6 +275,17 @@ class BudgetTracker(BaseModel):
         pt = int(receipt.input_tokens or 0) * sign
         ct = (int(receipt.cached_tokens or 0) if receipt.cache_known else 0) * sign
         ot = int(receipt.output_tokens or 0) * sign
+        rt = int(getattr(receipt, "reasoning_tokens", 0) or 0) * sign
+        hit = (
+            int(receipt.input_cache_hit_tokens)
+            if receipt.input_cache_hit_tokens is not None
+            else (int(receipt.cached_tokens or 0) if receipt.cache_known else 0)
+        ) * sign
+        miss = (
+            int(receipt.input_cache_miss_tokens)
+            if receipt.input_cache_miss_tokens is not None
+            else max(0, int(receipt.input_tokens or 0) - (int(receipt.cached_tokens or 0) if receipt.cache_known else 0))
+        ) * sign
         cost = float(receipt.cost_usd or 0.0) * sign
         if receipt.cost_estimate_basis == "upper_bound":
             self.upper_bound_calls = max(0, self.upper_bound_calls + sign)
@@ -265,13 +293,45 @@ class BudgetTracker(BaseModel):
         self.total_prompt_tokens = max(0, self.total_prompt_tokens + pt)
         self.total_cached_tokens = max(0, self.total_cached_tokens + ct)
         self.total_completion_tokens = max(0, self.total_completion_tokens + ot)
+        self.total_reasoning_tokens = max(0, self.total_reasoning_tokens + rt)
+        if receipt.cache_known:
+            self.total_input_cache_hit_tokens = max(0, self.total_input_cache_hit_tokens + hit)
+            self.total_input_cache_miss_tokens = max(0, self.total_input_cache_miss_tokens + miss)
         self.total_cost_usd = round(max(0.0, self.total_cost_usd + cost), 8)
 
         cstats = self.get_challenge_stats(challenge_id)
         cstats.prompt_tokens = max(0, cstats.prompt_tokens + pt)
         cstats.cached_tokens = max(0, cstats.cached_tokens + ct)
         cstats.completion_tokens = max(0, cstats.completion_tokens + ot)
+        cstats.reasoning_tokens = max(0, cstats.reasoning_tokens + rt)
+        if receipt.cache_known:
+            cstats.input_cache_hit_tokens = max(0, cstats.input_cache_hit_tokens + hit)
+            cstats.input_cache_miss_tokens = max(0, cstats.input_cache_miss_tokens + miss)
         cstats.cost_usd = round(max(0.0, cstats.cost_usd + cost), 8)
+
+    def record_tool_telemetry(
+        self,
+        challenge_id: str,
+        tool_calls_count: int,
+        tool_wait_ms: float,
+    ) -> None:
+        """Record tool invocation counts and wall-clock wait time for a challenge."""
+        calls = max(0, int(tool_calls_count))
+        wait_ms = max(0.0, float(tool_wait_ms))
+        with self._sync_lock:
+            self.total_tool_calls += calls
+            self.total_tool_wait_ms = round(self.total_tool_wait_ms + wait_ms, 2)
+            cstats = self.get_challenge_stats(challenge_id)
+            cstats.tool_calls_count += calls
+            cstats.tool_wait_ms = round(cstats.tool_wait_ms + wait_ms, 2)
+
+    def record_round_trip(self, challenge_id: str, count: int = 1) -> None:
+        """Record LLM round trips for a challenge."""
+        inc = max(0, int(count))
+        with self._sync_lock:
+            self.total_round_trips += inc
+            cstats = self.get_challenge_stats(challenge_id)
+            cstats.round_trips += inc
 
     def record_receipt(
         self,
@@ -279,24 +339,22 @@ class BudgetTracker(BaseModel):
         receipt: UsageReceipt,
         *,
         challenge_id: str,
-        tier: Literal["fast", "pro"] | None = None,
+        tier: Literal["fast"] | None = None,
     ) -> tuple[bool, float | None]:
         """Record a physical HTTP attempt receipt idempotently or upgrade a partial/unknown one.
 
         Returns (accepted_or_upgraded, cost_delta_or_none). Missing/partial usage stays
         usage_known=False, cost_usd=None and is NEVER silently recorded as $0.
         """
-        inferred_tier: Literal["fast", "pro"] = tier or (
-            "pro" if "pro" in receipt.model.lower() else "fast"
-        )
         full_known = bool(receipt.input_known and receipt.output_known)
         if full_known and receipt.cost_usd is None:
             receipt.cost_usd = self.estimate_call_cost(
                 settings,
-                inferred_tier,
+                tier or "fast",
                 int(receipt.input_tokens or 0),
                 int(receipt.cached_tokens or 0) if receipt.cache_known else 0,
                 int(receipt.output_tokens or 0),
+                model=receipt.model,
             )
             receipt.cost_estimate_basis = "observed" if receipt.cache_known else "upper_bound"
             receipt.usage_known = True
@@ -325,10 +383,11 @@ class BudgetTracker(BaseModel):
         settings: Settings,
         *,
         challenge_id: str,
-        tier: Literal["fast", "pro"],
+        tier: Literal["fast"] = "fast",
         prompt_tokens: int,
         cached_tokens: int,
         completion_tokens: int,
+        reasoning_tokens: int = 0,
         usage_known: bool = True,
         cache_known: bool = True,
         attempt_id: str | None = None,
@@ -338,7 +397,7 @@ class BudgetTracker(BaseModel):
     ) -> float:
         aid = attempt_id or f"att_{uuid4().hex[:12]}"
         lcid = logical_call_id or f"call_{uuid4().hex[:10]}"
-        resolved_model = model or (settings.llm.pro_model if tier == "pro" else settings.llm.fast_model)
+        resolved_model = model or settings.llm.fast_model
         rec = UsageReceipt(
             scope_key=f"{self.run_clock.run_id}:{challenge_id}",
             logical_call_id=lcid,
@@ -348,6 +407,7 @@ class BudgetTracker(BaseModel):
             input_tokens=prompt_tokens if usage_known else None,
             cached_tokens=cached_tokens if (usage_known and cache_known) else None,
             output_tokens=completion_tokens if usage_known else None,
+            reasoning_tokens=max(0, int(reasoning_tokens or 0)),
             usage_known=usage_known,
             cache_known=cache_known,
             status="ok",

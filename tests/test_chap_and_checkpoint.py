@@ -356,10 +356,10 @@ class TestChapAndCheckpoint(unittest.IsolatedAsyncioTestCase):
             challenges = await adapter.list_challenges()
             outcome = await orch.solver.solve_challenge(challenges[0])
             self.assertTrue(outcome.solved)
-            # Step 1: Pro -> Step 2: Fast (stagnant=1) -> Step 3: Fast (stagnant=2 -> escalate!) -> Step 4: Pro
+            # Pure Flash v1.2.0: all 4 steps stay on deepseek-flash
             self.assertEqual(
                 models_seen,
-                ["deepseek-v4-pro", "deepseek-flash", "deepseek-flash", "deepseek-v4-pro"],
+                ["deepseek-flash", "deepseek-flash", "deepseek-flash", "deepseek-flash"],
             )
 
             # Pre-start budget check: exhausted challenge must NOT call start_challenge()

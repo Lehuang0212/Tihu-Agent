@@ -107,9 +107,9 @@ class TestV04CairnAndOrchestrator(unittest.IsolatedAsyncioTestCase):
                 tools = body.get("tools") or []
                 tool_msgs = [m for m in msgs if m.get("role") == "tool"]
 
-                # Phase 2: Pro Reasoner (strictly static system + challenge card + dynamic state, no tools)
+                # Phase 2: Reasoner (pure Flash v1.2.0: always fast_model, no tools)
                 if not tools and "Reasoner" in sys_txt:
-                    self.assertEqual(body["model"], settings.llm.pro_model)
+                    self.assertEqual(body["model"], settings.llm.fast_model)
                     if len(msgs) > 3 or any(m.get("role") in ("assistant", "tool") for m in msgs):
                         reasoner_saw_history = True
                     decision = {
@@ -573,8 +573,8 @@ class TestV04CairnAndOrchestrator(unittest.IsolatedAsyncioTestCase):
                             "usage": {"prompt_tokens": 100, "completion_tokens": 30},
                         },
                     )
-                if "## 深度 Pro 专项排障" in runtime_txt:
-                    self.assertEqual(body["model"], settings.llm.pro_model)
+                if "## 深度 Pro 专项排障" in runtime_txt or "Hot Boost" in runtime_txt or "突破指令" in runtime_txt:
+                    self.assertEqual(body["model"], settings.llm.fast_model)
                     deep_pro_used = True
                     return httpx.Response(
                         200,

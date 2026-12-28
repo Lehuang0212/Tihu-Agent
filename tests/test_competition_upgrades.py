@@ -471,19 +471,12 @@ class TestCompetitionUpgrades(unittest.IsolatedAsyncioTestCase):
             spec = (await adapter.list_challenges())[0]
             outcome = await solver.solve_challenge(spec, phase="attack", max_steps_this_slice=8)
             self.assertEqual(outcome.status, "solved")
-            # Models seen: Step1=pro, Step2=fast, Step3=fast, Step4=pro (escalated!), Subagent(2 calls)=pro, Step5=pro (streak=1<3)
+            # Pure Flash v1.2.0: all steps and subagent calls stay on fast_model
             self.assertEqual(
                 seen_models,
-                [
-                    settings.llm.pro_model,
-                    settings.llm.fast_model,
-                    settings.llm.fast_model,
-                    settings.llm.pro_model,
-                    settings.llm.pro_model,
-                    settings.llm.pro_model,
-                    settings.llm.pro_model,
-                ],
+                [settings.llm.fast_model] * len(seen_models),
             )
+            self.assertGreaterEqual(len(seen_models), 5)
 
     def test_dockerfile_contains_competition_tools_and_playwright(self) -> None:
         text = (PROJECT_ROOT / "Dockerfile").read_text(encoding="utf-8")

@@ -552,8 +552,8 @@ class TestV05Leap(unittest.IsolatedAsyncioTestCase):
                             "usage": {"prompt_tokens": 100, "completion_tokens": 20},
                         },
                     )
-                if "Pro 王牌接管攻坚" in runtime_txt:
-                    self.assertEqual(body["model"], settings.llm.pro_model)
+                if "Pro 王牌接管攻坚" in runtime_txt or "Hot Boost" in runtime_txt or "突破指令" in runtime_txt:
+                    self.assertEqual(body["model"], settings.llm.fast_model)
                     pro_takeover_calls += 1
                     if len(tool_msgs) == 0:
                         tc = {
@@ -637,7 +637,7 @@ class TestV05Leap(unittest.IsolatedAsyncioTestCase):
             outcome = await solver.solve_challenge(spec, macro_stage="revisit", max_cairn_rounds=4)
             self.assertTrue(outcome.solved)
             self.assertGreaterEqual(pro_takeover_calls, 1)
-            self.assertTrue(any(r.role == "pro_takeover" for r in budget.ledger.receipts.values()))
+            self.assertTrue(any(r.role in ("hot_boost", "pro_takeover") for r in budget.ledger.receipts.values()))
 
             # Hardened _verify_flag_candidate blocks example-prefixed pseudo flags
             obs_fake = IntentObservation(

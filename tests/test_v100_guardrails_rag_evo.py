@@ -57,7 +57,6 @@ def _make_settings(ws: Path, *, solver_mode: str = "continuous") -> Settings:
     settings.llm.api_key = "test-key"
     settings.llm.base_url = "https://api.deepseek.com/v1"
     settings.llm.fast_model = "deepseek-chat"
-    settings.llm.pro_model = "deepseek-reasoner"
     settings.budget.solver_mode = solver_mode
     settings.budget.continuous_min_steps_before_stop = 0
     settings.budget.continuous_max_steps_per_slice = 20

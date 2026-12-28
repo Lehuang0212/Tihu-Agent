@@ -101,9 +101,9 @@ class TestEndToEndMock(unittest.IsolatedAsyncioTestCase):
                                 "arguments": json.dumps({"action": "simulate_error", "target": "/legacy"}),
                             },
                         }
-                    # Step 4: Pro takes over after escalation! Record fact & prep CHAP handoff
+                    # Step 4: Pure Flash v1.2.0 stays on fast_model! Record fact & prep CHAP handoff
                     elif chal1_step == 4:
-                        self.assertEqual(model_used, settings.llm.pro_model)
+                        self.assertEqual(model_used, settings.llm.fast_model)
                         tc = {
                             "id": "c1_4",
                             "type": "function",
@@ -209,10 +209,10 @@ class TestEndToEndMock(unittest.IsolatedAsyncioTestCase):
                 ["flag{e2e_web_cookie_02_part1}", "flag{e2e_web_cookie_02_part2}"],
             )
 
-            # Verify JSONL trace captured escalation, CHAP handoff, checkpoint, and solves
+            # Verify JSONL trace captured CHAP handoff, checkpoint, and solves (tier_escalate retired in v1.2.0 Pure Flash)
             events = logger.read_events()
             event_types = {ev["event_type"] for ev in events}
-            self.assertIn("tier_escalate", event_types)
+            self.assertNotIn("tier_escalate", event_types)
             self.assertIn("chap_handoff", event_types)
             self.assertIn("checkpoint_restore", event_types)
             self.assertIn("challenge_solved", event_types)

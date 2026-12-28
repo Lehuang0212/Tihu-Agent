@@ -231,14 +231,14 @@ class TestV054WrapUpAndToolResilience(unittest.IsolatedAsyncioTestCase):
 
             wrap_tools_seen: list[list[str]] = []
 
-            async def fake_chat(*, messages, tools=None, tier="pro", **kwargs):
+            async def fake_chat(*, messages, tools=None, tier="fast", **kwargs):
                 t_names = [t["function"]["name"] for t in (tools or [])]
                 if len(messages) == 2:
                     return LLMResponse(
                         content="",
                         tool_calls=[ToolCallRequest(id="tc1", name="http_client", arguments={"url": "http://127.0.0.1:9002/render"})],
-                        model="deepseek-v4-pro",
-                        tier="pro",
+                        model="deepseek-flash",
+                        tier="fast",
                         usage=LLMUsage(input_tokens=50, output_tokens=20, usage_known=True),
                         raw_assistant_message={"role": "assistant", "content": "", "tool_calls": [{"id": "tc1", "type": "function", "function": {"name": "http_client", "arguments": "{\"url\": \"http://127.0.0.1:9002/render\"}"}}]},
                     )
@@ -256,8 +256,8 @@ class TestV054WrapUpAndToolResilience(unittest.IsolatedAsyncioTestCase):
                             },
                         )
                     ],
-                    model="deepseek-v4-pro",
-                    tier="pro",
+                    model="deepseek-flash",
+                    tier="fast",
                     usage=LLMUsage(input_tokens=50, output_tokens=20, usage_known=True),
                     raw_assistant_message={"role": "assistant", "content": ""},
                 )
@@ -274,8 +274,8 @@ class TestV054WrapUpAndToolResilience(unittest.IsolatedAsyncioTestCase):
             solved, _, _ = await solver._run_react_window(
                 challenge=spec,
                 state=st,
-                tier="pro",
-                role="pro_takeover",
+                tier="fast",
+                role="hot_boost",
                 messages=[{"role": "system", "content": "sys"}, {"role": "user", "content": "go"}],
                 max_steps=1,
                 round_deadline=None,

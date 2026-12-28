@@ -24,8 +24,8 @@ from tihu_agent.utils.logger import TraceLogger
 def test_build_usage_log_payload_preserves_real_tokens_and_unknown_none() -> None:
     known_resp = LLMResponse(
         content="ok",
-        model="test-pro",
-        tier="pro",
+        model="deepseek-flash",
+        tier="fast",
         usage=LLMUsage(prompt_tokens=4321, cached_tokens=2000, completion_tokens=180, total_tokens=4501),
         input_known=True,
         output_known=True,
@@ -37,6 +37,10 @@ def test_build_usage_log_payload_preserves_real_tokens_and_unknown_none() -> Non
         "prompt_tokens": 4321,
         "cached_tokens": 2000,
         "completion_tokens": 180,
+        "input_cache_hit_tokens": 2000,
+        "input_cache_miss_tokens": 2321,
+        "output_tokens": 180,
+        "reasoning_tokens": 0,
         "usage_known": True,
         "cache_known": True,
         "cost_usd": 0.0123,
@@ -44,8 +48,8 @@ def test_build_usage_log_payload_preserves_real_tokens_and_unknown_none() -> Non
 
     unknown_resp = LLMResponse(
         content="ok",
-        model="test-pro",
-        tier="pro",
+        model="deepseek-flash",
+        tier="fast",
         usage=LLMUsage(prompt_tokens=0, cached_tokens=0, completion_tokens=0, total_tokens=0),
         input_known=False,
         output_known=False,

@@ -223,12 +223,10 @@ class TestV03Architecture(unittest.IsolatedAsyncioTestCase):
             spec = (await adapter.list_challenges())[0]
             out = await solver.solve_challenge(spec, phase="attack", max_steps_this_slice=11)
             self.assertTrue(out.solved)
-            # Starts on fast (3 steps -> Pro for <=2 turns -> Fast cooldown for >=4 steps -> Pro -> ...)
+            # Pure Flash v1.2.0: every step stays on fast_model
             self.assertEqual(models_seen[0], settings.llm.fast_model)
-            pro_count = sum(1 for m in models_seen if m == settings.llm.pro_model)
             fast_count = sum(1 for m in models_seen if m == settings.llm.fast_model)
-            self.assertGreater(fast_count, pro_count)
-            self.assertLessEqual(pro_count, 4)
+            self.assertEqual(fast_count, len(models_seen))
 
     async def test_claim_summary_first_evidence_later_upgrades_and_sqlite_dedup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

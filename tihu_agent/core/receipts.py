@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
-UsageRole = Literal["solver", "subagent", "chap", "post_mortem", "advisor", "bootstrap", "reasoner", "intent_worker", "pro_takeover"]
+UsageRole = Literal["solver", "subagent", "chap", "post_mortem", "advisor", "bootstrap", "reasoner", "intent_worker", "pro_takeover", "hot_boost"]
 ReceiptStatus = Literal["ok", "http_4xx", "http_5xx", "rate_limit", "timeout", "network_error", "parse_error", "cancelled"]
 CostEstimateBasis = Literal["observed", "upper_bound", "partial", "unknown"]
 
@@ -113,7 +113,12 @@ class UsageReceipt(BaseModel):
     elapsed_ms: float = 0.0
     input_tokens: int | None = None
     cached_tokens: int | None = None
+    input_cache_hit_tokens: int | None = None
+    input_cache_miss_tokens: int | None = None
     output_tokens: int | None = None
+    reasoning_tokens: int = 0
+    tool_calls_count: int = 0
+    tool_wait_ms: float = 0.0
     input_known: bool = False
     output_known: bool = False
     usage_known: bool = False
@@ -128,8 +133,15 @@ class UsageReceipt(BaseModel):
             self.input_known = True
         if self.output_tokens is not None and not self.output_known:
             self.output_known = True
+        if self.cached_tokens is None and self.input_cache_hit_tokens is not None:
+            self.cached_tokens = int(self.input_cache_hit_tokens)
         if self.cached_tokens is not None and not self.cache_known:
             self.cache_known = True
+        if self.input_known and self.cache_known and self.input_tokens is not None and self.cached_tokens is not None:
+            if self.input_cache_hit_tokens is None:
+                self.input_cache_hit_tokens = int(self.cached_tokens)
+            if self.input_cache_miss_tokens is None:
+                self.input_cache_miss_tokens = max(0, int(self.input_tokens) - int(self.cached_tokens))
 
         # usage_known is True ONLY when both input and output tokens were actually returned
         if self.input_known and self.output_known:

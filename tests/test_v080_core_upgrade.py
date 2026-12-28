@@ -566,12 +566,16 @@ class TestV080CoreUpgrade(unittest.IsolatedAsyncioTestCase):
 
             call_models: list[str] = []
 
+            empty_attempts = 0
+
             async def handler(request: httpx.Request) -> httpx.Response:
+                nonlocal empty_attempts
                 body = json.loads(request.content.decode("utf-8"))
                 model = body["model"]
                 call_models.append(model)
-                if model == settings.llm.pro_model:
-                    # Simulate 0-token empty gateway response from Pro
+                if empty_attempts < 1:
+                    empty_attempts += 1
+                    # Simulate 0-token empty gateway response on first attempt -> retry on fast succeeds
                     return httpx.Response(
                         200,
                         json={
@@ -603,27 +607,29 @@ class TestV080CoreUpgrade(unittest.IsolatedAsyncioTestCase):
                 evidence_store=store,
             )
 
-            # Part A: Pro 0-token empty response -> 1 retry -> graceful fallback to Fast + exact receipt reconciliation
+            # Part A: Pure Flash v1.2.0: 0-token empty response -> 1 retry on fast succeeds + exact receipt reconciliation
             resp, used_tier, _cost = await solver._chat_with_pro_fallback(
-                tier="pro",
+                tier="fast",
                 messages=[{"role": "system", "content": "s"}, {"role": "user", "content": "u"}],
                 tools=None,
                 challenge_id="B-05",
                 scope_key="r1:B-05:test",
                 role="reasoner",
+                effort_role="decide",
             )
             self.assertEqual(used_tier, "fast")
             self.assertEqual(resp.content, "fast fallback succeeded")
             self.assertEqual(
                 call_models,
-                [settings.llm.pro_model, settings.llm.pro_model, settings.llm.fast_model],
+                [settings.llm.fast_model, settings.llm.fast_model],
             )
             # Reconcile SQLite usage_receipts vs BudgetTracker ledger (zero drift!)
             db_receipts = store.load_receipts()
             self.assertEqual(len(db_receipts), len(budget.ledger.receipts))
             db_cost_sum = round(sum(float(r.cost_usd or 0.0) for r in db_receipts), 8)
             self.assertAlmostEqual(db_cost_sum, budget.total_cost_usd, places=6)
-            self.assertIn("pro_zero_token_fallback_fast", logger.trace_file.read_text(encoding="utf-8"))
+            # Pure Flash v1.2.0: pro_zero_token_fallback_fast is retired; both attempts stay on fast_model
+            self.assertTrue(all(m == settings.llm.fast_model for m in call_models))
 
             # Part B: Pro Takeover cooldown & multi-flag quota check
             state = ChallengeCheckpoint(

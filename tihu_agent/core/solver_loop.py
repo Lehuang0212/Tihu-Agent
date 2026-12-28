@@ -9,6 +9,7 @@ import hashlib
 import inspect
 import ipaddress
 import json
+import logging
 import re
 import secrets
 import time
@@ -17,7 +18,7 @@ import random
 from typing import Any, Awaitable, Callable, Iterator, Literal, Sequence
 from urllib.parse import urlparse, urlsplit
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 import config.settings as _settings_mod
 from config.settings import Settings
@@ -64,11 +65,16 @@ from tihu_agent.tools.base import (
     BaseTool,
     ToolRegistry,
     ToolResult,
+    execute_tool_calls_two_phase,
     scoped_tool_context,
     terminate_scope_subprocesses,
 )
 import tihu_agent.tools.context_tool as _context_tool_mod
-from tihu_agent.tools.context_tool import archive_overflow_messages, estimate_messages_tokens
+from tihu_agent.tools.context_tool import (
+    archive_overflow_messages,
+    estimate_messages_tokens,
+    mask_old_tool_observations,
+)
 from tihu_agent.tools.ledger_tool import LedgerQueryTool
 from tihu_agent.utils.checkpoint import CheckpointManager
 from tihu_agent.utils.logger import TraceLogger
@@ -79,7 +85,7 @@ EffortRole = Literal["small", "execute", "decide", "execute_high", "judge"]
 
 _EFFORT_ROLE_MAP: dict[str, str] = {
     "small": "low",
-    "execute": "medium",
+    "execute": "low",
     "decide": "high",
     "execute_high": "high",
     "judge": "high",
@@ -384,7 +390,20 @@ class ChallengeCheckpoint(BaseModel):
     handoff_covered_step: int = 0
     global_step: int = 0
     budget_steps_snapshot: int = 0
-    active_tier: ModelTier = "pro"
+    active_tier: Literal["fast"] = "fast"
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_pro_tier(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("active_tier") == "pro":
+            copied = dict(data)
+            copied["active_tier"] = "fast"
+            logging.getLogger(__name__).warning(
+                "Migrated legacy ChallengeCheckpoint.active_tier='pro' -> 'fast' for challenge=%s",
+                copied.get("challenge_id", "?"),
+            )
+            return copied
+        return data
     error_streak: int = 0
     pro_error_streak: int = 0
     pro_turns_in_streak: int = 0
@@ -2110,19 +2129,9 @@ class SolverLoop:
         direction_key: str,
         has_new_orthogonal_hypothesis: bool = False,
     ) -> tuple[bool, str, str]:
-        """Allow Pro takeover iff new direction, state delta, orthogonal hypothesis, or prior abnormal exit."""
+        """Legacy novelty hook retired for pure-Flash Hot Boost (always permits boost)."""
         digest = self._compute_pro_state_digest(state.blackboard)
-        norm_dir = str(direction_key or "").strip().lower() or "default"
-        used_dirs = [str(d).strip().lower() for d in (state.pro_takeover_directions_used or [])]
-        if state.last_takeover_exit_abnormal:
-            return True, "prior_takeover_exit_abnormal", digest
-        if norm_dir not in used_dirs:
-            return True, "new_direction_key", digest
-        if not state.last_takeover_state_digest or digest != state.last_takeover_state_digest:
-            return True, "state_digest_changed", digest
-        if has_new_orthogonal_hypothesis:
-            return True, "new_orthogonal_hypothesis", digest
-        return False, "pro_novelty_gate_blocked", digest
+        return True, "hot_boost_allowed", digest
 
     @staticmethod
     def _snapshot_growth_counters(bb: Blackboard) -> dict[str, int]:
@@ -2969,7 +2978,7 @@ class SolverLoop:
                     blackboard=state.blackboard,
                 )
         else:
-            initial_tier: ModelTier = "fast" if self.settings.budget.start_with_fast else "pro"
+            initial_tier: ModelTier = "fast"
             state = ChallengeCheckpoint(
                 challenge_id=challenge.challenge_id,
                 blackboard=Blackboard(
@@ -3616,7 +3625,7 @@ class SolverLoop:
                 },
             ]
             app_resp, _app_tier, _app_cost = await self._chat_with_pro_fallback(
-                tier="pro",
+                tier="fast",
                 messages=approval_msgs,
                 tools=None,
                 challenge_id=challenge.challenge_id,
@@ -3624,6 +3633,7 @@ class SolverLoop:
                 role="reasoner",
                 temperature=0.0,
                 record_payload=False,
+                reasoning_effort=getattr(self.settings.budget, "supervisor_reasoning_effort", "high"),
             )
             parsed = _extract_json_dict(app_resp.content)
             approved = bool(isinstance(parsed, dict) and parsed.get("approve_reset") is True)
@@ -3841,7 +3851,7 @@ class SolverLoop:
     async def _chat_with_pro_fallback(
         self,
         *,
-        tier: ModelTier,
+        tier: ModelTier = "fast",
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
         challenge_id: str,
@@ -3852,7 +3862,7 @@ class SolverLoop:
         reasoning_effort: str | None = None,
         effort_role: str | None = None,
     ) -> tuple[Any, ModelTier, float]:
-        """Call LLMRouter with role-aware reasoning_effort, 1 retry & Pro/decide graceful fallback."""
+        """Pure Flash LLM call helper (legacy Pro fallback physically excised in v1.2.0)."""
         extra_kwargs: dict[str, Any] = {}
         if temperature is not None:
             extra_kwargs["temperature"] = temperature
@@ -3860,123 +3870,95 @@ class SolverLoop:
         if eff_effort is not None:
             extra_kwargs["reasoning_effort"] = eff_effort
 
-        if tier != "pro":
-            if effort_role == "decide":
-                total_decide_cost = 0.0
-                decide_fail_reason = ""
-                for attempt in range(2):
-                    try:
-                        resp = await self.llm_router.chat(
-                            tier=tier,
-                            messages=messages,
-                            tools=tools,
-                            record_payload=record_payload,
-                            scope_key=f"{scope_key}:try{attempt}" if attempt > 0 else scope_key,
-                            role=role,  # type: ignore[arg-type]
-                            challenge_id=challenge_id,
-                            **extra_kwargs,
-                        )
-                        c = self._settle_llm_response_usage(resp, challenge_id=challenge_id, tier=tier, role=role)
-                        total_decide_cost = round(total_decide_cost + c, 8)
-                        if not self._is_zero_token_empty_response(resp) and (
-                            bool(getattr(resp, "content", "").strip())
-                            or bool(getattr(resp, "tool_calls", None))
-                        ):
-                            return resp, tier, total_decide_cost
-                        decide_fail_reason = "decide_fast_empty_response"
-                    except asyncio.CancelledError:
-                        raise
-                    except LLMRouterError as exc:
-                        decide_fail_reason = f"decide_fast_router_error:{exc.error_category}"
-                    except Exception as exc:
-                        decide_fail_reason = f"decide_fast_exception:{type(exc).__name__}"
-                # Fallback to pro tier if budget permits
-                can_global_fb, _ = self.budget.can_continue_global(self.settings.budget)
-                if can_global_fb:
-                    self.logger.log_event(
-                        "decide_fast_fallback_pro",
-                        challenge_id=challenge_id,
-                        tier="pro",
-                        data={"role": role, "reason": decide_fail_reason, "scope_key": scope_key},
-                    )
-                    pro_resp = await self.llm_router.chat(
-                        tier="pro",
+        if effort_role == "decide":
+            total_decide_cost = 0.0
+            last_fail_reason = ""
+            for attempt in range(2):
+                try:
+                    resp = await self.llm_router.chat(
+                        tier="fast",
                         messages=messages,
                         tools=tools,
                         record_payload=record_payload,
-                        scope_key=f"{scope_key}:fallback_pro",
+                        scope_key=f"{scope_key}:try{attempt}" if attempt > 0 else scope_key,
                         role=role,  # type: ignore[arg-type]
                         challenge_id=challenge_id,
                         **extra_kwargs,
                     )
-                    pc = self._settle_llm_response_usage(pro_resp, challenge_id=challenge_id, tier="pro", role=role)
-                    return pro_resp, "pro", round(total_decide_cost + pc, 8)
-                raise LLMRouterError(
-                    f"decide fast tier failed twice ({decide_fail_reason}) and budget disallows pro fallback",
-                    error_category="budget_limit",
-                    attempts=2,
-                )
-
-            resp = await self.llm_router.chat(
-                tier=tier,
-                messages=messages,
-                tools=tools,
-                record_payload=record_payload,
-                scope_key=scope_key,
-                role=role,  # type: ignore[arg-type]
-                challenge_id=challenge_id,
-                **extra_kwargs,
+                    if hasattr(self.budget, "record_round_trip"):
+                        self.budget.record_round_trip(challenge_id)
+                    c = self._settle_llm_response_usage(resp, challenge_id=challenge_id, tier="fast", role=role)
+                    total_decide_cost = round(total_decide_cost + c, 8)
+                    if not self._is_zero_token_empty_response(resp) and (
+                        bool(getattr(resp, "content", "").strip())
+                        or bool(getattr(resp, "tool_calls", None))
+                    ):
+                        return resp, "fast", total_decide_cost
+                    last_fail_reason = "decide_fast_empty_response"
+                except asyncio.CancelledError:
+                    raise
+                except LLMRouterError as exc:
+                    last_fail_reason = f"decide_fast_router_error:{exc.error_category}"
+                except Exception as exc:
+                    last_fail_reason = f"decide_fast_exception:{type(exc).__name__}"
+            raise LLMRouterError(
+                f"decide fast tier failed twice ({last_fail_reason})",
+                error_category="empty_response",
+                attempts=2,
             )
-            cost = self._settle_llm_response_usage(resp, challenge_id=challenge_id, tier=tier, role=role)
-            return resp, tier, cost
 
-        total_cost = 0.0
-        last_reason = ""
-        for attempt in range(2):
-            try:
-                resp = await self.llm_router.chat(
-                    tier="pro",
-                    messages=messages,
-                    tools=tools,
-                    record_payload=record_payload,
-                    scope_key=f"{scope_key}:try{attempt}" if attempt > 0 else scope_key,
-                    role=role,  # type: ignore[arg-type]
-                    challenge_id=challenge_id,
-                    **extra_kwargs,
-                )
-                c = self._settle_llm_response_usage(resp, challenge_id=challenge_id, tier="pro", role=role)
-                total_cost = round(total_cost + c, 8)
-                if not self._is_zero_token_empty_response(resp):
-                    return resp, "pro", total_cost
-                last_reason = "pro_zero_token_empty_response"
-            except asyncio.CancelledError:
-                raise
-            except LLMRouterError as exc:
-                last_reason = f"pro_router_error:{exc.error_category}"
-                if exc.error_category in ("timeout", "http_5xx"):
-                    break
-            except Exception as exc:
-                last_reason = f"pro_exception:{type(exc).__name__}"
-
-        # Graceful fallback to fast tier so solver never crashes or burns retries on Pro outages
-        self.logger.log_event(
-            "pro_zero_token_fallback_fast",
-            challenge_id=challenge_id,
-            tier="fast",
-            data={"role": role, "reason": last_reason, "scope_key": scope_key},
-        )
-        fast_resp = await self.llm_router.chat(
+        resp = await self.llm_router.chat(
             tier="fast",
             messages=messages,
             tools=tools,
             record_payload=record_payload,
-            scope_key=f"{scope_key}:fallback_fast",
+            scope_key=scope_key,
             role=role,  # type: ignore[arg-type]
             challenge_id=challenge_id,
             **extra_kwargs,
         )
-        fc = self._settle_llm_response_usage(fast_resp, challenge_id=challenge_id, tier="fast", role=role)
-        return fast_resp, "fast", round(total_cost + fc, 8)
+        if hasattr(self.budget, "record_round_trip"):
+            self.budget.record_round_trip(challenge_id)
+        cost = self._settle_llm_response_usage(resp, challenge_id=challenge_id, tier="fast", role=role)
+        return resp, "fast", cost
+
+    def _compact_context_with_mask_first(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        scope_key: str,
+        challenge_id: str,
+        max_est_tokens: int,
+        low_watermark_tokens: int | None = None,
+        keep_recent_turns: int = 4,
+    ) -> tuple[str | None, int]:
+        """Prefer lossless observation masking before falling back to archive/CHAP eviction."""
+        min_chars = int(getattr(self.settings.budget, "obs_mask_min_chars", 1500) or 1500)
+        keep_turns = int(getattr(self.settings.budget, "obs_mask_keep_recent_turns", 6) or 6)
+        masked_msgs, masked_count = mask_old_tool_observations(
+            messages,
+            logs_dir=self.settings.logs_dir,
+            scope_key=scope_key,
+            challenge_id=challenge_id,
+            min_chars=min_chars,
+            keep_recent_turns=keep_turns,
+        )
+        if masked_count > 0:
+            messages[:] = masked_msgs
+        if estimate_messages_tokens(messages) <= max_est_tokens:
+            return None, masked_count
+        archived_msgs, arch_id = archive_overflow_messages(
+            messages,
+            logs_dir=self.settings.logs_dir,
+            scope_key=scope_key,
+            challenge_id=challenge_id,
+            max_est_tokens=max_est_tokens,
+            low_watermark_tokens=low_watermark_tokens,
+            keep_recent_turns=keep_recent_turns,
+        )
+        if arch_id is not None:
+            messages[:] = archived_msgs
+        return arch_id, masked_count
 
     _DOCS_NOISE_MARKERS: tuple[str, ...] = (
         "[search_docs]",
@@ -4732,8 +4714,9 @@ class SolverLoop:
         ctx: _SolverRuntimeContext,
         steps_executed_ref: list[int],
         force_wrapup_on_exhaust: bool = False,
+        reasoning_effort: str | None = None,
     ) -> tuple[bool, str | None, str]:
-        """Execute a bounded clean-window ReAct sequence (used by Bootstrap, Deep Pro & Pro Takeover)."""
+        """Execute a bounded clean-window ReAct sequence (used by Bootstrap & Hot Boost)."""
         if ctx.blackboard is None:
             ctx.blackboard = state.blackboard
         if not ctx.challenge_id:
@@ -4745,7 +4728,7 @@ class SolverLoop:
             return await self._run_react_window_inner(
                 challenge=challenge,
                 state=state,
-                tier=tier,
+                tier="fast",
                 role=role,
                 messages=messages,
                 max_steps=max_steps,
@@ -4756,6 +4739,7 @@ class SolverLoop:
                 ctx=ctx,
                 steps_executed_ref=steps_executed_ref,
                 force_wrapup_on_exhaust=force_wrapup_on_exhaust,
+                reasoning_effort=reasoning_effort,
             )
 
     async def _run_react_window_inner(
@@ -4774,6 +4758,7 @@ class SolverLoop:
         ctx: _SolverRuntimeContext,
         steps_executed_ref: list[int],
         force_wrapup_on_exhaust: bool = False,
+        reasoning_effort: str | None = None,
     ) -> tuple[bool, str | None, str]:
         tool_schemas = self.registry.openai_schemas()
         local_steps = 0
@@ -4803,10 +4788,9 @@ class SolverLoop:
             ctx.failed_flag_submits_this_turn = 0
             ctx.solved_result = None
 
-            ctx_thr_rw = _resolve_context_thresholds(self.settings, tier)
-            messages[:], _arch_id = archive_overflow_messages(
+            ctx_thr_rw = _resolve_context_thresholds(self.settings, "fast")
+            self._compact_context_with_mask_first(
                 messages,
-                logs_dir=self.settings.logs_dir,
                 scope_key=f"{challenge.challenge_id}::gen={state.instance_generation}::{role}",
                 challenge_id=challenge.challenge_id,
                 max_est_tokens=ctx_thr_rw["archive_max_tokens"],
@@ -4814,26 +4798,21 @@ class SolverLoop:
                 keep_recent_turns=ctx_thr_rw["keep_recent_turns"],
             )
             resp, used_tier, call_cost = await self._chat_with_pro_fallback(
-                tier=tier,
+                tier="fast",
                 messages=messages,
                 tools=tool_schemas,
                 challenge_id=challenge.challenge_id,
                 scope_key=f"{scope_key}:{role}",
                 role=role,
                 record_payload=False,
+                reasoning_effort=reasoning_effort,
             )
             self.logger.log_event(
                 f"{role}_llm_call",
                 challenge_id=challenge.challenge_id,
                 model=resp.model,
                 tier=used_tier,
-                usage={
-                    "prompt_tokens": resp.usage.prompt_tokens if resp.input_known else None,
-                    "cached_tokens": resp.usage.cached_tokens if resp.cache_known else None,
-                    "completion_tokens": resp.usage.completion_tokens if resp.output_known else None,
-                    "usage_known": resp.usage_known,
-                    "cost_usd": call_cost if resp.usage_known else None,
-                },
+                usage=build_usage_log_payload(resp, call_cost),
                 data={"global_step": state.global_step, "tools": [tc.name for tc in resp.tool_calls]},
             )
             messages.append(resp.raw_assistant_message)
@@ -4852,12 +4831,27 @@ class SolverLoop:
                 break
 
             step_sigs: list[tuple[str, str]] = []
-            for idx, tc in enumerate(resp.tool_calls):
-                tool = self.registry.get(tc.name)
+
+            async def _exec_one_rw(_pos: int, tc_item: Any) -> ToolResult:
+                tool = self.registry.get(tc_item.name)
                 if tool is None:
-                    result = ToolResult(ok=False, summary=f"Unknown tool '{tc.name}'.", error=f"unknown_tool:{tc.name}")
-                else:
-                    result = await tool.safe_execute(log_dir=self.settings.logs_dir, **tc.arguments)
+                    return ToolResult(ok=False, summary=f"Unknown tool '{tc_item.name}'.", error=f"unknown_tool:{tc_item.name}")
+                return await tool.safe_execute(log_dir=self.settings.logs_dir, **tc_item.arguments)
+
+            _rw_parallel = max(1, int(getattr(self.settings.budget, "tool_parallelism", 1) or 1))
+            rw_results, rw_wait_ms = await execute_tool_calls_two_phase(
+                resp.tool_calls,
+                _exec_one_rw,
+                max_parallel=_rw_parallel,
+            )
+            if hasattr(self.budget, "record_tool_telemetry"):
+                self.budget.record_tool_telemetry(
+                    challenge.challenge_id, len(resp.tool_calls), rw_wait_ms
+                )
+
+            # Phase 2: strictly serial ordered post-processing
+            for idx, tc in enumerate(resp.tool_calls):
+                result = rw_results[idx]
                 step_sigs.append((tc.name, normalize_tool_call_signature(tc.name, tc.arguments)))
                 if result.full_log_path:
                     state.blackboard.add_artifact(result.full_log_path)
@@ -5548,16 +5542,15 @@ class SolverLoop:
                 _pause_thr = _resolve_context_thresholds(self.settings, "fast")
                 if estimate_messages_tokens(state.messages) >= _pause_thr["archive_max_tokens"]:
                     _pause_scope = f"{challenge.challenge_id}::gen={state.instance_generation}::continuous"
-                    state.messages[:], _pause_arch_id = archive_overflow_messages(
+                    _pause_arch_id, _pause_masked = self._compact_context_with_mask_first(
                         state.messages,
-                        logs_dir=self.settings.logs_dir,
                         scope_key=_pause_scope,
                         challenge_id=challenge.challenge_id,
                         max_est_tokens=_pause_thr["archive_max_tokens"],
                         low_watermark_tokens=_pause_thr["low_watermark_tokens"],
                         keep_recent_turns=_pause_thr["keep_recent_turns"],
                     )
-                    if _pause_arch_id is not None:
+                    if _pause_arch_id is not None or _pause_masked > 0:
                         state.last_prompt_tokens = estimate_messages_tokens(state.messages)
                 _will_preserve_history = (
                     (status == "step_slice_done" or close_kind == "ttl_renewal")
@@ -5802,16 +5795,15 @@ class SolverLoop:
             len(state.messages) > 3
             and estimate_messages_tokens(state.messages) >= entry_thresholds["archive_max_tokens"]
         ):
-            state.messages[:], _entry_arch_id = archive_overflow_messages(
+            _entry_arch_id, _entry_masked = self._compact_context_with_mask_first(
                 state.messages,
-                logs_dir=self.settings.logs_dir,
                 scope_key=f"{chal_scope}::continuous_resume",
                 challenge_id=challenge.challenge_id,
                 max_est_tokens=entry_thresholds["archive_max_tokens"],
                 low_watermark_tokens=entry_thresholds["low_watermark_tokens"],
                 keep_recent_turns=entry_thresholds["keep_recent_turns"],
             )
-            if _entry_arch_id is not None:
+            if _entry_arch_id is not None or _entry_masked > 0:
                 state.last_prompt_tokens = estimate_messages_tokens(state.messages)
         has_valid_prefix = (
             len(state.messages) >= 2 and state.messages[0].get("content") == self.system_prompt
@@ -5932,52 +5924,33 @@ class SolverLoop:
         redamon_ctrl = RedAmonController()
         prev_growth_snap = self._snapshot_growth_counters(state.blackboard)
 
-        async def _try_continuous_pro_takeover(trigger_reason: str) -> tuple[SolveOutcome | None, bool]:
-            """Execute a real tool-calling Pro Takeover window when quota/cooldown/points gates pass."""
+        async def _try_continuous_hot_boost(trigger_reason: str) -> tuple[SolveOutcome | None, bool]:
+            """Same-context Hot Boost on tier='fast' (NEVER rebuilds cold prefix!)."""
             nonlocal steps_executed, round_deadline
             nonlocal stagnant_steps_in_slice, consecutive_zero_progress_reviews
             nonlocal pending_supervisor_eval, pending_supervisor_grace_steps
             nonlocal progress_seen_in_slice, rule_out_credit_streak
 
-            eff_takeover_max = self._effective_pro_takeover_max(
-                challenge,
-                state,
-                stall_slices_since_last_takeover=consecutive_zero_progress_reviews,
-            )
-            pro_cooldown_steps = max(0, int(self.settings.budget.pro_takeover_cooldown_steps))
-            pro_cooldown_ok = (
+            hb_max = max(0, int(getattr(self.settings.budget, "hot_boost_max_per_challenge", 2) or 0))
+            hb_cooldown_steps = max(0, int(getattr(self.settings.budget, "hot_boost_cooldown_steps", 20) or 0))
+            hb_cooldown_ok = (
                 state.pro_takeover_used == 0
-                or (state.global_step - state.pro_takeover_last_step) >= pro_cooldown_steps
+                or (state.global_step - state.pro_takeover_last_step) >= hb_cooldown_steps
             )
-            pro_points_ok = (
-                effective_schedule_mode == "single_challenge_stream"
-                or challenge.points >= int(self.settings.budget.pro_takeover_min_points)
-            )
-            if not (state.pro_takeover_used < eff_takeover_max and pro_cooldown_ok and pro_points_ok):
-                return None, False
-
-            nov_ok, nov_reason, tk_state_digest = self._evaluate_pro_takeover_novelty(
-                state,
-                direction_key=trigger_reason,
-                has_new_orthogonal_hypothesis=bool(
-                    [h for h in state.blackboard.active_hypotheses if h.status == "active"]
-                ),
-            )
-            if not nov_ok:
-                self.logger.log_event(
-                    "pro_takeover_novelty_blocked",
-                    challenge_id=challenge.challenge_id,
-                    tier="pro",
-                    data={"trigger": trigger_reason, "reason": nov_reason, "digest": tk_state_digest},
-                )
+            if not (state.pro_takeover_used < hb_max and hb_cooldown_ok):
                 return None, False
 
             eff_step_tk, _ = self._effective_challenge_budget_caps(state, global_step_limit)
             cstats_tk = self.budget.get_challenge_stats(challenge.challenge_id)
             remaining_steps_tk = max(1, eff_step_tk - cstats_tk.steps_used)
-            takeover_cap = min(
-                max(1, int(self.settings.budget.pro_takeover_max_steps)),
+            boost_cap = min(
+                max(1, int(getattr(self.settings.budget, "hot_boost_max_steps", 3) or 3)),
                 remaining_steps_tk,
+            )
+            hb_effort = (
+                str(getattr(self.settings.budget, "hot_boost_effort", "high") or "high")
+                if bool(getattr(self.settings.budget, "hot_boost_effort_switch_enabled", True))
+                else str(self.settings.llm.fast_reasoning_effort or "low")
             )
 
             tk_verified_before = len(state.blackboard.verified_only())
@@ -5990,37 +5963,34 @@ class SolverLoop:
 
             state.pro_takeover_used += 1
             state.pro_takeover_last_step = state.global_step
-            state.sessions_used += 1
             self._inject_auth_sessions_to_scope(chal_scope, state, challenge.target_url)
 
-            recent_4_tk = [s.strip().replace("\n", " ")[:220] for s in recent_tool_outputs[-4:] if s and s.strip()]
-            recent_tk_block = "\n".join(f"  - {s}" for s in recent_4_tk) if recent_4_tk else "  - 暂无"
-            takeover_msgs = self._call_build_epoch_initial_messages(
-                challenge=challenge,
-                skill_content=skill_content,
-                blackboard_snapshot=self._ensure_clean_blackboard_snapshot(challenge, state),
-                experiences_md=self._retrieve_experiences_md(challenge, state.blackboard),
-                handoff_summary=(
-                    f"### Pro 工具型接管破局（continuous 第 {state.pro_takeover_used} 次）\n"
-                    f"- 触发原因: {trigger_reason}\n"
-                    f"- 执行纪律: 严禁重复已证伪路径；优先核查最新靶机状态、复用 solve_scripts/ 已有脚本或调用未尝试工具形成实证突破。\n"
-                    f"- 最近工具输出:\n{recent_tk_block}"
-                ),
-                solve_scripts_summary=self._build_solve_scripts_summary(challenge.challenge_id),
+            # Same-context Hot Boost: append a short breakthrough directive directly to state.messages
+            # (NEVER call _call_build_epoch_initial_messages or rebuild cold prefix!)
+            state.messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"[Hot Boost 同上下文破局 #{state.pro_takeover_used} | effort={hb_effort}]\n"
+                        f"- 触发原因: {trigger_reason}\n"
+                        f"- 纪律: 严禁重复已证伪路径；基于当前上下文直接核查关键差异、复用 solve_scripts/ 或切换未测攻击边形成实证突破。\n"
+                        f"- 当前黑板快照:\n{self._ensure_clean_blackboard_snapshot(challenge, state)[:1800]}"
+                    ),
+                }
             )
             self.logger.log_event(
-                "continuous_pro_takeover_window",
+                "continuous_hot_boost_window",
                 challenge_id=challenge.challenge_id,
-                tier="pro",
+                tier="fast",
                 data={
                     "trigger": trigger_reason,
-                    "takeover_index": state.pro_takeover_used,
-                    "max_steps": takeover_cap,
+                    "boost_index": state.pro_takeover_used,
+                    "max_steps": boost_cap,
+                    "reasoning_effort": hb_effort,
                     "global_step": state.global_step,
                 },
             )
-            pro_steps_ref = [steps_executed]
-            state.last_takeover_state_digest = tk_state_digest
+            boost_steps_ref = [steps_executed]
             state.last_takeover_direction_key = str(trigger_reason or "").strip().lower()
             if state.last_takeover_direction_key and state.last_takeover_direction_key not in state.pro_takeover_directions_used:
                 state.pro_takeover_directions_used.append(state.last_takeover_direction_key)
@@ -6028,25 +5998,26 @@ class SolverLoop:
                 solved_tk, tk_status, tk_reason = await self._run_react_window(
                     challenge=challenge,
                     state=state,
-                    tier="pro",
-                    role="pro_takeover",
-                    messages=takeover_msgs,
-                    max_steps=takeover_cap,
+                    tier="fast",
+                    role="hot_boost",
+                    messages=state.messages,
+                    max_steps=boost_cap,
                     round_deadline=round_deadline,
                     phase=phase,
                     global_step_limit=global_step_limit,
-                    scope_key=f"{scope_key}:pro_takeover",
+                    scope_key=f"{scope_key}:hot_boost",
                     ctx=ctx,
-                    steps_executed_ref=pro_steps_ref,
-                    force_wrapup_on_exhaust=True,
+                    steps_executed_ref=boost_steps_ref,
+                    force_wrapup_on_exhaust=False,
+                    reasoning_effort=hb_effort,
                 )
                 state.last_takeover_exit_abnormal = tk_status in ("circuit_broken",)
             except Exception:
                 state.last_takeover_exit_abnormal = True
                 raise
-            steps_executed = pro_steps_ref[0]
+            steps_executed = boost_steps_ref[0]
             self._harvest_auth_sessions_from_scope(
-                chal_scope, state, challenge.target_url, source_tag="pro_takeover"
+                chal_scope, state, challenge.target_url, source_tag="hot_boost"
             )
             if solved_tk:
                 return await _finish_solved(tk_reason), True
@@ -6277,7 +6248,7 @@ class SolverLoop:
             # 3.5 P0-3: Revive-triggered initial Pro Takeover entry window
             if force_pro_takeover_pending:
                 force_pro_takeover_pending = False
-                tk_outcome, _tk_prog = await _try_continuous_pro_takeover("initial_force_pro_takeover")
+                tk_outcome, _tk_prog = await _try_continuous_hot_boost("initial_force_hot_boost")
                 if tk_outcome is not None:
                     return tk_outcome
                 eff_step_cap, eff_cost_mult = self._effective_challenge_budget_caps(state, global_step_limit)
@@ -6292,22 +6263,21 @@ class SolverLoop:
                         "budget_paused", budget_reason_post_tk, close_kind="final_close"
                     )
 
-            # 4. Context overflow archive (preserving messages[:2]) & CHAP token handoff (P0-4)
+            # 4. Lossless observation masking first, then archive/CHAP if still over watermark (v1.2.0)
             ctx_thr_cont = _resolve_context_thresholds(self.settings, "fast")
-            state.messages[:], _arch_id = archive_overflow_messages(
+            _arch_id, _masked_cont = self._compact_context_with_mask_first(
                 state.messages,
-                logs_dir=self.settings.logs_dir,
                 scope_key=f"{chal_scope}::continuous",
                 challenge_id=challenge.challenge_id,
                 max_est_tokens=ctx_thr_cont["archive_max_tokens"],
                 low_watermark_tokens=ctx_thr_cont["low_watermark_tokens"],
                 keep_recent_turns=ctx_thr_cont["keep_recent_turns"],
             )
-            if _arch_id is not None:
+            if _arch_id is not None or _masked_cont > 0:
                 state.last_prompt_tokens = estimate_messages_tokens(state.messages)
             effective_chap_tokens = (
                 estimate_messages_tokens(state.messages)
-                if _arch_id is not None
+                if (_arch_id is not None or _masked_cont > 0)
                 else state.last_prompt_tokens
             )
             if (
@@ -6600,19 +6570,34 @@ class SolverLoop:
             flags_before = _bb_effective_correct_flags(state.blackboard)
             step_sigs: list[tuple[str, str]] = []
             session_tool_ran = False
+
+            async def _exec_one_cont(_pos: int, tc_item: Any) -> ToolResult:
+                tool = self.registry.get(tc_item.name)
+                if tool is None:
+                    return ToolResult(
+                        ok=False,
+                        summary=f"Unknown tool '{tc_item.name}'.",
+                        error=f"unknown_tool:{tc_item.name}",
+                    )
+                return await tool.safe_execute(log_dir=self.settings.logs_dir, **tc_item.arguments)
+
+            _cont_parallel = max(1, int(getattr(self.settings.budget, "tool_parallelism", 1) or 1))
+            cont_results, cont_wait_ms = await execute_tool_calls_two_phase(
+                resp.tool_calls,
+                _exec_one_cont,
+                max_parallel=_cont_parallel,
+            )
+            tool_calls_in_slice += len(resp.tool_calls)
+            if hasattr(self.budget, "record_tool_telemetry"):
+                self.budget.record_tool_telemetry(
+                    challenge.challenge_id, len(resp.tool_calls), cont_wait_ms
+                )
+
+            # Phase 2: strictly serial ordered post-processing
             for idx, tc in enumerate(resp.tool_calls):
-                tool_calls_in_slice += 1
                 if tc.name in ("http_client", "browser_inspect"):
                     session_tool_ran = True
-                tool = self.registry.get(tc.name)
-                if tool is None:
-                    result = ToolResult(
-                        ok=False,
-                        summary=f"Unknown tool '{tc.name}'.",
-                        error=f"unknown_tool:{tc.name}",
-                    )
-                else:
-                    result = await tool.safe_execute(log_dir=self.settings.logs_dir, **tc.arguments)
+                result = cont_results[idx]
                 step_sigs.append((tc.name, normalize_tool_call_signature(tc.name, tc.arguments)))
                 if result.full_log_path and tc.name != "search_docs":
                     state.blackboard.add_artifact(result.full_log_path)
@@ -6892,7 +6877,7 @@ class SolverLoop:
             # When supervisors are exhausted and grace period passed with 0 progress, invoke real tool-calling Pro Takeover first.
             if consecutive_zero_progress_reviews >= 2 and not pending_supervisor_eval:
                 if supervisor_reviews_this_slice >= sup_max:
-                    tk_outcome, tk_progressed = await _try_continuous_pro_takeover(
+                    tk_outcome, tk_progressed = await _try_continuous_hot_boost(
                         "supervisor_exhausted_zero_progress"
                     )
                     if tk_outcome is not None:
@@ -6974,7 +6959,7 @@ class SolverLoop:
                         "content": sup_user_content,
                     },
                 ]
-                sup_tier: ModelTier = self.settings.budget.reasoner_tier
+                sup_tier: ModelTier = "fast"
                 try:
                     sup_resp, actual_sup_tier, sup_cost = await self._chat_with_pro_fallback(
                         tier=sup_tier,
@@ -6985,6 +6970,7 @@ class SolverLoop:
                         role="reasoner",
                         temperature=0.2,
                         record_payload=False,
+                        reasoning_effort=getattr(self.settings.budget, "supervisor_reasoning_effort", "high"),
                     )
                     raw_guidance = (sup_resp.content or "").strip()
                     guidance, coach_escalate_pro, coach_esc_reason, coach_meta = self._apply_stall_coach_payload(
@@ -7025,7 +7011,7 @@ class SolverLoop:
                             }
                         )
                         if coach_escalate_pro:
-                            tk_outcome_sc, tk_prog_sc = await _try_continuous_pro_takeover(
+                            tk_outcome_sc, tk_prog_sc = await _try_continuous_hot_boost(
                                 f"supervisor_escalation:{(coach_esc_reason or 'stall_coach')[:80]}"
                             )
                             if tk_outcome_sc is not None:
@@ -7768,7 +7754,7 @@ class SolverLoop:
                     },
                 )
             else:
-                reasoner_tier: ModelTier = self.settings.budget.reasoner_tier
+                reasoner_tier: ModelTier = "fast"
                 try:
                     r_resp, actual_reasoner_tier, r_cost = await self._chat_with_pro_fallback(
                         tier=reasoner_tier,
@@ -7779,6 +7765,7 @@ class SolverLoop:
                         scope_key=f"{scope_key}:reasoner:r{state.cairn_round}",
                         role="reasoner",
                         challenge_id=challenge.challenge_id,
+                        reasoning_effort=getattr(self.settings.budget, "reasoner_reasoning_effort", "high"),
                     )
                     parsed_dec = _extract_json_dict(r_resp.content)
                     has_core_decision = isinstance(parsed_dec, dict) and (
@@ -7798,13 +7785,7 @@ class SolverLoop:
                         challenge_id=challenge.challenge_id,
                         model=r_resp.model,
                         tier=actual_reasoner_tier,
-                        usage={
-                            "prompt_tokens": r_resp.usage.prompt_tokens if r_resp.input_known else None,
-                            "cached_tokens": r_resp.usage.cached_tokens if r_resp.cache_known else None,
-                            "completion_tokens": r_resp.usage.completion_tokens if r_resp.output_known else None,
-                            "usage_known": r_resp.usage_known,
-                            "cost_usd": r_cost if r_resp.usage_known else None,
-                        },
+                        usage=build_usage_log_payload(r_resp, r_cost),
                         data={
                             "round": state.cairn_round,
                             "execution_mode": decision.execution_mode,
@@ -8036,12 +8017,16 @@ class SolverLoop:
 
             if trigger_pro_takeover:
                 takeover_cap = min(
-                    max(1, self.settings.budget.pro_takeover_max_steps),
+                    max(1, int(getattr(self.settings.budget, "hot_boost_max_steps", 3) or 3)),
                     max(1, remaining_steps),
+                )
+                hb_effort_c = (
+                    str(getattr(self.settings.budget, "hot_boost_effort", "high") or "high")
+                    if bool(getattr(self.settings.budget, "hot_boost_effort_switch_enabled", True))
+                    else str(self.settings.llm.fast_reasoning_effort or "low")
                 )
                 state.pro_takeover_used += 1
                 state.pro_takeover_last_step = state.global_step
-                state.sessions_used += 1
                 self._inject_auth_sessions_to_scope(chal_scope, state, challenge.target_url)
                 goal_txt = (
                     decision.deep_pro_goal.strip()
@@ -8049,27 +8034,41 @@ class SolverLoop:
                     or decision.reason_note
                     or "综合黑板全部线索与工具完成高难利用链构造及实证提交"
                 )
-                takeover_msgs = self._call_build_epoch_initial_messages(
-                    challenge=challenge,
-                    skill_content=skill_content,
-                    blackboard_snapshot=self._ensure_clean_blackboard_snapshot(challenge, state),
-                    experiences_md=experiences_md,
-                    handoff_summary=(
-                        f"### Pro 王牌接管攻坚（第 {state.pro_takeover_used} 次）\n"
-                        f"- 目标: {goal_txt}\n"
-                        f"- 原因: {decision.reason_note or ('连续停滞自动升级' if auto_pro_takeover else 'Reasoner 主动接管')}\n"
-                        f"- 执行纪律: 若黑板可用认证会话已有登录罐，直接传对应 session_name 开打勿重登；读长日志用 code_inspect read_lines，禁用 bash_exec cat。\n"
-                        f"- 可用工具: batch_probe / http_client / browser_inspect / python_exec / bash_exec / search_docs。"
-                    ),
-                    solve_scripts_summary=self._build_solve_scripts_summary(challenge.challenge_id),
-                )
+                # Same-context Hot Boost: never rebuild cold prefix when state.messages already exists
+                if len(state.messages) >= 2:
+                    takeover_msgs = state.messages
+                    takeover_msgs.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"[Hot Boost 同上下文破局 #{state.pro_takeover_used} | effort={hb_effort_c}]\n"
+                                f"- 目标: {goal_txt}\n"
+                                f"- 原因: {decision.reason_note or ('连续停滞自动升级' if auto_pro_takeover else 'Reasoner 主动接管')}"
+                            ),
+                        }
+                    )
+                else:
+                    takeover_msgs = self._call_build_epoch_initial_messages(
+                        challenge=challenge,
+                        skill_content=skill_content,
+                        blackboard_snapshot=self._ensure_clean_blackboard_snapshot(challenge, state),
+                        experiences_md=experiences_md,
+                        handoff_summary=(
+                            f"### Hot Boost 同上下文攻坚（第 {state.pro_takeover_used} 次）\n"
+                            f"- 目标: {goal_txt}\n"
+                            f"- 原因: {decision.reason_note or ('连续停滞自动升级' if auto_pro_takeover else 'Reasoner 主动接管')}"
+                        ),
+                        solve_scripts_summary=self._build_solve_scripts_summary(challenge.challenge_id),
+                    )
+                    state.messages = takeover_msgs
                 self.logger.log_event(
-                    "cairn_pro_takeover_window",
+                    "cairn_hot_boost_window",
                     challenge_id=challenge.challenge_id,
-                    tier="pro",
+                    tier="fast",
                     data={
                         "round": state.cairn_round,
                         "max_steps": takeover_cap,
+                        "reasoning_effort": hb_effort_c,
                         "auto_triggered": auto_pro_takeover,
                         "goal": goal_txt[:160],
                     },
@@ -8077,20 +8076,21 @@ class SolverLoop:
                 solved_tk, tk_status, tk_reason = await self._run_react_window(
                     challenge=challenge,
                     state=state,
-                    tier="pro",
-                    role="pro_takeover",
+                    tier="fast",
+                    role="hot_boost",
                     messages=takeover_msgs,
                     max_steps=takeover_cap,
                     round_deadline=round_deadline,
                     phase=phase,
                     global_step_limit=global_step_limit,
-                    scope_key=f"{scope_key}:pro_takeover",
+                    scope_key=f"{scope_key}:hot_boost",
                     ctx=ctx,
                     steps_executed_ref=steps_executed_ref,
-                    force_wrapup_on_exhaust=True,
+                    force_wrapup_on_exhaust=False,
+                    reasoning_effort=hb_effort_c,
                 )
                 self._harvest_auth_sessions_from_scope(
-                    chal_scope, state, challenge.target_url, source_tag="pro_takeover"
+                    chal_scope, state, challenge.target_url, source_tag="hot_boost"
                 )
                 if solved_tk:
                     state.solved = True
@@ -8159,27 +8159,52 @@ class SolverLoop:
             elif trigger_deep_pro:
                 state.pro_takeover_used += 1
                 state.pro_takeover_last_step = state.global_step
-                state.sessions_used += 1
-                deep_cap = min(4, max(1, remaining_steps))
-                self._inject_auth_sessions_to_scope(chal_scope, state, challenge.target_url)
-                deep_msgs = self._call_build_epoch_initial_messages(
-                    challenge=challenge,
-                    skill_content=skill_content,
-                    blackboard_snapshot=self._ensure_clean_blackboard_snapshot(challenge, state),
-                    experiences_md=experiences_md,
-                    handoff_summary=f"### 深度 Pro 专项排障\n- 目标: {decision.deep_pro_goal}\n- 原因: {decision.reason_note}",
-                    solve_scripts_summary=self._build_solve_scripts_summary(challenge.challenge_id),
+                deep_cap = min(
+                    max(1, int(getattr(self.settings.budget, "hot_boost_max_steps", 3) or 3)),
+                    max(1, remaining_steps),
                 )
+                hb_effort_d = (
+                    str(getattr(self.settings.budget, "hot_boost_effort", "high") or "high")
+                    if bool(getattr(self.settings.budget, "hot_boost_effort_switch_enabled", True))
+                    else str(self.settings.llm.fast_reasoning_effort or "low")
+                )
+                self._inject_auth_sessions_to_scope(chal_scope, state, challenge.target_url)
+                if len(state.messages) >= 2:
+                    deep_msgs = state.messages
+                    deep_msgs.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"[Hot Boost 专项排障 #{state.pro_takeover_used} | effort={hb_effort_d}]\n"
+                                f"- 目标: {decision.deep_pro_goal}\n"
+                                f"- 原因: {decision.reason_note}"
+                            ),
+                        }
+                    )
+                else:
+                    deep_msgs = self._call_build_epoch_initial_messages(
+                        challenge=challenge,
+                        skill_content=skill_content,
+                        blackboard_snapshot=self._ensure_clean_blackboard_snapshot(challenge, state),
+                        experiences_md=experiences_md,
+                        handoff_summary=f"### Hot Boost 专项排障\n- 目标: {decision.deep_pro_goal}\n- 原因: {decision.reason_note}",
+                        solve_scripts_summary=self._build_solve_scripts_summary(challenge.challenge_id),
+                    )
+                    state.messages = deep_msgs
                 self.logger.log_event(
-                    "cairn_deep_pro_window",
+                    "cairn_deep_hot_boost_window",
                     challenge_id=challenge.challenge_id,
-                    tier="pro",
-                    data={"round": state.cairn_round, "goal": decision.deep_pro_goal[:160]},
+                    tier="fast",
+                    data={
+                        "round": state.cairn_round,
+                        "reasoning_effort": hb_effort_d,
+                        "goal": decision.deep_pro_goal[:160],
+                    },
                 )
                 solved_deep, deep_status, deep_reason = await self._run_react_window(
                     challenge=challenge,
                     state=state,
-                    tier="pro",
+                    tier="fast",
                     role="solver",
                     messages=deep_msgs,
                     max_steps=deep_cap,
@@ -8189,9 +8214,10 @@ class SolverLoop:
                     scope_key=f"{scope_key}:deep",
                     ctx=ctx,
                     steps_executed_ref=steps_executed_ref,
+                    reasoning_effort=hb_effort_d,
                 )
                 self._harvest_auth_sessions_from_scope(
-                    chal_scope, state, challenge.target_url, source_tag="deep_pro"
+                    chal_scope, state, challenge.target_url, source_tag="hot_boost_deep"
                 )
                 if solved_deep:
                     state.solved = True
@@ -8860,18 +8886,17 @@ class SolverLoop:
                     blackboard=state.blackboard,
                 )
 
-            # Archive overflow & sync CHAP token threshold from resolve_context_thresholds (P0-4)
-            ctx_thr_r = _resolve_context_thresholds(self.settings, state.active_tier)
-            state.messages[:], _arch_id_r = archive_overflow_messages(
+            # Lossless observation masking first, then archive/CHAP if still over watermark (v1.2.0)
+            ctx_thr_r = _resolve_context_thresholds(self.settings, "fast")
+            _arch_id_r, _masked_r = self._compact_context_with_mask_first(
                 state.messages,
-                logs_dir=self.settings.logs_dir,
                 scope_key=f"{challenge.challenge_id}::gen={state.instance_generation}::react",
                 challenge_id=challenge.challenge_id,
                 max_est_tokens=ctx_thr_r["archive_max_tokens"],
                 low_watermark_tokens=ctx_thr_r["low_watermark_tokens"],
                 keep_recent_turns=ctx_thr_r["keep_recent_turns"],
             )
-            if _arch_id_r is not None:
+            if _arch_id_r is not None or _masked_r > 0:
                 state.last_prompt_tokens = estimate_messages_tokens(state.messages)
             self.handoff_mgr.token_threshold = ctx_thr_r["chap_token_threshold"]
 
@@ -9008,55 +9033,26 @@ class SolverLoop:
             ctx.rule_out_recorded = False
             ctx.failed_flag_submits_this_turn = 0
 
-            # Route first turn of a brand new challenge on Pro, then hand off routine turns to Fast
-            tier_to_use: Literal["fast", "pro"] = state.active_tier
+            # Pure Flash routing (v1.2.0): always tier="fast"
+            tier_to_use: ModelTier = "fast"
+            state.active_tier = "fast"
             try:
                 resp = await self.llm_router.chat(
-                    tier=tier_to_use,
+                    tier="fast",
                     messages=state.messages,
                     tools=tool_schemas,
                     scope_key=scope_key,
                     role="solver",
                     challenge_id=challenge.challenge_id,
                 )
+                if hasattr(self.budget, "record_round_trip"):
+                    self.budget.record_round_trip(challenge.challenge_id)
             except Exception as llm_exc:
                 for failed_rec in getattr(llm_exc, "receipts", []):
                     self.budget.record_receipt(
-                        self.settings, failed_rec, challenge_id=challenge.challenge_id, tier=tier_to_use
+                        self.settings, failed_rec, challenge_id=challenge.challenge_id, tier="fast"
                     )
-                if tier_to_use == "pro":
-                    self.logger.log_event(
-                        "pro_fallback_to_fast",
-                        challenge_id=challenge.challenge_id,
-                        tier="fast",
-                        data={
-                            "error_category": getattr(llm_exc, "error_category", type(llm_exc).__name__),
-                            "attempts": getattr(llm_exc, "attempts", 1),
-                            "latency_ms": getattr(llm_exc, "latency_ms", None),
-                            "error": f"{type(llm_exc).__name__}: {str(llm_exc)[:200]}",
-                        },
-                    )
-                    tier_to_use = "fast"
-                    state.active_tier = "fast"
-                    state.pro_turns_in_streak = 0
-                    state.last_pro_handoff_step = state.global_step
-                    try:
-                        resp = await self.llm_router.chat(
-                            tier="fast",
-                            messages=state.messages,
-                            tools=tool_schemas,
-                            scope_key=scope_key,
-                            role="solver",
-                            challenge_id=challenge.challenge_id,
-                        )
-                    except Exception as fast_exc:
-                        for failed_rec in getattr(fast_exc, "receipts", []):
-                            self.budget.record_receipt(
-                                self.settings, failed_rec, challenge_id=challenge.challenge_id, tier="fast"
-                            )
-                        raise
-                else:
-                    raise
+                raise
             state.last_prompt_tokens = resp.usage.prompt_tokens
             call_cost = 0.0
             if resp.receipts:
@@ -9114,19 +9110,33 @@ class SolverLoop:
             made_progress = False
 
             if resp.tool_calls:
-                for idx, tc in enumerate(resp.tool_calls):
-                    tool = self.registry.get(tc.name)
+                async def _exec_one_legacy(_pos: int, tc_item: Any) -> ToolResult:
+                    tool = self.registry.get(tc_item.name)
                     if tool is None:
-                        result = ToolResult(
+                        return ToolResult(
                             ok=False,
-                            summary=f"Unknown tool '{tc.name}'.",
-                            error=f"unknown_tool:{tc.name}",
+                            summary=f"Unknown tool '{tc_item.name}'.",
+                            error=f"unknown_tool:{tc_item.name}",
                         )
-                    else:
-                        result = await tool.safe_execute(
-                            log_dir=self.settings.logs_dir,
-                            **tc.arguments,
-                        )
+                    return await tool.safe_execute(
+                        log_dir=self.settings.logs_dir,
+                        **tc_item.arguments,
+                    )
+
+                _leg_parallel = max(1, int(getattr(self.settings.budget, "tool_parallelism", 1) or 1))
+                leg_results, leg_wait_ms = await execute_tool_calls_two_phase(
+                    resp.tool_calls,
+                    _exec_one_legacy,
+                    max_parallel=_leg_parallel,
+                )
+                if hasattr(self.budget, "record_tool_telemetry"):
+                    self.budget.record_tool_telemetry(
+                        challenge.challenge_id, len(resp.tool_calls), leg_wait_ms
+                    )
+
+                # Phase 2: strictly serial ordered post-processing
+                for idx, tc in enumerate(resp.tool_calls):
+                    result = leg_results[idx]
 
                     if result.full_log_path:
                         state.blackboard.add_artifact(result.full_log_path)
@@ -9221,67 +9231,28 @@ class SolverLoop:
                 )
             ctx.solved_result = None
 
-            # Escalation & repeated-error circuit breaker
+            # Repeated-error tracking & circuit breaker (pure Flash: zero Pro escalation)
             if step_had_error:
                 if step_error_sig == state.last_error_signature:
                     state.error_streak += 1
                 else:
                     state.error_streak = 1
                     state.last_error_signature = step_error_sig
-                if tier_to_use == "pro":
-                    state.pro_error_streak += 1
+                state.pro_error_streak += 1
             else:
                 state.error_streak = 0
                 state.pro_error_streak = 0
                 state.last_error_signature = None
 
-            # Tier routing: Step 1 uses Pro for planning -> Fast for routine execution ->
-            # Escalate to Pro when stagnant or error-streaked -> Return to Fast once Pro makes real progress.
-            if tier_to_use == "pro":
-                state.pro_turns_in_streak += 1
-            else:
-                state.pro_turns_in_streak = 0
+            state.active_tier = "fast"
+            state.pro_turns_in_streak = 0
 
-            if state.global_step == 1 and not step_had_error and state.active_tier == "pro":
-                state.active_tier = "fast"
-                state.pro_turns_in_streak = 0
-                cstats.stagnant_steps = 0
-            elif state.active_tier == "fast":
-                cooldown_ok = (
-                    (state.global_step - state.last_pro_handoff_step)
-                    >= self.settings.budget.pro_escalate_cooldown_steps
-                )
-                err_escalate = state.error_streak >= self.settings.budget.repeat_error_threshold
-                stag_escalate = (
-                    cstats.stagnant_steps >= self.settings.budget.stagnant_escalate_threshold
-                    and cooldown_ok
-                )
-                if err_escalate or stag_escalate:
-                    state.active_tier = "pro"
-                    state.pro_turns_in_streak = 0
-                    self.logger.log_event(
-                        "tier_escalate",
-                        challenge_id=challenge.challenge_id,
-                        tier="pro",
-                        data={
-                            "error_streak": state.error_streak,
-                            "stagnant_steps": cstats.stagnant_steps,
-                        },
-                    )
-            elif state.active_tier == "pro" and (
-                (made_progress and not step_had_error)
-                or state.pro_turns_in_streak >= self.settings.budget.pro_max_consecutive_turns
-            ):
-                state.active_tier = "fast"
-                state.pro_turns_in_streak = 0
-                state.last_pro_handoff_step = state.global_step
-
-            # Circuit break if Pro also hits repeat_error_threshold consecutive errors (min 3)
+            # Circuit break if repeated consecutive errors hit threshold (min 3)
             cb_threshold = max(3, self.settings.budget.repeat_error_threshold)
             if state.pro_error_streak >= cb_threshold:
                 state.blackboard.rule_out(
-                    state.last_error_signature or "repeated_pro_failure",
-                    reason="Circuit breaker triggered after repeated Pro-tier errors.",
+                    state.last_error_signature or "repeated_flash_failure",
+                    reason="Circuit breaker triggered after repeated Flash-tier errors.",
                     step=state.global_step,
                 )
                 await self._release_instance(state, reset_messages=True)

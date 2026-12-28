@@ -406,7 +406,7 @@ class TestV082P0Hotfixes(unittest.IsolatedAsyncioTestCase):
                 body = json.loads(request.content.decode("utf-8"))
                 model = body.get("model")
                 tools = body.get("tools") or []
-                if model == settings.llm.pro_model and tools:
+                if tools:
                     tool_names = [t["function"]["name"] for t in tools if isinstance(t, dict) and "function" in t]
                     pro_tool_calls_seen.append(tool_names)
                     tc = {
@@ -485,7 +485,7 @@ class TestV082P0Hotfixes(unittest.IsolatedAsyncioTestCase):
                             "usage": {"prompt_tokens": 90, "completion_tokens": 20},
                         },
                     )
-                if model == settings_b.llm.pro_model and tools:
+                if tools:
                     pro_takeover_b_tools.append([t["function"]["name"] for t in tools if isinstance(t, dict) and "function" in t])
                     tc = {
                         "id": "pro_b_submit",

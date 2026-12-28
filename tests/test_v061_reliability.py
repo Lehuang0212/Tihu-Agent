@@ -119,7 +119,7 @@ class TestV061Reliability(unittest.IsolatedAsyncioTestCase):
                         }
                     return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": json.dumps(dec)}}], "usage": {"prompt_tokens": 100, "completion_tokens": 20}})
 
-                if "Pro 王牌接管攻坚" in runtime_txt or "[上下文归档索引]" in runtime_txt:
+                if "Hot Boost 同上下文" in runtime_txt or "Pro 王牌接管攻坚" in runtime_txt or "[上下文归档索引]" in runtime_txt:
                     if any("[强制收官沉淀]" in str(m.get("content") or "") for m in msgs):
                         return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "wrapup done"}}], "usage": {"prompt_tokens": 90, "completion_tokens": 10}})
                     pro_takeovers_triggered += 1
@@ -168,7 +168,7 @@ class TestV061Reliability(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(pro_takeovers_triggered, 2)
             events = [ev["event_type"] for ev in orch.logger.read_events()]
             self.assertIn("small_suite_stagnation_reset", events)
-            self.assertEqual(events.count("cairn_pro_takeover_window"), 2)
+            self.assertEqual(events.count("cairn_hot_boost_window"), 2)
 
     # ------------------------------------------------------------------
     # Group 2: _run_react_window pro_takeover archive + read_context + chal__01 + tool pairing
@@ -179,6 +179,7 @@ class TestV061Reliability(unittest.IsolatedAsyncioTestCase):
                 tmp,
                 challenge_max_steps=60,
                 pro_takeover_max_steps=20,
+                hot_boost_max_steps=20,
                 pro_takeover_min_cairn_round=1,
                 pro_takeover_min_global_step=1,
                 context_archive_max_tokens=42000,
@@ -207,7 +208,7 @@ class TestV061Reliability(unittest.IsolatedAsyncioTestCase):
                     dec = {"execution_mode": "pro_takeover", "deep_pro_goal": "Exploit chal__01", "reason_note": "pro takeover test"}
                     return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": json.dumps(dec)}}], "usage": {"prompt_tokens": 100, "completion_tokens": 20}})
 
-                if "Pro 王牌接管攻坚" in runtime_txt or "[上下文归档索引]" in runtime_txt:
+                if "Hot Boost 同上下文" in runtime_txt or "Pro 王牌接管攻坚" in runtime_txt or "[上下文归档索引]" in runtime_txt:
                     takeover_step += 1
                     # Check if archive index message appeared in msgs
                     for m in msgs:
@@ -286,6 +287,7 @@ class TestV061Reliability(unittest.IsolatedAsyncioTestCase):
                 challenge_max_steps=5,
                 promising_step_bonus=8,
                 pro_takeover_max_steps=1,
+                hot_boost_max_steps=1,
                 pro_takeover_min_cairn_round=1,
                 pro_takeover_min_global_step=1,
             )
@@ -348,12 +350,28 @@ class TestV061Reliability(unittest.IsolatedAsyncioTestCase):
                     }
                     return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [tc]}}], "usage": {"prompt_tokens": 100, "completion_tokens": 20}})
 
-                if "Pro 王牌接管攻坚" in user_txt:
+                if any("Hot Boost 同上下文" in str(m.get("content") or "") for m in msgs) or "Pro 王牌接管攻坚" in user_txt:
                     tool_msgs_p = [m for m in msgs if m.get("role") == "tool"]
+                    if not wrapup_ran:
+                        wrapup_ran = True
+                        tc = {
+                            "id": "ub",
+                            "type": "function",
+                            "function": {
+                                "name": "update_blackboard",
+                                "arguments": json.dumps(
+                                    {
+                                        "entry_type": "fact",
+                                        "content": "Wrapup recorded beyond base cap",
+                                        "detail": "real probe",
+                                    }
+                                ),
+                            },
+                        }
+                        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [tc]}}], "usage": {"prompt_tokens": 100, "completion_tokens": 20}})
                     if any("Wrapup recorded beyond base cap" in str(m.get("content") or "") for m in tool_msgs_p):
                         tc = {"id": "sf", "type": "function", "function": {"name": "submit_flag", "arguments": json.dumps({"answer": "flag{bonus_ok}"})}}
                         return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [tc]}}], "usage": {"prompt_tokens": 100, "completion_tokens": 20}})
-                    # Single non-progress mock call -> exhausts max_steps=1 -> triggers wrap-up!
                     tc = {"id": "mp", "type": "function", "function": {"name": "mock_probe", "arguments": json.dumps({"action": "probe", "target": "x"})}}
                     return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [tc]}}], "usage": {"prompt_tokens": 100, "completion_tokens": 20}})
 
@@ -561,7 +579,7 @@ class TestV061Reliability(unittest.IsolatedAsyncioTestCase):
     async def test_6_dynamic_reservation_sqlite_replay_and_chap_billing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             # Subtest A: huge prompt + high effort exceeds tight global cap at reservation
-            settings_tight = _make_settings(tmp, max_total_cost_usd=0.02, challenge_max_cost_usd=0.02)
+            settings_tight = _make_settings(tmp, max_total_cost_usd=0.005, challenge_max_cost_usd=0.005)
             budget_a = BudgetTracker()
             router_a = LLMRouter(
                 settings_tight,
@@ -571,7 +589,7 @@ class TestV061Reliability(unittest.IsolatedAsyncioTestCase):
             big_msgs = [{"role": "user", "content": "A" * 60000}]
             with self.assertRaises(LLMRouterError) as ctx_err:
                 await router_a.chat(
-                    tier="pro",
+                    tier="fast",
                     messages=big_msgs,
                     reasoning_effort="high",
                     challenge_id="chal-res",
@@ -581,11 +599,11 @@ class TestV061Reliability(unittest.IsolatedAsyncioTestCase):
             # Also per-challenge in-flight reservation prevents over-spending (keep global cap high)
             settings_chal_cap = _make_settings(tmp, max_total_cost_usd=1.0, challenge_max_cost_usd=0.02)
             ok1, _, _ = await budget_a.reserve_call_budget(
-                settings_chal_cap, reservation_id="r1", tier="pro", challenge_id="c-par", estimated_cost_usd=0.015
+                settings_chal_cap, reservation_id="r1", tier="fast", challenge_id="c-par", estimated_cost_usd=0.015
             )
             self.assertTrue(ok1)
             ok2, reason2, _ = await budget_a.reserve_call_budget(
-                settings_chal_cap, reservation_id="r2", tier="pro", challenge_id="c-par", estimated_cost_usd=0.01
+                settings_chal_cap, reservation_id="r2", tier="fast", challenge_id="c-par", estimated_cost_usd=0.01
             )
             self.assertFalse(ok2)
             self.assertIn("challenge_cost", reason2)
@@ -602,7 +620,7 @@ class TestV061Reliability(unittest.IsolatedAsyncioTestCase):
                     logical_call_id="lc1",
                     attempt_id="lc1:a1",
                     role="solver",
-                    model=settings_crash.llm.pro_model,
+                    model=settings_crash.llm.fast_model,
                     input_tokens=10000,
                     cached_tokens=0,
                     output_tokens=2000,

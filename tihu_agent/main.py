@@ -97,6 +97,7 @@ def _build_offline_demo_transport(adapter: MockAdapter) -> httpx.AsyncBaseTransp
                 200,
                 json={
                     "id": "chatcmpl-offline-reasoner",
+                    "model": "deepseek-flash",
                     "choices": [
                         {
                             "index": 0,
@@ -108,6 +109,7 @@ def _build_offline_demo_transport(adapter: MockAdapter) -> httpx.AsyncBaseTransp
                         "prompt_tokens": 900,
                         "completion_tokens": 110,
                         "prompt_tokens_details": {"cached_tokens": 600},
+                        "completion_tokens_details": {"reasoning_tokens": 45},
                     },
                 },
             )
@@ -227,6 +229,7 @@ def _build_offline_demo_transport(adapter: MockAdapter) -> httpx.AsyncBaseTransp
                     200,
                     json={
                         "id": "chatcmpl-offline-boot-done",
+                        "model": "deepseek-flash",
                         "choices": [
                             {
                                 "index": 0,
@@ -234,7 +237,12 @@ def _build_offline_demo_transport(adapter: MockAdapter) -> httpx.AsyncBaseTransp
                                 "message": {"role": "assistant", "content": "Bootstrap scouting complete."},
                             }
                         ],
-                        "usage": {"prompt_tokens": 900, "completion_tokens": 20, "prompt_tokens_details": {"cached_tokens": 700}},
+                        "usage": {
+                            "prompt_tokens": 900,
+                            "completion_tokens": 20,
+                            "prompt_tokens_details": {"cached_tokens": 700},
+                            "completion_tokens_details": {"reasoning_tokens": 0},
+                        },
                     },
                 )
         # 4. Legacy ReAct fallback
@@ -264,6 +272,7 @@ def _build_offline_demo_transport(adapter: MockAdapter) -> httpx.AsyncBaseTransp
 
         resp_body: dict[str, Any] = {
             "id": "chatcmpl-offline-demo",
+            "model": "deepseek-flash",
             "object": "chat.completion",
             "choices": [
                 {
@@ -281,6 +290,7 @@ def _build_offline_demo_transport(adapter: MockAdapter) -> httpx.AsyncBaseTransp
                 "completion_tokens": 40,
                 "total_tokens": 1240,
                 "prompt_tokens_details": {"cached_tokens": 1000 if len(messages) > 2 else 0},
+                "completion_tokens_details": {"reasoning_tokens": 12},
             },
         }
         return httpx.Response(200, json=resp_body)
@@ -328,7 +338,9 @@ async def run_agent(args: argparse.Namespace) -> int:
             "llm_base_url": settings.llm.base_url,
             "llm_api_key_len": len(settings.llm.api_key),
             "fast_model": settings.llm.fast_model,
-            "pro_model": settings.llm.pro_model,
+            "fast_reasoning_effort": settings.llm.fast_reasoning_effort,
+            "tool_parallelism": settings.budget.tool_parallelism,
+            "hot_boost_effort_switch_enabled": settings.budget.hot_boost_effort_switch_enabled,
             "offpeak": settings.offpeak_mode,
             "solver_mode": settings.budget.solver_mode,
             "schedule_mode": settings.budget.schedule_mode,

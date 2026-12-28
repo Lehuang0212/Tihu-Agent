@@ -94,6 +94,7 @@ class EvidenceStore:
                         input_tokens INTEGER,
                         cached_tokens INTEGER,
                         output_tokens INTEGER,
+                        reasoning_tokens INTEGER NOT NULL DEFAULT 0,
                         cost_usd REAL,
                         status TEXT NOT NULL,
                         finished_at TEXT,
@@ -213,6 +214,7 @@ class EvidenceStore:
                     ("output_known", "INTEGER NOT NULL DEFAULT 0"),
                     ("cost_estimate_basis", "TEXT NOT NULL DEFAULT 'unknown'"),
                     ("finished_at", "TEXT"),
+                    ("reasoning_tokens", "INTEGER NOT NULL DEFAULT 0"),
                 )
                 for col_name, col_def in migrations:
                     if col_name not in existing_cols:
@@ -302,9 +304,9 @@ class EvidenceStore:
             INSERT OR IGNORE INTO usage_receipts (
                 attempt_id, scope_key, logical_call_id, role, model, rate_version,
                 input_known, output_known, usage_known, cache_known, cost_estimate_basis,
-                input_tokens, cached_tokens, output_tokens, cost_usd, status,
+                input_tokens, cached_tokens, output_tokens, reasoning_tokens, cost_usd, status,
                 finished_at, payload_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 receipt.attempt_id,
@@ -321,6 +323,7 @@ class EvidenceStore:
                 receipt.input_tokens,
                 receipt.cached_tokens,
                 receipt.output_tokens,
+                int(getattr(receipt, "reasoning_tokens", 0) or 0),
                 receipt.cost_usd,
                 receipt.status,
                 receipt.finished_at.isoformat() if receipt.finished_at else None,
@@ -368,7 +371,7 @@ class EvidenceStore:
             UPDATE usage_receipts
             SET rate_version = ?, input_known = ?, output_known = ?, usage_known = ?,
                 cache_known = ?, cost_estimate_basis = ?, input_tokens = ?,
-                cached_tokens = ?, output_tokens = ?, cost_usd = ?, status = ?,
+                cached_tokens = ?, output_tokens = ?, reasoning_tokens = ?, cost_usd = ?, status = ?,
                 finished_at = COALESCE(?, finished_at), payload_json = ?
             WHERE attempt_id = ?
             """,
@@ -382,6 +385,7 @@ class EvidenceStore:
                 receipt.input_tokens,
                 receipt.cached_tokens,
                 receipt.output_tokens,
+                int(getattr(receipt, "reasoning_tokens", 0) or 0),
                 receipt.cost_usd,
                 receipt.status,
                 receipt.finished_at.isoformat() if receipt.finished_at else None,

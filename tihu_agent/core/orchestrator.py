@@ -307,7 +307,7 @@ class Orchestrator:
         cfg_blob = json.dumps(
             {
                 "fast": settings.llm.fast_model,
-                "pro": settings.llm.pro_model,
+                "fast_reasoning_effort": settings.llm.fast_reasoning_effort,
                 "budget": settings.budget.model_dump(),
                 "hint_mode": settings.hint_mode,
                 "corpus_version": settings.corpus_version,
@@ -337,17 +337,23 @@ class Orchestrator:
             "stick_until_solved_in_coverage": settings.budget.stick_until_solved_in_coverage,
             "stick_round_sec": settings.budget.stick_round_sec,
             "continuous_max_steps_per_slice": settings.budget.continuous_max_steps_per_slice,
-            "pro_takeover_max_steps": settings.budget.pro_takeover_max_steps,
-            "pro_takeover_stagnant_trigger": settings.budget.pro_takeover_stagnant_trigger,
-            "pro_takeover_min_points": settings.budget.pro_takeover_min_points,
-            "pro_takeover_max_per_challenge": settings.budget.pro_takeover_max_per_challenge,
-            "pro_takeover_cooldown_steps": settings.budget.pro_takeover_cooldown_steps,
+            "hot_boost_effort_switch_enabled": settings.budget.hot_boost_effort_switch_enabled,
+            "hot_boost_max_steps": settings.budget.hot_boost_max_steps,
+            "hot_boost_effort": settings.budget.hot_boost_effort,
+            "hot_boost_max_per_challenge": settings.budget.hot_boost_max_per_challenge,
+            "hot_boost_cooldown_steps": settings.budget.hot_boost_cooldown_steps,
+            "reasoner_reasoning_effort": settings.budget.reasoner_reasoning_effort,
+            "supervisor_reasoning_effort": settings.budget.supervisor_reasoning_effort,
+            "worker_reasoning_effort": settings.budget.worker_reasoning_effort,
+            "tool_parallelism": settings.budget.tool_parallelism,
+            "obs_mask_min_chars": settings.budget.obs_mask_min_chars,
+            "obs_mask_keep_recent_turns": settings.budget.obs_mask_keep_recent_turns,
             "offpeak_mode": settings.offpeak_mode,
             "hint_mode": settings.hint_mode,
             "enable_docs_search": settings.enable_docs_search,
             "enable_advisor_review": settings.enable_advisor_review,
             "fast_model": settings.llm.fast_model,
-            "pro_model": settings.llm.pro_model,
+            "fast_reasoning_effort": settings.llm.fast_reasoning_effort,
         }
 
         if self.llm_router.on_receipt is None:

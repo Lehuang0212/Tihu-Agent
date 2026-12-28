@@ -220,7 +220,6 @@ class TestAliyunWaitWindowEvolution(unittest.IsolatedAsyncioTestCase):
             settings.llm.api_key = "test-key"
             settings.llm.base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
             settings.llm.fast_model = "qwen3-flash"
-            settings.llm.pro_model = "qwen3-max"
             settings.budget.schedule_mode = "single_challenge_stream"
             settings.budget.solver_mode = "continuous"
             settings.budget.stream_poll_interval_sec = 0.03

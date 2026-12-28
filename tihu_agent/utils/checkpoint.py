@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import shutil
 import tempfile
@@ -12,7 +13,20 @@ from typing import Any, TypeVar
 
 from pydantic import BaseModel
 
+logger = logging.getLogger(__name__)
 TModel = TypeVar("TModel", bound=BaseModel)
+
+
+def migrate_legacy_checkpoint_dict(raw: dict[str, Any]) -> dict[str, Any]:
+    """Migrate legacy checkpoint fields (e.g. active_tier='pro' -> 'fast')."""
+    if isinstance(raw, dict) and raw.get("active_tier") == "pro":
+        logger.warning(
+            "Migrating legacy checkpoint active_tier='pro' to 'fast' (challenge_id=%s)",
+            raw.get("challenge_id", "unknown"),
+        )
+        raw = dict(raw)
+        raw["active_tier"] = "fast"
+    return raw
 
 
 def _safe_challenge_filename_id(challenge_id: str) -> str:
@@ -146,6 +160,8 @@ class CheckpointManager:
         raw = load_json_safe(self.challenge_path(challenge_id))
         if raw is None:
             return None
+        if isinstance(raw, dict):
+            raw = migrate_legacy_checkpoint_dict(raw)
         if model_cls is not None:
             return model_cls.model_validate(raw)
         return raw
