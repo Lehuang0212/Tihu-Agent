@@ -350,12 +350,23 @@ def test_a2_cred_ingest_scrub_inject_and_fail_closed(tmp_path: Path) -> None:
             assert secret not in pres.summary
             assert cred_ref in pres.summary
 
-            # 3) HttpTool Basic & Bearer injection via MockTransport + explicit auth_oracle gate
+            # 3) HttpTool Basic & Bearer injection via MockTransport + explicit auth_oracle + unauth control
+            expected_basic = "Basic " + base64.b64encode(f"it_ops:{secret}".encode("utf-8")).decode("ascii")
+            expected_bearer = f"Bearer {secret}"
             seen_auth: list[str] = []
+            primary_auth: list[str] = []
+            control_auth: list[str] = []
 
             def _handler(request: httpx.Request) -> httpx.Response:
-                seen_auth.append(request.headers.get("authorization", ""))
-                return httpx.Response(200, text=f"AUTH_CONFIRMED hello {secret}")
+                auth_hdr = request.headers.get("authorization", "")
+                seen_auth.append(auth_hdr)
+                if auth_hdr:
+                    primary_auth.append(auth_hdr)
+                else:
+                    control_auth.append(auth_hdr)
+                if auth_hdr in (expected_basic, expected_bearer):
+                    return httpx.Response(200, text=f"AUTH_CONFIRMED hello {secret}")
+                return httpx.Response(401, text="LOGIN_REQUIRED")
 
             http_tool = HttpTool(transport=httpx.MockTransport(_handler))
             http_tool.bind_broker(broker)
@@ -368,13 +379,12 @@ def test_a2_cred_ingest_scrub_inject_and_fail_closed(tmp_path: Path) -> None:
                 cred_purpose="http_basic",
             )
             assert h_basic.ok is True
-            expected_basic = "Basic " + base64.b64encode(f"it_ops:{secret}".encode("utf-8")).decode("ascii")
-            assert seen_auth[0] == expected_basic
+            assert primary_auth[0] == expected_basic
             assert secret not in h_basic.summary
             assert cred_ref in h_basic.summary
             assert [c for c in bb.capabilities.values() if c.verified] == []
 
-            # With applicable cred_purpose + exact auth_oracle hit: verified=True, verified_gen==1 Capability recorded
+            # With applicable cred_purpose + exact auth_oracle hit (and unauth 401 control): verified_gen==1 recorded
             h_bearer = await http_tool.execute(
                 url="http://10.99.2.20/api/v1/me",
                 cred_ref=cred_ref,
@@ -382,18 +392,21 @@ def test_a2_cred_ingest_scrub_inject_and_fail_closed(tmp_path: Path) -> None:
                 auth_oracle="AUTH_CONFIRMED",
             )
             assert h_bearer.ok is True
-            assert seen_auth[1] == f"Bearer {secret}"
+            assert primary_auth[1] == expected_bearer
+            assert len(control_auth) >= 1
             assert secret not in h_bearer.summary
             assert cred_ref in h_bearer.summary
 
             verified_http_caps = [c for c in bb.capabilities.values() if c.verified and c.verified_gen == 1]
             assert len(verified_http_caps) == 1
 
-            # BashTool (ssh) & PythonTool (ftp) with explicit auth_oracle also record verified_gen==1 Capabilities
+            # Free-form Bash env comparison & Python print stubs: injection + scrubbing + diagnostic only (no auto verified)
             bres_v = await bash.execute(
                 command=py_cmd, cred_ref=cred_ref, cred_purpose="ssh", auth_oracle="AUTH_OK"
             )
-            assert bres_v.ok is True and secret not in bres_v.summary
+            assert bres_v.ok is True and "AUTH_OK" in bres_v.summary
+            assert secret not in bres_v.summary
+            assert "[auth_capability=not_automatically_verified]" in bres_v.summary
             pres_v = await py_tool.execute(
                 code=(
                     "import os\n"
@@ -403,10 +416,13 @@ def test_a2_cred_ingest_scrub_inject_and_fail_closed(tmp_path: Path) -> None:
                 cred_purpose="ftp",
                 auth_oracle="FTP_OK",
             )
-            assert pres_v.ok is True and secret not in pres_v.summary
+            assert pres_v.ok is True and "FTP_OK" in pres_v.summary
+            assert secret not in pres_v.summary
+            assert "[auth_capability=not_automatically_verified]" in pres_v.summary
 
+            # Only the controlled HTTP protocol path produces a verified_gen==1 Capability
             verified_caps = [c for c in bb.capabilities.values() if c.verified and c.verified_gen == 1]
-            assert len(verified_caps) >= 3
+            assert len(verified_caps) == 1
 
             # Fail-closed checks: cross-challenge, unknown, expired -> ZERO execution!
             prev_auth_len = len(seen_auth)
