@@ -11,6 +11,7 @@ import re
 import shutil
 import sys
 import tempfile
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -109,7 +110,7 @@ def topological_sort_manifest_entries(entries: list[dict[str, Any]]) -> list[dic
         return []
 
     normalized: list[dict[str, Any]] = []
-    name_to_idx: dict[str, int] = {}
+    name_to_indices: dict[str, list[int]] = {}
     producers: dict[str, list[int]] = {}
     issues: list[set[str]] = [set() for _ in entries]
     for idx, raw in enumerate(entries):
@@ -140,11 +141,12 @@ def topological_sort_manifest_entries(entries: list[dict[str, Any]]) -> list[dic
         }
         normalized.append(item)
         if name:
-            if name in name_to_idx:
-                issues[name_to_idx[name]].add(f"duplicate_node:{name}")
+            prev_list = name_to_indices.setdefault(name, [])
+            if prev_list:
+                for prev_idx in prev_list:
+                    issues[prev_idx].add(f"duplicate_node:{name}")
                 issues[idx].add(f"duplicate_node:{name}")
-            else:
-                name_to_idx[name] = idx
+            prev_list.append(idx)
         for tok in produces:
             producers.setdefault(tok, []).append(idx)
 
@@ -158,10 +160,12 @@ def topological_sort_manifest_entries(entries: list[dict[str, Any]]) -> list[dic
     for idx, item in enumerate(normalized):
         for req in item["requires"]:
             dep_indices: list[int] = []
-            if req in name_to_idx:
-                dep_indices.append(name_to_idx[req])
+            for n_idx in name_to_indices.get(req, ()):
+                if n_idx not in dep_indices:
+                    dep_indices.append(n_idx)
             for p_idx in producers.get(req, ()):
-                dep_indices.append(p_idx)
+                if p_idx not in dep_indices:
+                    dep_indices.append(p_idx)
             if not dep_indices:
                 issues[idx].add(f"missing_dependency:{req}")
             for dep_idx in dep_indices:
@@ -204,6 +208,19 @@ def topological_sort_manifest_entries(entries: list[dict[str, Any]]) -> list[dic
             issues[i].add("cycle_or_unresolved_dependency")
         remaining.sort(key=_priority_key)
         ordered_indices.extend(remaining)
+
+    # F-09: Cascade invalid status from any upstream node to all transitive downstream dependents.
+    invalid_queue: deque[int] = deque(i for i in range(n) if issues[i])
+    while invalid_queue:
+        u = invalid_queue.popleft()
+        uname = normalized[u]["name"] or f"node_{u}"
+        tag = f"upstream_invalid:{uname}"
+        for v in adj[u]:
+            if tag not in issues[v]:
+                had_issues = bool(issues[v])
+                issues[v].add(tag)
+                if not had_issues:
+                    invalid_queue.append(v)
 
     ordered: list[dict[str, Any]] = []
     for seq, idx in enumerate(ordered_indices, start=1):
@@ -638,6 +655,18 @@ class PythonTool(BaseTool):
                 def _cleanup_bg_tmp(_rec: Any) -> None:
                     shutil.rmtree(bg_tmp, ignore_errors=True)
 
+                bg_broker = self._broker
+                bg_cid = cid
+                bg_scrubber = (
+                    (
+                        lambda txt, _b=bg_broker, _c=bg_cid: _b.scrub_secrets(
+                            txt, challenge_id=_c or None
+                        )
+                    )
+                    if (bg_broker is not None and hasattr(bg_broker, "scrub_secrets"))
+                    else None
+                )
+
                 record = await SHARED_ASYNC_JOB_REGISTRY.start_job(
                     [sys.executable, str(bg_script), *cli_args],
                     shell=False,
@@ -647,6 +676,7 @@ class PythonTool(BaseTool):
                     scope=scope,
                     log_dir=log_dir,
                     on_complete=_cleanup_bg_tmp,
+                    scrubber=bg_scrubber,
                 )
             except Exception:
                 shutil.rmtree(bg_tmp, ignore_errors=True)

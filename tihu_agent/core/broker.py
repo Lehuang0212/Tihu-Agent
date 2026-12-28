@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import re
 import time
@@ -16,8 +17,13 @@ CRED_REF_EXPIRED_ERROR = "cred_ref_expired"
 CRED_REF_NOT_FOUND_ERROR = "cred_ref_not_found"
 FLAG_SLOT_ALREADY_ACCEPTED_ERROR = "flag_slot_already_accepted"
 
+_BASIC_AUTH_HEADER_RE = re.compile(
+    r"(?i)\b(?:proxy-)?authorization\s*[:=]\s*basic\s+[A-Za-z0-9+/=_\-]{4,}"
+)
 _SECRET_LEAK_RE = re.compile(
-    r"(?i)(?:bearer\s+[A-Za-z0-9._\-]{8,}|(?:benchmark_token|auth_token|api_key|secret)\s*[:=]\s*[^\s,;\"']+)"
+    r"(?i)(?:(?:proxy-)?authorization\s*[:=]\s*basic\s+[A-Za-z0-9+/=_\-]{4,}"
+    r"|bearer\s+(?!\[REDACTED)[A-Za-z0-9._\-]{8,}"
+    r"|(?:benchmark_token|auth_token|api_key|secret)\s*[:=]\s*(?!\[REDACTED)[^\s,;\"']+)"
 )
 
 _FORBIDDEN_EVIDENCE_SCHEMES: frozenset[str] = frozenset(
@@ -236,6 +242,7 @@ def _sanitize_message(text: str) -> str:
     clean = str(text or "").strip()
     if not clean:
         return ""
+    clean = _BASIC_AUTH_HEADER_RE.sub("[REDACTED_BASIC_AUTH]", clean)
     return _SECRET_LEAK_RE.sub("[REDACTED]", clean)[:400]
 
 
@@ -267,10 +274,26 @@ class InternalTypedBroker:
     def __repr__(self) -> str:
         return f"<InternalTypedBroker challenges={len(self._blackboards)} vault_entries={len(self._cred_vault)}>"
 
+    def _sync_async_job_scrubber(self, challenge_id: str) -> None:
+        """Register this broker's scrubber on the shared AsyncJobRegistry for background jobs (F-03)."""
+        cid = str(challenge_id or "").strip()
+        if not cid:
+            return
+        try:
+            from tihu_agent.tools.base import SHARED_ASYNC_JOB_REGISTRY
+
+            SHARED_ASYNC_JOB_REGISTRY.register_scrubber(
+                lambda txt, _cid=cid: self.scrub_secrets(txt, challenge_id=_cid),
+                scope=cid,
+            )
+        except Exception:
+            pass
+
     def bind_blackboard(self, challenge_id: str, blackboard: Blackboard) -> None:
         cid = str(challenge_id or "").strip()
         if cid:
             self._blackboards[cid] = blackboard
+            self._sync_async_job_scrubber(cid)
 
     def register_role_endpoint(
         self,
@@ -402,6 +425,7 @@ class InternalTypedBroker:
             "validity_scope": clean_scope_type,
             "expired": False,
         }
+        self._sync_async_job_scrubber(cid)
 
         if bb is not None:
             notes_parts = [
@@ -537,10 +561,13 @@ class InternalTypedBroker:
         return env_vars, auth_params, "ok"
 
     def scrub_secrets(self, text: str, *, challenge_id: str | None = None) -> str:
-        """Replace vaulted plaintext secrets (len >= 4) with cred:// refs and redact common patterns."""
+        """Replace vaulted secrets, Basic Base64 variants (F-04), and short secrets in safe contexts (F-05)."""
         out = str(text or "")
         if not out:
             return ""
+        # 1. Redact explicit Authorization / Proxy-Authorization Basic headers first (F-04)
+        out = _BASIC_AUTH_HEADER_RE.sub("[REDACTED_BASIC_AUTH]", out)
+
         cid_filter = str(challenge_id or "").strip() if challenge_id is not None else ""
         # Replace longer secrets first to avoid partial substring corruption
         items = sorted(
@@ -548,12 +575,79 @@ class InternalTypedBroker:
             key=lambda kv: len(str(kv[1].get("secret") or "")),
             reverse=True,
         )
-        for cred_ref, entry in items:
-            if cid_filter and str(entry.get("challenge_id") or "") != cid_filter:
-                continue
+        matching_items = [
+            (cred_ref, entry)
+            for cred_ref, entry in items
+            if not cid_filter or str(entry.get("challenge_id") or "") == cid_filter
+        ]
+
+        # 2. Precompute and redact Base64 encodings of user:secret and secret (F-04)
+        b64_replacements: list[tuple[str, str]] = []
+        seen_b64: set[str] = set()
+        for cred_ref, entry in matching_items:
             secret = str(entry.get("secret") or "")
-            if len(secret) >= 4 and secret in out:
-                out = out.replace(secret, cred_ref)
+            if not secret:
+                continue
+            user = str(entry.get("username") or "")
+            cred_id = str(entry.get("cred_id") or cred_ref.removeprefix("cred://"))
+            candidates: list[str] = []
+            pair_b64 = base64.b64encode(f"{user}:{secret}".encode("utf-8")).decode("ascii")
+            candidates.append(pair_b64)
+            pair_b64_unpadded = pair_b64.rstrip("=")
+            if len(pair_b64_unpadded) >= 4:
+                candidates.append(pair_b64_unpadded)
+            if len(secret) >= 4:
+                sec_b64 = base64.b64encode(secret.encode("utf-8")).decode("ascii")
+                candidates.append(sec_b64)
+                sec_b64_unpadded = sec_b64.rstrip("=")
+                if len(sec_b64_unpadded) >= 4:
+                    candidates.append(sec_b64_unpadded)
+            for tok in candidates:
+                if len(tok) >= 4 and tok not in seen_b64:
+                    seen_b64.add(tok)
+                    b64_replacements.append((tok, cred_id))
+
+        b64_replacements.sort(key=lambda kv: len(kv[0]), reverse=True)
+        for tok, cred_id in b64_replacements:
+            if tok in out:
+                out = out.replace(tok, f"[REDACTED_CRED_B64:{cred_id}]")
+
+        # 3. Redact plaintext secrets (>=4 globally, 1..3 in safe contextual patterns for F-05)
+        for cred_ref, entry in matching_items:
+            secret = str(entry.get("secret") or "")
+            if not secret:
+                continue
+            if len(secret) >= 4:
+                if secret in out:
+                    out = out.replace(secret, cred_ref)
+                continue
+            # Contextual redaction for short secrets (1 <= len(secret) < 4) without corrupting prose
+            esc_s = re.escape(secret)
+            user = str(entry.get("username") or "")
+            out = re.sub(
+                rf"(?i)(\b[A-Za-z0-9_.\-]*(?:password|passwd|pass|pwd|secret|token|auth|key|"
+                rf"sshpass|ftp_pass|mysql_pwd|pgpassword|tihu_cred_secret)[A-Za-z0-9_.\-]*\s*[:=]\s*['\"]?)"
+                rf"{esc_s}(?=['\"\s,;\)\]\}}\r\n]|$)",
+                r"\1[REDACTED_SHORT_SECRET]",
+                out,
+            )
+            out = re.sub(
+                rf"(://[^:\s/@\"']+:){esc_s}(?=@)",
+                r"\1[REDACTED_SHORT_SECRET]",
+                out,
+            )
+            if user:
+                out = re.sub(
+                    rf"({re.escape(user)}:){esc_s}(?=[@\s'\",;\)\]\}}\r\n]|$)",
+                    r"\1[REDACTED_SHORT_SECRET]",
+                    out,
+                )
+            out = re.sub(
+                rf"(?i)(\b(?:proxy-)?authorization\s*[:=]\s*(?:[A-Za-z0-9_.\-]+\s+)?){esc_s}(?=['\"\s,;\r\n]|$)",
+                r"\1[REDACTED_SHORT_SECRET]",
+                out,
+            )
+
         return _SECRET_LEAK_RE.sub("[REDACTED]", out)
 
     def record_auth_capability(

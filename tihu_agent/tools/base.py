@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextvars
 import copy
 import hashlib
@@ -987,6 +988,87 @@ class AsyncJobRecord(BaseModel):
     finished_at: float | None = None
 
 
+_BG_BASIC_AUTH_RE = re.compile(
+    r"(?i)\b(?:proxy-)?authorization\s*[:=]\s*basic\s+[A-Za-z0-9+/=_\-]{4,}"
+)
+_BG_SECRET_LEAK_RE = re.compile(
+    r"(?i)(?:bearer\s+(?!\[REDACTED)[A-Za-z0-9._\-]{8,}|(?:benchmark_token|auth_token|api_key|secret)\s*[:=]\s*(?!\[REDACTED)[^\s,;\"']+)"
+)
+_BG_CRED_ENV_SECRET_KEYS: tuple[str, ...] = (
+    "TIHU_CRED_SECRET",
+    "SSHPASS",
+    "FTP_PASS",
+    "MYSQL_PWD",
+    "PGPASSWORD",
+    "TIHU_AUTH_TOKEN",
+)
+
+
+def _scrub_bg_env_secrets_fallback(text: str, env: dict[str, str] | None) -> str:
+    """Defense-in-depth scrubbing for background job logs/digests using injected env secrets + regex."""
+    out = str(text or "")
+    if not out:
+        return ""
+    out = _BG_BASIC_AUTH_RE.sub("[REDACTED_BASIC_AUTH]", out)
+    if env:
+        cred_ref = str(env.get("TIHU_CRED_REF") or "").strip()
+        cred_user = str(env.get("TIHU_CRED_USER") or "")
+        cred_id = cred_ref[len("cred://"):] if cred_ref.startswith("cred://") else "bg"
+        secrets_seen: list[str] = []
+        for k in _BG_CRED_ENV_SECRET_KEYS:
+            val = str(env.get(k) or "")
+            if val and val not in secrets_seen:
+                secrets_seen.append(val)
+        secrets_seen.sort(key=len, reverse=True)
+        for sec in secrets_seen:
+            pair_b64 = base64.b64encode(f"{cred_user}:{sec}".encode("utf-8")).decode("ascii")
+            for b64_tok in dict.fromkeys(
+                [
+                    pair_b64,
+                    pair_b64.rstrip("="),
+                    *(
+                        [
+                            base64.b64encode(sec.encode("utf-8")).decode("ascii"),
+                            base64.b64encode(sec.encode("utf-8")).decode("ascii").rstrip("="),
+                        ]
+                        if len(sec) >= 4
+                        else []
+                    ),
+                ]
+            ):
+                if len(b64_tok) >= 4 and b64_tok in out:
+                    out = out.replace(b64_tok, f"[REDACTED_CRED_B64:{cred_id}]")
+            if len(sec) >= 4:
+                if sec in out:
+                    out = out.replace(sec, cred_ref or "[REDACTED]")
+            else:
+                esc_s = re.escape(sec)
+                out = re.sub(
+                    rf"(?i)(\b[A-Za-z0-9_.\-]*(?:password|passwd|pass|pwd|secret|token|auth|key|"
+                    rf"sshpass|ftp_pass|mysql_pwd|pgpassword|tihu_cred_secret)[A-Za-z0-9_.\-]*\s*[:=]\s*['\"]?)"
+                    rf"{esc_s}(?=['\"\s,;\)\]\}}\r\n]|$)",
+                    r"\1[REDACTED_SHORT_SECRET]",
+                    out,
+                )
+                out = re.sub(
+                    rf"(://[^:\s/@\"']+:){esc_s}(?=@)",
+                    r"\1[REDACTED_SHORT_SECRET]",
+                    out,
+                )
+                if cred_user:
+                    out = re.sub(
+                        rf"({re.escape(cred_user)}:){esc_s}(?=[@\s'\",;\)\]\}}\r\n]|$)",
+                        r"\1[REDACTED_SHORT_SECRET]",
+                        out,
+                    )
+                out = re.sub(
+                    rf"(?i)(\b(?:proxy-)?authorization\s*[:=]\s*(?:[A-Za-z0-9_.\-]+\s+)?){esc_s}(?=['\"\s,;\r\n]|$)",
+                    r"\1[REDACTED_SHORT_SECRET]",
+                    out,
+                )
+    return _BG_SECRET_LEAK_RE.sub("[REDACTED]", out)
+
+
 class AsyncJobRegistry:
     """Async background subprocess registry with completion inbox and zero-leak cleanup."""
 
@@ -997,6 +1079,35 @@ class AsyncJobRegistry:
         self._watchers: dict[str, asyncio.Task[None]] = {}
         self._inbox: dict[str, deque[dict[str, Any]]] = {}
         self._max_inbox = max(8, int(max_inbox_per_scope))
+        self._scope_scrubbers: dict[str, Callable[[str], str]] = {}
+        self._default_scrubber: Callable[[str], str] | None = None
+
+    def register_scrubber(
+        self,
+        scrubber: Callable[[str], str] | None,
+        *,
+        scope: str | None = None,
+    ) -> None:
+        """Register an optional secret scrubber callback for a challenge/scope or default fallback (F-03)."""
+        if scope is None:
+            self._default_scrubber = scrubber
+            return
+        key = str(scope or "").strip()
+        if not key:
+            return
+        if scrubber is None:
+            self._scope_scrubbers.pop(key, None)
+        else:
+            self._scope_scrubbers[key] = scrubber
+
+    def _resolve_scope_scrubber(self, scope_key: str) -> Callable[[str], str] | None:
+        fn = self._scope_scrubbers.get(scope_key)
+        if fn is not None:
+            return fn
+        cid, _ = resolve_tool_scope_challenge_and_gen(scope_key)
+        if cid and cid in self._scope_scrubbers:
+            return self._scope_scrubbers[cid]
+        return self._default_scrubber
 
     @staticmethod
     def _normalize_scope(scope: str | None) -> str:
@@ -1020,6 +1131,7 @@ class AsyncJobRegistry:
         scope: str | None = None,
         log_dir: Path | None = None,
         on_complete: Callable[[AsyncJobRecord], Awaitable[None] | None] | None = None,
+        scrubber: Callable[[str], str] | None = None,
     ) -> AsyncJobRecord:
         """Spawn a background subprocess, watch it to exit, and enqueue a completion digest."""
         scope_key = self._normalize_scope(scope)
@@ -1029,6 +1141,24 @@ class AsyncJobRegistry:
         merged_env = {k: v for k, v in os.environ.items() if k not in _SENSITIVE_ENV_KEYS}
         if env:
             merged_env.update({str(k): str(v) for k, v in env.items()})
+        captured_env_for_scrub = dict(env) if env else None
+
+        def _scrub_output(text: str) -> str:
+            cleaned = str(text or "")
+            if not cleaned:
+                return ""
+            if scrubber is not None:
+                try:
+                    cleaned = str(scrubber(cleaned))
+                except Exception:
+                    pass
+            scope_fn = self._resolve_scope_scrubber(scope_key)
+            if scope_fn is not None and scope_fn is not scrubber:
+                try:
+                    cleaned = str(scope_fn(cleaned))
+                except Exception:
+                    pass
+            return _scrub_bg_env_secrets_fallback(cleaned, captured_env_for_scrub)
 
         spawn_kwargs: dict[str, Any] = {
             "stdin": asyncio.subprocess.DEVNULL,
@@ -1126,13 +1256,14 @@ class AsyncJobRegistry:
                 if capped:
                     raw_text += "\n... [SUBPROCESS_OUTPUT_CAPPED]"
                 if raw_text:
+                    raw_text = _scrub_output(raw_text)
                     summary_txt, _, log_path = summarize_long_output(
                         raw_text,
                         max_chars=min(800, MAX_TOOL_SUMMARY_CHARS),
                         log_dir=log_dir,
                         tool_name=f"job_{job_id}",
                     )
-                    record.tail_digest = summary_txt
+                    record.tail_digest = _scrub_output(summary_txt)
                     record.log_path = log_path
                 record.finished_at = time.time()
                 digest = {

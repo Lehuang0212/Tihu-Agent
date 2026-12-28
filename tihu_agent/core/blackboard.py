@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
+import json
 from pathlib import Path
 import re
 from typing import TYPE_CHECKING, Any, Literal
@@ -47,6 +48,197 @@ _LOOT_FILE_RE = re.compile(
     r"(?<![A-Za-z0-9_.\-])((?:/[A-Za-z0-9_.\-]+)+|[A-Za-z0-9_.\-]{1,64})\.(zip|xlsx|docx|tar\.gz|tgz|sql|bak)\b",
     re.IGNORECASE,
 )
+_FLAG_CANDIDATE_RE = re.compile(r"\b((?:flag|ctf|tsec|xben)\{[^}\r\n]{4,160}\})", re.IGNORECASE)
+_PLACEHOLDER_FLAG_INNER_RE = re.compile(
+    r"(?i)^(?:\.{3}|xxx+|placeholder|example|dummy|sample|test_?flag|your_?flag|flag_?here|redacted)$"
+)
+_GENERIC_TOOL_ARTIFACTS: frozenset[str] = frozenset(
+    {
+        "bash_exec",
+        "python_exec",
+        "http_client",
+        "batch_probe",
+        "binary_inspect",
+        "code_inspect",
+        "agent_prober",
+    }
+)
+_FILE_HEADER_RE = re.compile(r"^\s*==>\s*(.+?)\s*<==\s*$")
+_GREP_FILE_LINE_RE = re.compile(
+    r"^\s*((?:/[A-Za-z0-9_.\-]+)+|[A-Za-z0-9_.\-]{1,64}\.[A-Za-z0-9]{1,8}):(\d+):(.*)$"
+)
+_KV_FLAG_LINE_RE = re.compile(
+    r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.\-]{0,63})\s*[:=]\s*['\"]?((?:flag|ctf|tsec|xben)\{[^}\r\n]{4,160}\})['\"]?",
+    re.IGNORECASE,
+)
+_JSON_KV_FLAG_RE = re.compile(
+    r"\"([A-Za-z0-9_.\-]{1,64})\"\s*:\s*\"((?:flag|ctf|tsec|xben)\{[^}\r\n]{4,160}\})\"",
+    re.IGNORECASE,
+)
+_TABLE_ROW_ID_RE = re.compile(r"^\s*\|?\s*([A-Za-z0-9_.\-]{1,32})\s*(?:\||\t|,)\s*")
+_SQL_ROW_TUPLE_RE = re.compile(
+    r"\(\s*['\"]?([A-Za-z0-9_.\-]{1,32})['\"]?\s*,[^)]*?['\"]((?:flag|ctf|tsec|xben)\{[^}\r\n]{4,160}\})['\"]",
+    re.IGNORECASE,
+)
+_TOOL_WRAPPER_LINE_RE = re.compile(r"^(?:exit_code=\-?\d+|\[stdout\]|\[stderr\]|HTTP/\d(?:\.\d)?\s+\d{3}.*)$")
+
+
+def _extract_json_flag_locators(text: str) -> list[tuple[str, str]]:
+    """Parse JSON body (if present) and return [(flag_candidate, 'json:$.path'), ...]."""
+    candidates_to_parse: list[str] = []
+    stripped = text.strip()
+    if stripped.startswith(("{", "[")):
+        candidates_to_parse.append(stripped)
+    else:
+        for sep in ("\r\n\r\n", "\n\n"):
+            if sep in text:
+                tail = text.split(sep, 1)[1].strip()
+                if tail.startswith(("{", "[")):
+                    candidates_to_parse.append(tail)
+                    break
+        if not candidates_to_parse:
+            first_obj = text.find("{")
+            first_arr = text.find("[")
+            starts = [p for p in (first_obj, first_arr) if p != -1]
+            if starts:
+                s_idx = min(starts)
+                end_char = "}" if text[s_idx] == "{" else "]"
+                e_idx = text.rfind(end_char)
+                if e_idx > s_idx:
+                    candidates_to_parse.append(text[s_idx : e_idx + 1])
+
+    for blob in candidates_to_parse:
+        try:
+            parsed = json.loads(blob)
+        except Exception:
+            continue
+        found: list[tuple[str, str]] = []
+
+        def _walk(node: Any, path: str) -> None:
+            if isinstance(node, dict):
+                for k, v in node.items():
+                    _walk(v, f"{path}.{k}")
+            elif isinstance(node, list):
+                for i, item in enumerate(node):
+                    if isinstance(item, dict) and "id" in item and isinstance(item["id"], (int, str)):
+                        _walk(item, f"{path}[id={item['id']}]")
+                    else:
+                        _walk(item, f"{path}[{i}]")
+            elif isinstance(node, str):
+                for m in _FLAG_CANDIDATE_RE.finditer(node):
+                    found.append((m.group(1), f"json:{path}"))
+
+        _walk(parsed, "$")
+        if found:
+            return found
+    return []
+
+
+def _extract_flag_provenance_entries(
+    text: str,
+    origin_artifact: str = "",
+) -> list[tuple[str, str, str]]:
+    """Extract [(candidate, eff_artifact, stable_locator), ...] from tool output (F-06).
+
+    Leaves `stable_locator == ""` when no fine-grained anchor exists so unknown-origin
+    flags are never falsely blocked and multi-flag files never collide.
+    """
+    if not text or not _FLAG_CANDIDATE_RE.search(text):
+        return []
+
+    raw_art = str(origin_artifact or "").strip()
+    is_concrete_art = bool(raw_art) and raw_art.lower() not in _GENERIC_TOOL_ARTIFACTS
+    results: list[tuple[str, str, str]] = []
+    seen_cands: set[str] = set()
+
+    def _is_valid_cand(cand: str) -> bool:
+        inner = cand[cand.find("{") + 1 : cand.rfind("}")].strip()
+        return bool(inner) and not _PLACEHOLDER_FLAG_INNER_RE.match(inner)
+
+    # 1. Structured JSON body (exact JSONPath per flag)
+    for cand, loc in _extract_json_flag_locators(text):
+        if cand not in seen_cands and _is_valid_cand(cand):
+            seen_cands.add(cand)
+            results.append((cand, raw_art if is_concrete_art else "", loc))
+
+    # 2. SQL INSERT INTO <table> ... VALUES (row_id, ..., 'flag{...}')
+    for ins_m in _SQL_INSERT_RE.finditer(text):
+        tbl = ins_m.group(1).strip()
+        vals_chunk = ins_m.group(2)
+        sql_art = raw_art if is_concrete_art else f"sql:{tbl}"
+        for idx_r, row_m in enumerate(_SQL_ROW_TUPLE_RE.finditer(vals_chunk), start=1):
+            row_id, cand = row_m.group(1).strip(), row_m.group(2)
+            if cand not in seen_cands and _is_valid_cand(cand):
+                seen_cands.add(cand)
+                results.append((cand, sql_art, f"row:{row_id or idx_r}"))
+
+    # 3. Line-by-line scan (file headers, grep file:line:, JSON key fallback, KV, table rows, concrete file lines)
+    cur_file = raw_art if is_concrete_art else ""
+    file_line_no = 0
+    json_key_counts: dict[str, int] = {}
+    for raw_line in text.splitlines():
+        hdr_m = _FILE_HEADER_RE.match(raw_line)
+        if hdr_m:
+            cur_file = hdr_m.group(1).strip()
+            file_line_no = 0
+            continue
+        if _TOOL_WRAPPER_LINE_RE.match(raw_line.strip()):
+            continue
+        file_line_no += 1
+
+        if not _FLAG_CANDIDATE_RE.search(raw_line):
+            continue
+
+        grep_m = _GREP_FILE_LINE_RE.match(raw_line)
+        if grep_m:
+            g_file, g_lno, g_rest = grep_m.group(1).strip(), grep_m.group(2), grep_m.group(3)
+            for fm in _FLAG_CANDIDATE_RE.finditer(g_rest):
+                cand = fm.group(1)
+                if cand not in seen_cands and _is_valid_cand(cand):
+                    seen_cands.add(cand)
+                    results.append((cand, g_file, f"line:{g_lno}"))
+            continue
+
+        # Fallback regex for truncated/partial JSON lines
+        json_kv_matches = list(_JSON_KV_FLAG_RE.finditer(raw_line))
+        if json_kv_matches:
+            for jm in json_kv_matches:
+                jkey, cand = jm.group(1).strip(), jm.group(2)
+                if cand not in seen_cands and _is_valid_cand(cand):
+                    cnt = json_key_counts.get(jkey, 0)
+                    json_key_counts[jkey] = cnt + 1
+                    loc = f"json:{jkey}" if cnt == 0 else f"json:{jkey}#{cnt}"
+                    seen_cands.add(cand)
+                    results.append((cand, cur_file, loc))
+            continue
+
+        kv_m = _KV_FLAG_LINE_RE.match(raw_line)
+        if kv_m:
+            k_name, cand = kv_m.group(1).strip().lower(), kv_m.group(2)
+            if cand not in seen_cands and _is_valid_cand(cand):
+                seen_cands.add(cand)
+                results.append((cand, cur_file, f"key:{k_name}"))
+            continue
+
+        tbl_m = _TABLE_ROW_ID_RE.match(raw_line)
+        if tbl_m and ("|" in raw_line or "\t" in raw_line):
+            row_id = tbl_m.group(1).strip()
+            for fm in _FLAG_CANDIDATE_RE.finditer(raw_line):
+                cand = fm.group(1)
+                if cand not in seen_cands and _is_valid_cand(cand):
+                    seen_cands.add(cand)
+                    results.append((cand, cur_file, f"row:{row_id}"))
+            continue
+
+        for fm in _FLAG_CANDIDATE_RE.finditer(raw_line):
+            cand = fm.group(1)
+            if cand not in seen_cands and _is_valid_cand(cand):
+                seen_cands.add(cand)
+                # Only assign line:<N> when backed by a concrete file/path/URL artifact
+                loc = f"line:{file_line_no}" if cur_file else ""
+                results.append((cand, cur_file, loc))
+
+    return results
 
 
 class EvidenceRecord(BaseModel):
@@ -119,6 +311,7 @@ class PivotEdgeRecord(BaseModel):
     priority: int = 5
     observed_gen: int = 1
     verified_gen: int = 0
+    evidence_refs: list[str] = Field(default_factory=list)
 
 
 class FlagSlotRecord(BaseModel):
@@ -390,8 +583,10 @@ class Blackboard(BaseModel):
             if require_registered:
                 return False, "unregistered_evidence_ref"
             return True, "unregistered_allowed"
+        if rec.challenge_id and self.challenge_id and rec.challenge_id != self.challenge_id:
+            return False, f"cross_challenge_evidence:{rec.challenge_id}!={self.challenge_id}"
         if rec.validity_scope == "cross_gen_static":
-            if rec.verified_gen == eff_gen:
+            if rec.verified_gen == eff_gen or int(rec.observed_gen) == eff_gen:
                 return True, "ok"
             return True, "cross_gen_static"
         if int(rec.observed_gen) != eff_gen:
@@ -417,12 +612,16 @@ class Blackboard(BaseModel):
 
         clean_refs = [str(r).strip() for r in (evidence_refs or []) if str(r).strip()]
         if validate_evidence_registry:
+            # F-08: require at least one current-gen verified/observed ref (reason == "ok");
+            # cross_gen_static from an older gen without verified_gen == current_gen stays candidate.
             has_valid_ref = any(
-                self.validate_evidence_ref_for_gen(
-                    r,
-                    current_gen=current_gen,
-                    require_registered=True,
-                )[0]
+                (lambda res: res[0] and res[1] == "ok")(
+                    self.validate_evidence_ref_for_gen(
+                        r,
+                        current_gen=current_gen,
+                        require_registered=True,
+                    )
+                )
                 for r in clean_refs
             )
             if not has_valid_ref:
@@ -1099,6 +1298,21 @@ class Blackboard(BaseModel):
                     if len(self.pivot_edge_records) > prev_count:
                         pivot_edges_added += 1
 
+        # 11. F-06: Extract fine-grained flag candidate provenance into candidate_provenance & flag_slots
+        flag_prov_added = 0
+        for flag_cand, flag_art, flag_loc in _extract_flag_provenance_entries(text, origin_artifact):
+            prev_had = flag_cand in self.candidate_provenance
+            self.register_flag_candidate_provenance(
+                flag_cand,
+                origin_role=origin_role,
+                origin_artifact=flag_art,
+                stable_locator=flag_loc,
+                evidence_ref=ev_ref,
+                observed_gen=eff_gen,
+            )
+            if not prev_had:
+                flag_prov_added += 1
+
         return {
             "assets_added": assets_added,
             "surfaces_added": surfaces_added,
@@ -1107,6 +1321,7 @@ class Blackboard(BaseModel):
             "pivot_edges_added": pivot_edges_added,
             "loot_files_added": loot_files_added,
             "history_targets_added": history_targets_added,
+            "flag_provenance_added": flag_prov_added,
         }
 
     def to_tsg_projection(self, max_tokens: int = 3800) -> str:
@@ -1607,11 +1822,15 @@ class Blackboard(BaseModel):
         origin_artifact: str,
         stable_locator: str,
     ) -> str:
-        """Build normalized provenance key iff at least origin_artifact or stable_locator is known."""
+        """Build normalized provenance key iff a fine-grained stable_locator is known (F-06).
+
+        Requires non-empty `stable_locator` so multiple flags in the same file/table never
+        collapse into a coarse `(origin_role, origin_artifact, '')` lock.
+        """
         r = str(origin_role or "").strip().lower()
         a = str(origin_artifact or "").strip().lower()
         loc = str(stable_locator or "").strip().lower()
-        if not a and not loc:
+        if not loc:
             return ""
         return f"{r}|{a}|{loc}"
 
@@ -1746,8 +1965,11 @@ class Blackboard(BaseModel):
         auth_ref: str = "",
         gen: int | None = None,
         verified: bool = False,
+        evidence_refs: list[str] | None = None,
+        validate_evidence_registry: bool = False,
+        current_gen: int | None = None,
     ) -> PivotEdgeRecord:
-        """Add or update a structured PivotEdgeRecord and dual-sync legacy self.pivot_edges (closes G-04)."""
+        """Add or update a structured PivotEdgeRecord and dual-sync legacy self.pivot_edges (closes G-04 / F-07)."""
         src = str(from_role or "").strip()[:64]
         dst = str(to_role or "").strip()[:64]
         svc = str(service or "").strip()[:64]
@@ -1761,10 +1983,30 @@ class Blackboard(BaseModel):
                 else max(1, int(self.instance_generation or 1))
             )
         )
+        raw_refs = [str(r).strip() for r in (evidence_refs or []) if str(r).strip()]
+        valid_refs: list[str] = []
+        has_current_gen_ok_ref = False
+        if validate_evidence_registry:
+            for ref in raw_refs:
+                ok_ref, ref_reason = self.validate_evidence_ref_for_gen(
+                    ref,
+                    current_gen=current_gen if current_gen is not None else eff_obs_gen,
+                    require_registered=True,
+                )
+                if ok_ref:
+                    if ref not in valid_refs:
+                        valid_refs.append(ref)
+                    if ref_reason == "ok":
+                        has_current_gen_ok_ref = True
+        else:
+            valid_refs = list(dict.fromkeys(raw_refs))
+
         eff_status: PivotEdgeStatus = "verified" if (verified or status == "verified") else status
+        if eff_status == "verified" and validate_evidence_registry and not has_current_gen_ok_ref:
+            eff_status = "untested"
         eff_ver_gen = (
             int(verified_gen)
-            if int(verified_gen or 0) > 0
+            if (int(verified_gen or 0) > 0 and eff_status == "verified")
             else (eff_obs_gen if eff_status == "verified" else 0)
         )
         edge_key = f"{src}|{dst}|{svc}|{eff_cred}"
@@ -1781,6 +2023,9 @@ class Blackboard(BaseModel):
             existing.observed_gen = max(int(existing.observed_gen), eff_obs_gen)
             if eff_ver_gen > int(existing.verified_gen):
                 existing.verified_gen = eff_ver_gen
+            for ref in valid_refs:
+                if ref not in existing.evidence_refs:
+                    existing.evidence_refs.append(ref)
             rec = existing
         else:
             rec = PivotEdgeRecord(
@@ -1795,6 +2040,7 @@ class Blackboard(BaseModel):
                 priority=int(priority),
                 observed_gen=eff_obs_gen,
                 verified_gen=eff_ver_gen,
+                evidence_refs=valid_refs,
             )
             if src and dst and svc:
                 self.pivot_edge_records[edge_id] = rec
@@ -1817,6 +2063,8 @@ class Blackboard(BaseModel):
                         edge["gen"] = eff_obs_gen
                     edge["status"] = rec.status
                     edge["priority"] = rec.priority
+                    if rec.evidence_refs:
+                        edge["evidence_refs"] = list(rec.evidence_refs)
                     synced = True
                     break
             if not synced:
@@ -1830,6 +2078,7 @@ class Blackboard(BaseModel):
                         "verified": is_verified,
                         "status": rec.status,
                         "priority": rec.priority,
+                        "evidence_refs": list(rec.evidence_refs),
                     }
                 )
                 if len(self.pivot_edges) > 40:

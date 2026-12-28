@@ -47,7 +47,7 @@ from tihu_agent.core.solver_loop import (
     UpdateBlackboardTool,
     _SolverRuntimeContext,
 )
-from tihu_agent.tools.base import scoped_tool_context
+from tihu_agent.tools.base import ToolResult, scoped_tool_context
 from tihu_agent.tools.bash_tool import BashTool
 from tihu_agent.tools.http_tool import HttpTool
 from tihu_agent.tools.python_tool import PythonTool, topological_sort_manifest_entries
@@ -840,3 +840,478 @@ def test_a6_redamon_anti_anchoring_and_foothold_parallelism(tmp_path: Path) -> N
     assert by_branch["loot"]["budget_refreshed"] is True
     # All leases released cleanly
     assert solver.lease_manager.active_leases(challenge.challenge_id) == []
+
+
+# ---------------------------------------------------------------------------
+# 8. Track A Audit Hotfix Regression Tests (F-03 ~ F-09)
+# ---------------------------------------------------------------------------
+
+
+def test_f03_async_background_job_scrubs_log_tail_and_solver_messages(tmp_path: Path) -> None:
+    import base64
+
+    cid = "f03-bg-1"
+    secret = "SynthBgSecret!9912"
+    user = "bg_ops"
+    b64_pair = base64.b64encode(f"{user}:{secret}".encode("utf-8")).decode("ascii")
+    adapter = _FakeAdapter()
+    broker = InternalTypedBroker(adapter)
+    bb = Blackboard(challenge_id=cid, category="pentest_lateral_cloud", total_flags=2, instance_generation=1)
+    broker.bind_blackboard(cid, bb)
+    cred_ref = broker.register_cred(
+        cid,
+        username=user,
+        secret_value=secret,
+        service="ssh",
+        validity_scope="cross_gen_static",
+        observed_gen=1,
+    )
+
+    py_tool = PythonTool()
+    py_tool.bind_broker(broker)
+    py_tool.bind_challenge_getter(lambda: cid)
+
+    bash_tool = BashTool()
+    bash_tool.bind_broker(broker)
+    bash_tool.bind_challenge_getter(lambda: cid)
+
+    log_dir = tmp_path / "bg_logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    bg_scope = f"{cid}::gen=1"
+
+    async def _run_bg() -> None:
+        from tihu_agent.tools.base import SHARED_ASYNC_JOB_REGISTRY
+
+        with scoped_tool_context(bg_scope):
+            # 1) PythonTool background=True outputting plaintext secret + Authorization Basic + >1000 chars
+            res_py = await py_tool.execute(
+                code=(
+                    "import base64, os\n"
+                    "u = os.environ.get('TIHU_CRED_USER', '')\n"
+                    "s = os.environ.get('TIHU_CRED_SECRET', '')\n"
+                    "b = base64.b64encode(f'{u}:{s}'.encode()).decode()\n"
+                    "print('LEAK_PLAIN=' + s)\n"
+                    "print('Authorization: Basic ' + b)\n"
+                    "print('BARE_B64=' + b)\n"
+                    "print('PAD=' + 'X' * 1200)\n"
+                ),
+                background=True,
+                cred_ref=cred_ref,
+                cred_purpose="ssh",
+                log_dir=log_dir,
+            )
+            assert res_py.ok is True
+            py_job_id = json.loads(res_py.summary)["job_id"]
+
+            # 2) BashTool background=True outputting plaintext secret via sys.executable (cross-platform)
+            py_exe = sys.executable.replace("\\", "/")
+            res_sh = await bash_tool.execute(
+                command=(
+                    f'"{py_exe}" -c "import os; s=os.environ[\'TIHU_CRED_SECRET\']; '
+                    f'print(\'BASH_LEAK=\' + s); print(\'Z\' * 1200)"'
+                ),
+                background=True,
+                cred_ref=cred_ref,
+                cred_purpose="ssh",
+                log_dir=log_dir,
+            )
+            assert res_sh.ok is True
+            sh_job_id = json.loads(res_sh.summary)["job_id"]
+
+            for jid in (py_job_id, sh_job_id):
+                watcher = SHARED_ASYNC_JOB_REGISTRY._watchers.get(jid)
+                if watcher is not None:
+                    await asyncio.wait_for(watcher, timeout=15.0)
+                rec = SHARED_ASYNC_JOB_REGISTRY.get_job(jid)
+                assert rec is not None
+                assert secret not in (rec.tail_digest or "")
+                assert b64_pair not in (rec.tail_digest or "")
+                assert rec.log_path and Path(rec.log_path).exists()
+                log_txt = Path(rec.log_path).read_text(encoding="utf-8")
+                assert secret not in log_txt
+                assert b64_pair not in log_txt
+
+            digests = SHARED_ASYNC_JOB_REGISTRY.pop_completed_digests(bg_scope)
+            assert len(digests) >= 2
+            for d in digests:
+                assert secret not in str(d.get("tail_digest") or "")
+                assert b64_pair not in str(d.get("tail_digest") or "")
+
+            # 3) SolverLoop message & checkpoint re-scrubbing defense-in-depth
+            raw_block = (
+                f"[后台异步任务完成摘要]\n- job_id=j1 tail_digest=ERR {secret} Authorization: Basic {b64_pair}"
+            )
+            scrubbed_block = broker.scrub_secrets(raw_block, challenge_id=cid)
+            state = ChallengeCheckpoint(challenge_id=cid, category="web", blackboard=bb, instance_generation=1)
+            state.messages.append({"role": "user", "content": scrubbed_block})
+            ckpt_json = state.model_dump_json()
+            assert secret not in ckpt_json
+            assert b64_pair not in ckpt_json
+            assert "[REDACTED_BASIC_AUTH]" in ckpt_json
+
+    asyncio.run(_run_bg())
+
+
+def test_f04_basic_auth_and_vault_base64_redaction(tmp_path: Path) -> None:
+    import base64
+
+    cid = "f04-b64-1"
+    user = "demo_basic"
+    secret = "SynthBasicPass!88"
+    pair_b64 = base64.b64encode(f"{user}:{secret}".encode("utf-8")).decode("ascii")
+    pair_b64_unpadded = pair_b64.rstrip("=")
+    sec_b64 = base64.b64encode(secret.encode("utf-8")).decode("ascii")
+
+    adapter = _FakeAdapter()
+    broker = InternalTypedBroker(adapter)
+    bb = Blackboard(challenge_id=cid, category="web", total_flags=1, instance_generation=1)
+    broker.bind_blackboard(cid, bb)
+    cred_ref = broker.register_cred(
+        cid,
+        username=user,
+        secret_value=secret,
+        service="http_basic",
+        observed_gen=1,
+    )
+
+    sample = (
+        f"Authorization: Basic {pair_b64}\n"
+        f"Proxy-Authorization: Basic {pair_b64}\n"
+        f"raw_pair={pair_b64} unpadded={pair_b64_unpadded} sec_b64={sec_b64}\n"
+        f"Bearer SyntheticBearerToken998877\n"
+    )
+    cleaned = broker.scrub_secrets(sample, challenge_id=cid)
+    assert secret not in cleaned
+    assert pair_b64 not in cleaned
+    assert pair_b64_unpadded not in cleaned
+    assert sec_b64 not in cleaned
+    assert "SyntheticBearerToken998877" not in cleaned
+    assert "[REDACTED_BASIC_AUTH]" in cleaned
+    assert "[REDACTED_CRED_B64:" in cleaned
+    assert "[REDACTED]" in cleaned
+
+    # End-to-end HttpTool short & long (>4000 chars) body echo redaction including full_log
+    def _handler(request: httpx.Request) -> httpx.Response:
+        auth_hdr = request.headers.get("Authorization", "")
+        raw_tok = auth_hdr.split(" ", 1)[1] if " " in auth_hdr else ""
+        if request.url.path == "/long":
+            body = f"ECHO Authorization: {auth_hdr}\nBARE={raw_tok}\n" + ("A" * 4500)
+        else:
+            body = f"ECHO Authorization: {auth_hdr}\nBARE={raw_tok}"
+        return httpx.Response(200, text=body)
+
+    transport = httpx.MockTransport(_handler)
+    http_tool = HttpTool(transport=transport)
+    http_tool.bind_broker(broker)
+    http_tool.bind_challenge_getter(lambda: cid)
+    log_dir = tmp_path / "http_logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    async def _run_http() -> None:
+        with scoped_tool_context(f"{cid}::gen=1"):
+            r_short = await http_tool.execute(
+                url="http://10.99.4.10/short",
+                cred_ref=cred_ref,
+                cred_purpose="http_basic",
+                log_dir=log_dir,
+            )
+            assert r_short.ok is True
+            assert pair_b64 not in r_short.summary
+            assert pair_b64_unpadded not in r_short.summary
+            assert secret not in r_short.summary
+
+            r_long = await http_tool.execute(
+                url="http://10.99.4.10/long",
+                cred_ref=cred_ref,
+                cred_purpose="http_basic",
+                log_dir=log_dir,
+            )
+            assert r_long.ok is True
+            assert pair_b64 not in r_long.summary
+            assert secret not in r_long.summary
+            assert r_long.full_log_path and Path(r_long.full_log_path).exists()
+            full_txt = Path(r_long.full_log_path).read_text(encoding="utf-8")
+            assert pair_b64 not in full_txt
+            assert pair_b64_unpadded not in full_txt
+            assert secret not in full_txt
+
+    asyncio.run(_run_http())
+
+
+def test_f05_short_secret_contextual_redaction() -> None:
+    import base64
+
+    cid = "f05-short-1"
+    adapter = _FakeAdapter()
+    broker = InternalTypedBroker(adapter)
+    bb = Blackboard(challenge_id=cid, category="web", total_flags=1, instance_generation=1)
+    broker.bind_blackboard(cid, bb)
+    broker.register_cred(cid, username="ops1", secret_value="abc", service="ssh", observed_gen=1)
+    broker.register_cred(cid, username="dbu", secret_value="9z", service="db", observed_gen=1)
+
+    b64_short = base64.b64encode(b"ops1:abc").decode("ascii")
+    raw = (
+        "password=abc\n"
+        "TIHU_CRED_SECRET=abc\n"
+        "SSHPASS=abc\n"
+        "MYSQL_PWD=9z\n"
+        "PGPASSWORD=9z\n"
+        "url=http://ops1:abc@10.99.5.5/\n"
+        "pair=ops1:abc\n"
+        "Authorization: Token abc\n"
+        f"Authorization: Basic {b64_short}\n"
+        f"bare_b64={b64_short}\n"
+        "normal_prose=abstract cab table exit_code=0 status=200\n"
+    )
+    cleaned = broker.scrub_secrets(raw, challenge_id=cid)
+    assert "password=[REDACTED_SHORT_SECRET]" in cleaned
+    assert "TIHU_CRED_SECRET=[REDACTED_SHORT_SECRET]" in cleaned
+    assert "SSHPASS=[REDACTED_SHORT_SECRET]" in cleaned
+    assert "MYSQL_PWD=[REDACTED_SHORT_SECRET]" in cleaned
+    assert "PGPASSWORD=[REDACTED_SHORT_SECRET]" in cleaned
+    assert "http://ops1:[REDACTED_SHORT_SECRET]@10.99.5.5/" in cleaned
+    assert "pair=ops1:[REDACTED_SHORT_SECRET]" in cleaned
+    assert "Authorization: Token [REDACTED_SHORT_SECRET]" in cleaned
+    assert b64_short not in cleaned
+    assert "[REDACTED_BASIC_AUTH]" in cleaned
+    # Normal English words and status codes must remain completely intact!
+    assert "normal_prose=abstract cab table exit_code=0 status=200" in cleaned
+
+
+def test_f06_flag_slot_production_wiring_and_empty_locator_safety(tmp_path: Path) -> None:
+    cid = "f06-prod-1"
+    logger = _DummyLogger()
+    adapter = _FakeAdapter()
+    solver = _make_solver_shell(tmp_path, adapter, logger)
+    challenge = _make_challenge(cid=cid, total_flags=4)
+    bb = Blackboard(challenge_id=cid, category="web", total_flags=4, instance_generation=1)
+    solver.broker.bind_blackboard(cid, bb)
+    state = ChallengeCheckpoint(challenge_id=cid, category="web", blackboard=bb, instance_generation=1)
+
+    f1_g1 = "flag{synth_f06_slot1_gen1}"
+    f2_g1 = "flag{synth_f06_slot2_gen1}"
+    f1_g2 = "flag{synth_f06_slot1_gen2}"
+    f2_g2 = "flag{synth_f06_slot2_gen2}"
+
+    adapter.set_submit_result(
+        f1_g1,
+        SubmitResult(accepted=True, challenge_completed=False, is_new_flag_accepted=True, flag_index=1, correct_flag_count=1, total_flag_count=4, message="ok"),
+    )
+    adapter.set_submit_result(
+        f2_g2,
+        SubmitResult(accepted=True, challenge_completed=False, is_new_flag_accepted=True, flag_index=2, correct_flag_count=2, total_flag_count=4, message="ok"),
+    )
+
+    # 1) Production ingestion WITHOUT manual register_flag_candidate_provenance calls
+    solver._ingest_and_scrub_tool_output(
+        challenge=challenge,
+        state=state,
+        tc_name="http_client",
+        tc_args={"url": "http://10.99.6.10:8080/api/flags"},
+        result=ToolResult(ok=True, summary=json.dumps({"flag_1": f1_g1, "flag_2": f2_g1})),
+    )
+    assert f1_g1 in bb.candidate_provenance
+    assert f2_g1 in bb.candidate_provenance
+    assert bb.candidate_provenance[f1_g1]["stable_locator"] != bb.candidate_provenance[f2_g1]["stable_locator"]
+
+    async def _run_submit() -> None:
+        ctx = _SolverRuntimeContext(
+            challenge_id=cid,
+            adapter=adapter,
+            blackboard=bb,
+            evidence_store=solver.evidence_store,
+        )
+        sub_tool = SubmitFlagTool(ctx)
+        r1 = await sub_tool.execute(answer=f1_g1)
+        assert r1.ok is True
+        assert any(s.accepted for s in bb.flag_slots.values())
+
+        # 2) Container rebuild (gen=2, new IP 10.99.6.20), rotated flags on same /api/flags endpoint
+        bb.instance_generation = 2
+        state.instance_generation = 2
+        solver._ingest_and_scrub_tool_output(
+            challenge=challenge,
+            state=state,
+            tc_name="http_client",
+            tc_args={"url": "http://10.99.6.20:8080/api/flags"},
+            result=ToolResult(ok=True, summary=json.dumps({"flag_1": f1_g2, "flag_2": f2_g2})),
+        )
+        calls_before = len(adapter.submit_calls)
+        # Same slot (flag_1) in gen=2 -> 0 HTTP local block!
+        r1_dup = await sub_tool.execute(answer=f1_g2)
+        assert r1_dup.ok is True and r1_dup.error == FLAG_SLOT_ALREADY_ACCEPTED_ERROR
+        assert len(adapter.submit_calls) == calls_before
+
+        # Different slot (flag_2) from same endpoint -> NOT blocked, reaches adapter!
+        r2 = await sub_tool.execute(answer=f2_g2)
+        assert r2.ok is True and r2.error is None
+        assert len(adapter.submit_calls) == calls_before + 1
+
+    asyncio.run(_run_submit())
+
+    # 3) Empty stable_locator MUST NOT lock entire artifact/file (prevents multi-flag collision)
+    assert bb.make_flag_slot_key("entry", "db_table_x", "") == ""
+    assert (
+        bb.bind_accepted_flag_slot(
+            "flag{synth_empty_loc_1}",
+            origin_role="entry",
+            origin_artifact="db_table_x",
+            stable_locator="",
+        )
+        is None
+    )
+    blocked_empty, _ = bb.is_flag_slot_already_accepted(
+        "flag{synth_empty_loc_2}",
+        origin_role="entry",
+        origin_artifact="db_table_x",
+        stable_locator="",
+    )
+    assert blocked_empty is False
+
+    # 4) Unknown-origin bare bash_exec flag leaves stable_locator empty -> not falsely blocked
+    solver._ingest_and_scrub_tool_output(
+        challenge=challenge,
+        state=state,
+        tc_name="bash_exec",
+        tc_args={"command": "run_opaque_helper"},
+        result=ToolResult(ok=True, summary="exit_code=0\n[stdout]\nflag{synth_unknown_origin_1}"),
+    )
+    prov_unk = bb.candidate_provenance.get("flag{synth_unknown_origin_1}")
+    assert prov_unk is not None and prov_unk["stable_locator"] == ""
+    assert prov_unk["slot_key"] == ""
+
+
+def test_f07_pivot_edge_evidence_refs_wiring_and_validation(tmp_path: Path) -> None:
+    cid = "f07-pe-1"
+    adapter = _FakeAdapter()
+    bb = Blackboard(challenge_id=cid, category="pentest_lateral_cloud", total_flags=2, instance_generation=1)
+    ev_store = EvidenceStore(tmp_path / "f07.db")
+    bb.register_evidence("tool:http_client:s5:gen=1", observed_gen=1, validity_scope="current_gen", source_tool="http_client")
+
+    ctx = _SolverRuntimeContext(challenge_id=cid, adapter=adapter, blackboard=bb, evidence_store=ev_store)
+    upd = UpdateBlackboardTool(ctx)
+    res = asyncio.run(
+        upd.execute(
+            entry_type="pivot_edge",
+            content="internal_db",
+            from_role="entry",
+            to_role="internal_db",
+            service="mysql",
+            cred_id="cred://demo_db",
+            evidence_refs=["tool:http_client:s5:gen=1", "tool:forged:unregistered"],
+        )
+    )
+    assert res.ok is True
+    assert "rejected_evidence_refs" in res.summary
+    edges = list(bb.pivot_edge_records.values())
+    assert len(edges) == 1
+    assert edges[0].evidence_refs == ["tool:http_client:s5:gen=1"]
+    assert edges[0].status == "untested"
+
+    # Serialization round-trip preserves evidence_refs
+    reloaded = Blackboard.model_validate_json(bb.model_dump_json())
+    assert list(reloaded.pivot_edge_records.values())[0].evidence_refs == ["tool:http_client:s5:gen=1"]
+
+    # Direct add_pivot_edge with validate_evidence_registry=True rejects forged ref from promoting to verified
+    edge_bad = bb.add_pivot_edge(
+        "entry",
+        "ops_box",
+        "ssh",
+        status="verified",
+        evidence_refs=["tool:forged:unregistered"],
+        validate_evidence_registry=True,
+        current_gen=1,
+    )
+    assert edge_bad.status == "untested"
+    assert edge_bad.evidence_refs == []
+
+
+def test_f08_cross_gen_static_cannot_promote_fact_to_verified_without_current_gen() -> None:
+    bb = Blackboard(challenge_id="f08-ev-1", category="pentest_lateral_cloud", total_flags=2, instance_generation=1)
+    static_ref = "tool:bash_exec:s2:gen=1"
+    bb.register_evidence(
+        static_ref,
+        observed_gen=1,
+        validity_scope="cross_gen_static",
+        verified_gen=None,
+        source_tool="bash_exec",
+    )
+
+    # Move to gen=2: static metadata still preserved, but ordinary fact CANNOT promote to verified
+    bb.instance_generation = 2
+    ok_meta, reason_meta = bb.validate_evidence_ref_for_gen(static_ref, current_gen=2, require_registered=True)
+    assert ok_meta is True and reason_meta == "cross_gen_static"
+
+    bb.add_fact(
+        "SSH credential works on gen2 target",
+        evidence="from gen1 dump",
+        evidence_refs=[static_ref],
+        state="verified",
+        validate_evidence_registry=True,
+        current_gen=2,
+    )
+    matching = [f for f in bb.verified_facts if "SSH credential works on gen2" in f.statement]
+    assert matching and matching[0].state == "candidate"
+    assert all("SSH credential works on gen2" not in f.statement for f in bb.verified_only())
+
+    # After re-verifying in gen=2 (verified_gen == 2), promotion to verified succeeds
+    bb.register_evidence(
+        static_ref,
+        observed_gen=1,
+        validity_scope="cross_gen_static",
+        verified_gen=2,
+        source_tool="bash_exec",
+    )
+    bb.add_fact(
+        "SSH credential works on gen2 target",
+        evidence="re-verified in gen2",
+        evidence_refs=[static_ref],
+        state="verified",
+        validate_evidence_registry=True,
+        current_gen=2,
+    )
+    assert any("SSH credential works on gen2" in f.statement for f in bb.verified_only())
+
+
+def test_f09_dag_invalidity_cascades_downstream_and_summary_warns(tmp_path: Path) -> None:
+    # 1) Duplicate upstream node cascades dag_valid=False to direct & transitive downstream nodes
+    entries = [
+        {"name": "dup.py", "stage": "recon", "requires": [], "produces": ["tok_a"]},
+        {"name": "dup.py", "stage": "recon", "requires": [], "produces": ["tok_b"]},
+        {"name": "mid.py", "stage": "pivot", "requires": ["dup.py"], "produces": ["tok_mid"]},
+        {"name": "leaf.py", "stage": "flag", "requires": ["mid.py"], "produces": []},
+        {"name": "clean.py", "stage": "recon", "requires": [], "produces": []},
+    ]
+    sorted_entries = topological_sort_manifest_entries(entries)
+    by_name: dict[str, list[dict[str, Any]]] = {}
+    for e in sorted_entries:
+        by_name.setdefault(e["name"], []).append(e)
+    assert all(e["dag_valid"] is False for e in by_name["dup.py"])
+    assert by_name["mid.py"][0]["dag_valid"] is False
+    assert "upstream_invalid:dup.py" in by_name["mid.py"][0]["dag_issues"]
+    assert by_name["leaf.py"][0]["dag_valid"] is False
+    assert "upstream_invalid:mid.py" in by_name["leaf.py"][0]["dag_issues"]
+    assert by_name["clean.py"][0]["dag_valid"] is True
+
+    # 2) _build_solve_scripts_summary reads manifest entries authoritatively & emits [DAG WARNING: ...]
+    logger = _DummyLogger()
+    adapter = _FakeAdapter()
+    solver = _make_solver_shell(tmp_path, adapter, logger)
+    ch_ws = solver.settings.ensure_challenge_workspace("dag-bad")
+    bad_sorted = topological_sort_manifest_entries(
+        [
+            {"name": "c1.py", "stage": "pivot", "requires": ["c2.py"], "produces": []},
+            {"name": "c2.py", "stage": "pivot", "requires": ["c1.py"], "produces": []},
+            {"name": "miss.py", "stage": "flag", "requires": ["nonexistent.py"], "produces": []},
+        ]
+    )
+    (ch_ws / "manifest.json").write_text(
+        json.dumps({"challenge_id": "dag-bad", "entries": bad_sorted}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    summary_bad = solver._build_solve_scripts_summary("dag-bad")
+    assert "[DAG WARNING:" in summary_bad
+    assert "dag_valid=false" in summary_bad
+    assert "INVALID(" in summary_bad
+    assert "missing_dependency:nonexistent.py" in summary_bad
+    assert "cycle_or_unresolved_dependency" in summary_bad

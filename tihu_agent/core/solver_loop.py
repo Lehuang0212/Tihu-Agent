@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 import random
 from typing import Any, Awaitable, Callable, Iterator, Literal, Sequence
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 from pydantic import BaseModel, Field
 
@@ -947,14 +947,38 @@ class UpdateBlackboardTool(BaseTool):
                 prio = int(kwargs.get("priority", 5) or 5)
             except (TypeError, ValueError):
                 prio = 5
+            raw_ev_refs = kwargs.get("evidence_refs")
+            explicit_refs = (
+                [str(r).strip() for r in raw_ev_refs if str(r).strip()]
+                if isinstance(raw_ev_refs, list)
+                else []
+            )
+            cur_gen = max(1, int(getattr(bb, "instance_generation", 1) or 1))
+            rejected_refs: list[str] = []
+            for ref in explicit_refs:
+                ok_ref, ref_reason = bb.validate_evidence_ref_for_gen(
+                    ref,
+                    current_gen=cur_gen,
+                    require_registered=True,
+                )
+                if not ok_ref:
+                    rejected_refs.append(f"{ref}({ref_reason})")
             edge_rec = bb.add_pivot_edge(
                 from_r,
                 to_r,
                 svc,
                 cred_id=cred_id,
                 oracle=oracle,
+                last_error=(
+                    f"rejected_evidence_refs:{','.join(rejected_refs[:3])}"
+                    if rejected_refs
+                    else ""
+                ),
                 priority=prio,
-                observed_gen=max(1, int(getattr(bb, "instance_generation", 1) or 1)),
+                observed_gen=cur_gen,
+                evidence_refs=explicit_refs,
+                validate_evidence_registry=True,
+                current_gen=cur_gen,
             )
             changed = edge_rec is not None
             progressed = bool(changed)
@@ -1006,11 +1030,14 @@ class UpdateBlackboardTool(BaseTool):
             if changed:
                 ctx.rule_out_recorded = True
 
+        extra_note = ""
+        if entry_type == "pivot_edge" and rejected_refs:
+            extra_note = f" rejected_evidence_refs={rejected_refs}"
         if progressed:
             ctx.blackboard_progressed = True
         return ToolResult(
             ok=True,
-            summary=f"Blackboard updated ({entry_type}, changed={changed}).",
+            summary=f"Blackboard updated ({entry_type}, changed={changed}).{extra_note}",
         )
 
 
@@ -2000,43 +2027,33 @@ class SolverLoop:
         if manifest_path.exists():
             try:
                 raw_m = json.loads(manifest_path.read_text(encoding="utf-8"))
-                entries = (
+                raw_entries = (
                     (raw_m.get("entries") or raw_m.get("scripts"))
                     if isinstance(raw_m, dict)
                     else (raw_m if isinstance(raw_m, list) else [])
                 )
-                if isinstance(entries, list) and entries:
-                    by_name: dict[str, dict[str, Any]] = {}
-                    for it in entries:
-                        if isinstance(it, dict) and it.get("name"):
-                            by_name[str(it["name"])] = it
-                    # Topological sort over requires -> produces
-                    ordered: list[dict[str, Any]] = []
-                    visited: set[str] = set()
-                    visiting: set[str] = set()
+                dict_entries = [it for it in raw_entries if isinstance(it, dict) and it.get("name")] if isinstance(raw_entries, list) else []
+                if dict_entries:
+                    has_authoritative = all(
+                        "dag_valid" in it and "replay_order" in it for it in dict_entries
+                    )
+                    if has_authoritative:
+                        ordered = [
+                            it
+                            for _, it in sorted(
+                                enumerate(dict_entries),
+                                key=lambda pair: (
+                                    int(pair[1].get("replay_order", pair[0] + 1) or (pair[0] + 1)),
+                                    pair[0],
+                                ),
+                            )
+                        ]
+                    else:
+                        from tihu_agent.tools.python_tool import topological_sort_manifest_entries
 
-                    def _visit(nm: str) -> None:
-                        if nm in visited or nm in visiting or nm not in by_name:
-                            return
-                        visiting.add(nm)
-                        node = by_name[nm]
-                        reqs = node.get("requires") or []
-                        if isinstance(reqs, list):
-                            for r in reqs:
-                                rs = str(r)
-                                if rs in by_name:
-                                    _visit(rs)
-                                else:
-                                    for cand_nm, cand_node in by_name.items():
-                                        prods = cand_node.get("produces") or []
-                                        if isinstance(prods, list) and rs in [str(p) for p in prods]:
-                                            _visit(cand_nm)
-                        visiting.discard(nm)
-                        visited.add(nm)
-                        ordered.append(node)
+                        ordered = topological_sort_manifest_entries(dict_entries)
 
-                    for nm in by_name:
-                        _visit(nm)
+                    invalid_nodes: list[str] = []
                     dag_lines: list[str] = []
                     for node in ordered:
                         nm = str(node.get("name", ""))
@@ -2045,10 +2062,26 @@ class SolverLoop:
                         reqs = node.get("requires") or []
                         prods = node.get("produces") or []
                         gen = node.get("last_verified_gen", "")
-                        dag_lines.append(
-                            f"  - [{stg}|{role}] {nm} req={reqs} prod={prods} gen={gen}"
-                        )
+                        node_issues = list(node.get("dag_issues") or [])
+                        node_valid = bool(node.get("dag_valid", True)) and not node_issues
+                        if not node_valid:
+                            invalid_nodes.append(nm)
+                            dag_lines.append(
+                                f"  - [{stg}|{role}] {nm} req={reqs} prod={prods} gen={gen} "
+                                f"INVALID(dag_valid=false, issues={node_issues})"
+                            )
+                        else:
+                            dag_lines.append(
+                                f"  - [{stg}|{role}] {nm} req={reqs} prod={prods} gen={gen}"
+                            )
                     if dag_lines:
+                        if invalid_nodes:
+                            return (
+                                f"目录: `{scripts_dir}` | [DAG WARNING: dag_valid=false, "
+                                f"{len(invalid_nodes)}/{len(ordered)} 个脚本存在依赖异常({', '.join(invalid_nodes[:6])})，"
+                                f"禁止按顺序盲目重放] | DAG脚本({len(ordered)}):\n"
+                                + "\n".join(dag_lines)
+                            )
                         return f"目录: `{scripts_dir}` | DAG脚本({len(ordered)}):\n" + "\n".join(dag_lines)
             except Exception:
                 pass
@@ -2246,6 +2279,43 @@ class SolverLoop:
         except Exception:
             pass
 
+    @staticmethod
+    def _normalize_flag_origin_artifact(tc_name: str, tc_args: dict[str, Any]) -> str:
+        """Extract a generation-stable origin artifact (URL path, file path, or SQL table) for F-06."""
+        raw_url = str(tc_args.get("url") or "").strip()
+        if raw_url:
+            try:
+                parsed = urlsplit(raw_url if "://" in raw_url else f"http://{raw_url}")
+                path_part = parsed.path or "/"
+                if parsed.query:
+                    q_keys = sorted(
+                        {seg.split("=", 1)[0] for seg in parsed.query.split("&") if seg.strip()}
+                    )
+                    if q_keys:
+                        return f"{path_part}?keys={','.join(q_keys)}"[:120]
+                return path_part[:120]
+            except Exception:
+                return raw_url[:120]
+        for key in ("path", "file_path", "binary_path"):
+            val = str(tc_args.get(key) or "").strip()
+            if val:
+                return val[:120]
+        cmd_text = str(tc_args.get("command") or tc_args.get("code") or "")
+        if cmd_text:
+            path_m = re.search(
+                r"(?<![A-Za-z0-9_.\-])(/(?:app|etc|var|opt|srv|home|tmp|root)/[A-Za-z0-9_./\-]{2,96})",
+                cmd_text,
+            )
+            if path_m:
+                return path_m.group(1)[:120]
+            tbl_m = re.search(
+                r"(?i)\bFROM\s+[`\"'\[]?([A-Za-z0-9_.\-]{2,48})[`\"'\]]?",
+                cmd_text,
+            )
+            if tbl_m:
+                return f"sql:{tbl_m.group(1)}"[:120]
+        return str(tc_name or "")[:120]
+
     def _ingest_and_scrub_tool_output(
         self,
         *,
@@ -2264,12 +2334,7 @@ class SolverLoop:
                 if result.full_log_path
                 else f"tool:{tc_name}:s{state.global_step}"
             )
-            origin_art = str(
-                tc_args.get("url")
-                or tc_args.get("path")
-                or tc_args.get("binary_path")
-                or tc_name
-            )[:120]
+            origin_art = self._normalize_flag_origin_artifact(tc_name, tc_args)
             if hasattr(state.blackboard, "ingest_tool_output_to_tsg"):
                 try:
                     state.blackboard.ingest_tool_output_to_tsg(
@@ -6293,7 +6358,7 @@ class SolverLoop:
                     state.messages, f"[Human Guidance]: {pre_injected_msg}"
                 )
 
-            # 4.55 M2 Inject completed async background job digests cleanly at step boundary
+            # 4.55 M2 Inject completed async background job digests cleanly at step boundary (F-03 scrubbed)
             try:
                 _job_reg = getattr(_tools_base_mod, "SHARED_ASYNC_JOB_REGISTRY", None)
                 _pop_fn = getattr(_job_reg, "pop_completed_digests", None) if _job_reg is not None else None
@@ -6306,18 +6371,32 @@ class SolverLoop:
                         _digest_lines: list[str] = []
                         for d in _job_digests:
                             if isinstance(d, dict):
+                                _raw_tail = str(d.get("tail_digest") or "")[:300]
+                                if self.broker is not None:
+                                    _raw_tail = str(
+                                        self.broker.scrub_secrets(
+                                            _raw_tail, challenge_id=challenge.challenge_id
+                                        )
+                                    )
                                 _digest_lines.append(
                                     f"job_id={d.get('job_id')} proc_uri={d.get('proc_uri')} "
                                     f"status={d.get('status')} exit_code={d.get('exit_code')} "
-                                    f"log_path={d.get('log_path')} tail_digest={str(d.get('tail_digest') or '')[:300]}"
+                                    f"log_path={d.get('log_path')} tail_digest={_raw_tail}"
                                 )
                             elif str(d or "").strip():
                                 _digest_lines.append(str(d))
                         if _digest_lines:
-                            _append_user_message_folding(
-                                state.messages,
-                                "[后台异步任务完成摘要]\n" + "\n".join(f"- {ln}" for ln in _digest_lines),
+                            _bg_block = (
+                                "[后台异步任务完成摘要]\n"
+                                + "\n".join(f"- {ln}" for ln in _digest_lines)
                             )
+                            if self.broker is not None:
+                                _bg_block = str(
+                                    self.broker.scrub_secrets(
+                                        _bg_block, challenge_id=challenge.challenge_id
+                                    )
+                                )
+                            _append_user_message_folding(state.messages, _bg_block)
             except Exception:
                 pass
 
