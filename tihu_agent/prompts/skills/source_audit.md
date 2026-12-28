@@ -35,10 +35,10 @@ for dp,dns,fns in os.walk(sys.argv[1]):
 
 ## 源码到凭据横向衔接（source config credential pivot cross-gen replay）
 - **①触发/前置**：源码/.env 出现密钥、Token、DB 口令或 SSH key；明文与哈希并存时先验证明文，仍有未测源码凭据时不跑通用字典。
-- **②真实依赖与攻击链**：`code_inspect` 挖值→Broker `cred://`→真实认证→`update_blackboard(entry_type="pivot_edge")`→`stageN.py`；JWT 用已装 pyjwt，SSH 用 paramiko。
-- **③执行步骤**：`code_inspect(action="search",path="<SRC_DIR>",pattern="password|secret|jwt|PRIVATE KEY",max_results=30)`；传 `cred_ref="cred://<id>"` 与真实 `cred_purpose`，禁止复制明文。
+- **②真实依赖与攻击链**：`code_inspect` 挖值→Broker `cred://`→真实认证→`update_blackboard(entry_type="fact")` 留证→可选 `pivot_edge`→`stageN.py`；JWT 用已装 pyjwt，SSH 用 paramiko。
+- **③执行步骤**：`code_inspect(action="search",path="<SRC_DIR>",pattern="password|secret|jwt|PRIVATE KEY",max_results=30)`；传 `cred_ref="cred://<id>"` 与真实 `cred_purpose`，禁止复制明文。`http_client` 是唯一自动生成 verified Capability 的公共工具，须 `auth_oracle` 命中受保护响应并通过无凭据对照；`bash_exec/python_exec` 仅负责 `cred_ref` 注入与脱敏，不自动生成 verified Capability，省略 `auth_oracle`。
 - **④参数化PoC**：脚本 `save_name="stage1_<role>.py"`，解析 `--target <TARGET>`；文件头写 `@stage/@role/@requires/@produces/@last_verified_gen`，`requires` 可指脚本名或 produces token。
-- **⑤Oracle**：接口返回非公开 JSON 或 SSH `id` 出 `uid=`；只有适用用途且显式 `auth_oracle` 出现在目标输出才生成 verified Capability。PivotEdge 必填 `content`，可传 `evidence_refs/from_role/to_role/service/cred_id/oracle/priority`。
+- **⑤Oracle**：接口返回非公开 JSON 或 SSH `id` 出 `uid=`；后者供模型判断真实认证，不会被 Bash 自动转成 Capability。真实 SSH/FTP/DB 认证成功后，用 `update_blackboard(entry_type="fact", content=..., detail=..., evidence_refs=["<当前代真实引用>"])` 留证。PivotEdge 必填 `content`，可传 `evidence_refs/from_role/to_role/service/cred_id/oracle/priority`；`pivot_edge` 只登记横向关系，状态服从真实黑板校验，调用本身不生成 verified Capability 或 verified PivotEdge。
 - **⑥假阳性排除**：200 登录页/SPA、无关命令零退出均非认证；自回显不算 Oracle。静态凭据可 `cross_gen_static` 保存，但当前代必须重认证。
 - **⑦止损**：同凭据同服务连败 2 次即停；`cred_ref_unauthorized/expired/not_found` fail-closed；`dag_valid=false` 禁止宣称可重放。
 - **⑧回退与恢复**：先重绑角色并跑幂等 `pivot.sh`，再按 DAG 执行必要阶段；已接受 FlagSlot 不重复利用，旧 gen IP 标 stale，不生成复制旧地址的 genN 脚本。

@@ -17,7 +17,7 @@
 - **TTL 与派单**：`instance_generation>1` 或连续 000/拒绝 → 先复核入口、隧道、当前代地址并停旧任务。顾问未内联 challenge 作用域、已确认事实、卡点、路径、死路、交付格式与预算，或返回 `No Result` → 判低效派单；`No blackboard bound for active scope.`/`no_blackboard` 先回当前作用域。
 - **反爆破/反轮询**：同一认证面无新增 Flag/evidence_refs/host_role/found_credential → `stale_paths` 记录并切默认配置、备份导出、源码鉴权、凭据复用或文件读取；命中 `[BLOCKED: 检测到重复长 sleep 轮询空等]` 立即停残留轮询，不写死接管/冷却值。
 - **部分得分**：最近切片无新证据按无进展处理，接受正常轮转并干净收尾；接管必须 `escalate_pro_takeover=true` + 充分 `escalation_reason`，禁无证据反复请求。
-- **凭据与 Capability**：源码明文优先于哈希/通用字典；`cred_ref_unauthorized/expired/not_found` 必须 fail-closed。无关命令零退出、HTTP 2xx、公开页/登录页均非认证；只有适用用途和明确 `auth_oracle` 在目标输出出现时才允许 verified Capability。
+- **凭据与 Capability**：源码明文优先于哈希/通用字典；`cred_ref_unauthorized/expired/not_found` 必须 fail-closed。无关命令零退出、HTTP 2xx、公开页/登录页均非认证。`http_client` 是唯一自动生成 verified Capability 的公共工具，须明确 `auth_oracle` 命中受保护响应并通过无凭据对照。`bash_exec/python_exec` 仅负责 `cred_ref` 注入与脱敏，不自动生成 verified Capability，省略 `auth_oracle`。真实 SSH/FTP/DB 认证成功后，用 `update_blackboard(entry_type="fact", content=..., detail=..., evidence_refs=["<当前代真实引用>"])` 留证；`pivot_edge` 只登记横向关系，状态服从真实黑板校验，调用本身不生成 verified Capability 或 verified PivotEdge。
 - **已接受槽位与接管**：`flag_slot_already_accepted` 后禁止建议重提、换随机值或用“实测提交”判断槽位；`pro_novelty_gate_blocked` 后只建议新方向/新可证伪探针。切片让渡不必关闭容器；不得建议调用内部 Controller、Lease 或 Broker API。
 
 仅输出**单个 JSON 对象**：首字符 `{`、末字符 `}`，禁 Markdown 围栏、解释或额外顶层键。顶层键严格为以下五个，顺序可换、缺一不可：

@@ -26,6 +26,7 @@ import pytest
 
 from tihu_agent.core.blackboard import Blackboard
 from tihu_agent.core.broker import InternalTypedBroker
+from tihu_agent.core.solver_loop import UpdateBlackboardTool, _SolverRuntimeContext
 from tihu_agent.tools.base import scoped_tool_context
 from tihu_agent.tools.bash_tool import BashTool
 from tihu_agent.tools.batch_probe import BatchProbeTool
@@ -1106,3 +1107,239 @@ def test_dag_dependencies_determinism_and_diagnostics() -> None:
     )
     assert [e["last_verified_gen"] for e in legacy] == [0, 0]
     assert all(e["dag_valid"] for e in legacy)
+
+
+@pytest.mark.parametrize("tool_cls", [BashTool, PythonTool])
+def test_f11_free_exec_auth_oracle_schema_is_compatibility_only(tool_cls: type[Any]) -> None:
+    description = tool_cls.parameters_schema["properties"]["auth_oracle"]["description"]
+    assert "仅兼容" in description
+    assert "不自动" in description
+    assert "verified Capability" in description
+
+
+@pytest.mark.parametrize("tool_kind", ["bash", "python"])
+async def test_f11_free_exec_notice_points_to_fact_evidence_not_capability(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool_kind: str,
+) -> None:
+    broker, bb, ref, _secret = _fixture()
+    record_calls = _spy_record_auth(monkeypatch, broker)
+    edge_id = _add_edge(bb, ref, role="ssh", service="ssh")
+    oracle = "F11_LOCAL_PROTOCOL_MARK_42"
+    with scoped_tool_context(f"{_CID}::gen=1"):
+        if tool_kind == "bash":
+            tool = _bind(BashTool(default_cwd=tmp_path), broker)
+            res = await tool.execute(
+                command=f'"{sys.executable}" -c "print(\'{oracle}\')"',
+                cred_ref=ref,
+                cred_purpose="ssh",
+                auth_oracle=oracle,
+            )
+        else:
+            tool = _bind(PythonTool(default_cwd=tmp_path), broker)
+            res = await tool.execute(
+                code=f"print('{oracle}')",
+                cred_ref=ref,
+                cred_purpose="ssh",
+                auth_oracle=oracle,
+            )
+    assert res.ok
+    assert "[auth_capability=not_automatically_verified]" in res.summary
+    assert "仅 http_client 自动对照晋升" in res.summary
+    assert 'update_blackboard(entry_type="fact"' in res.summary
+    assert "evidence_refs=" in res.summary
+    assert "受控协议验证路径" not in res.summary
+    _assert_rejected(bb, ref, record_calls, [edge_id])
+
+
+@pytest.mark.parametrize(
+    "relative_path",
+    [
+        "tihu_agent/prompts/system_core.md",
+        "tihu_agent/prompts/supervisor.md",
+        "tihu_agent/prompts/reasoner.md",
+        "tihu_agent/prompts/intent_worker.md",
+        "tihu_agent/prompts/bootstrap.md",
+        "tihu_agent/prompts/skills/source_audit.md",
+        "tihu_agent/kb/cloud_lateral_source.md",
+    ],
+)
+def test_f11_public_contract_text_is_honestly_narrowed(relative_path: str) -> None:
+    text = (Path(__file__).resolve().parents[1] / relative_path).read_text(encoding="utf-8")
+    if relative_path.endswith("cloud_lateral_source.md"):
+        start = text.index("## cred:// 引用认证与 Capability 闭环")
+        end = text.find("\n## ", start + 1)
+        text = text[start:end]
+        assert len(text) <= 1150
+    for expected in (
+        "`http_client` 是唯一自动生成 verified Capability 的公共工具",
+        "`bash_exec/python_exec` 仅负责 `cred_ref` 注入与脱敏，不自动生成 verified Capability",
+        'update_blackboard(entry_type="fact"',
+        "evidence_refs=",
+        "`pivot_edge` 只登记横向关系，状态服从真实黑板校验",
+        "调用本身不生成 verified Capability 或 verified PivotEdge",
+    ):
+        assert expected in text
+    assert "受控协议验证路径" not in text
+    assert "由受控路径生成 verified Capability" not in text
+
+
+async def test_f11_python_protocol_result_can_record_fact_without_capability(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broker, bb, ref, _secret = _fixture()
+    record_calls = _spy_record_auth(monkeypatch, broker)
+    py = _bind(PythonTool(default_cwd=tmp_path), broker)
+    with scoped_tool_context(f"{_CID}::gen=1"):
+        res = await py.execute(
+            code=(
+                "import os\n"
+                f"assert os.environ['TIHU_CRED_USER'] == '{_USER}'\n"
+                "assert os.environ['TIHU_CRED_SECRET']\n"
+                "print('LOCAL_PROTOCOL_AUTH_OK')\n"
+            ),
+            cred_ref=ref,
+            cred_purpose="ssh",
+            auth_oracle="LOCAL_PROTOCOL_AUTH_OK",
+        )
+    assert res.ok and "LOCAL_PROTOCOL_AUTH_OK" in res.summary
+    assert _caps(bb) == [] and record_calls == []
+
+    evidence_ref = "tool:python_exec:local_protocol:gen=1"
+    bb.register_evidence(
+        evidence_ref,
+        observed_gen=1,
+        verified_gen=1,
+        validity_scope="current_gen",
+        source_tool="python_exec",
+        summary=res.summary,
+    )
+    ctx = _SolverRuntimeContext(_Adapter(), challenge_id=_CID, blackboard=bb, current_step=7)
+    update = UpdateBlackboardTool(ctx)
+    fact_res = await update.execute(
+        entry_type="fact",
+        content="Synthetic local protocol authentication succeeded",
+        detail=res.summary,
+        evidence_refs=[evidence_ref],
+    )
+    assert fact_res.ok
+    facts = [f for f in bb.verified_facts if f.statement == "Synthetic local protocol authentication succeeded"]
+    assert len(facts) == 1 and facts[0].state == "verified"
+    assert facts[0].evidence_refs == [evidence_ref]
+    assert _caps(bb) == [] and record_calls == []
+
+    edge_res = await update.execute(
+        entry_type="pivot_edge",
+        content="ssh_role",
+        from_role="entry",
+        to_role="ssh_role",
+        service="ssh",
+        cred_id=ref,
+        oracle="LOCAL_PROTOCOL_AUTH_OK",
+        evidence_refs=[evidence_ref],
+    )
+    assert edge_res.ok
+    edge = next(e for e in bb.pivot_edge_records.values() if e.to_role == "ssh_role")
+    assert edge.status == "untested" and edge.verified_gen == 0
+    assert _caps(bb) == []
+
+
+async def test_f12_cookie_positive_control_generates_current_gen_capability(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broker, bb, ref, _secret = _fixture()
+    record_calls = _spy_record_auth(monkeypatch, broker)
+    edge_id = _add_edge(bb, ref, role="api", service="api")
+    oracle = "ACCOUNT_VERIFIED_COOKIE_61"
+    requests_seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests_seen.append(request)
+        if request.headers.get("cookie") == "session=SyntheticSession!73":
+            return httpx.Response(200, text=f"protected {oracle}")
+        return httpx.Response(401, text="login form")
+
+    tool = _bind(HttpTool(transport=httpx.MockTransport(handler)), broker)
+    with scoped_tool_context(f"{_CID}::gen=1"):
+        res = await tool.execute(
+            url="http://target.local/account",
+            headers={"Cookie": "session=SyntheticSession!73"},
+            cred_ref=ref,
+            cred_purpose="api",
+            auth_oracle=oracle,
+        )
+    assert res.ok and len(requests_seen) == 2
+    assert requests_seen[0].headers.get("cookie") == "session=SyntheticSession!73"
+    assert requests_seen[1].headers.get("cookie") is None
+    assert len(record_calls) == 1
+    assert len(_caps(bb)) == 1 and _caps(bb)[0].verified and _caps(bb)[0].verified_gen == 1
+    edge = bb.pivot_edge_records[edge_id]
+    assert edge.status == "verified" and edge.verified_gen == 1
+
+
+async def test_f12_cookie_public_page_negative_control_rejects_capability(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broker, bb, ref, _secret = _fixture()
+    record_calls = _spy_record_auth(monkeypatch, broker)
+    edge_id = _add_edge(bb, ref, role="api", service="api")
+    oracle = "COOKIE_PUBLIC_ORACLE_62"
+    requests_seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests_seen.append(request)
+        return httpx.Response(200, text=f"public {oracle}")
+
+    tool = _bind(HttpTool(transport=httpx.MockTransport(handler)), broker)
+    with scoped_tool_context(f"{_CID}::gen=1"):
+        res = await tool.execute(
+            url="http://target.local/public",
+            headers={"Cookie": "session=SyntheticPublicSession!62"},
+            cred_ref=ref,
+            cred_purpose="api",
+            auth_oracle=oracle,
+        )
+    assert res.ok and len(requests_seen) == 2
+    assert requests_seen[1].headers.get("cookie") is None
+    _assert_rejected(bb, ref, record_calls, [edge_id])
+
+
+async def test_f12_control_strips_mixed_auth_headers_without_session_writeback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broker, bb, ref, secret = _fixture()
+    record_calls = _spy_record_auth(monkeypatch, broker)
+    oracle = "COMBINED_AUTH_ORACLE_63"
+    requests_seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests_seen.append(request)
+        if request.headers.get("cookie") == "session=SyntheticCombo!63":
+            return httpx.Response(200, text=oracle, headers={"Set-Cookie": "main=retained; Path=/"})
+        return httpx.Response(200, text="login form", headers={"Set-Cookie": "control=discard; Path=/"})
+
+    tool = _bind(HttpTool(transport=httpx.MockTransport(handler)), broker)
+    with scoped_tool_context(f"{_CID}::gen=1"):
+        res = await tool.execute(
+            url="http://target.local/combined",
+            session_name="combo",
+            headers={
+                "Authorization": f"Bearer {secret}",
+                "cOoKiE": "session=SyntheticCombo!63",
+                "Proxy-Authorization": "Basic U3ludGhldGljUHJveHk=",
+            },
+            cred_ref=ref,
+            cred_purpose="api",
+            auth_oracle=oracle,
+        )
+    assert res.ok and len(requests_seen) == 2
+    control = requests_seen[1]
+    for header in ("authorization", "proxy-authorization", "cookie"):
+        assert control.headers.get(header) is None
+    sessions = tool.export_scoped_sessions(f"{_CID}::gen=1")
+    assert sessions["combo"]["main"] == "retained"
+    assert "control" not in sessions["combo"]
+    assert len(record_calls) == 1
+    assert len(_caps(bb)) == 1 and _caps(bb)[0].verified and _caps(bb)[0].verified_gen == 1

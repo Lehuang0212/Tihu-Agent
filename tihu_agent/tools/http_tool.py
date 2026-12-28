@@ -100,7 +100,7 @@ def _strip_control_credentials(value: Any, secrets: tuple[str, ...] = ()) -> Any
     if isinstance(value, dict):
         out = {}
         for key, item in value.items():
-            if str(key).lower() == "authorization":
+            if str(key).lower() in ("authorization", "proxy-authorization", "cookie"):
                 continue
             cleaned = _strip_control_credentials(item, secrets)
             if cleaned is not None:

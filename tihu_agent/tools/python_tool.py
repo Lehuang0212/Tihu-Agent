@@ -259,7 +259,7 @@ class PythonTool(BaseTool):
             },
             "auth_oracle": {
                 "type": "string",
-                "description": "Optional marker retained for compatibility; free subprocess output never auto-records a verified Capability.",
+                "description": "仅兼容保留，通常无需传入；自由子进程输出不自动认证，不触发 verified Capability。",
             },
         },
         "required": ["code"],
@@ -760,8 +760,9 @@ class PythonTool(BaseTool):
                 result = scrub_result_with_broker(result, self._broker, cid)
             if cred_ref and auth_oracle:
                 notice = (
-                    "\n[auth_capability=not_automatically_verified] 自由子进程输出仅作执行结果，"
-                    "不得由 echo/print/stdout/stderr 自动证明认证；需由受控协议验证路径确认。"
+                    "\n[auth_capability=not_automatically_verified] 本工具仅注入/脱敏，未写 verified Capability；"
+                    "仅 http_client 自动对照晋升。真实 SSH/FTP/DB 认证成功后，用 "
+                    "update_blackboard(entry_type=\"fact\", content=..., detail=..., evidence_refs=[真实当前代引用]) 留证。"
                 )
                 if len(result.summary) + len(notice) <= MAX_TOOL_SUMMARY_CHARS:
                     result.summary += notice
