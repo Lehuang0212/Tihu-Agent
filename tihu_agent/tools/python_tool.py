@@ -259,7 +259,7 @@ class PythonTool(BaseTool):
             },
             "auth_oracle": {
                 "type": "string",
-                "description": "Optional exact target-authentication marker required before recording a verified Capability.",
+                "description": "Optional marker retained for compatibility; free subprocess output never auto-records a verified Capability.",
             },
         },
         "required": ["code"],
@@ -756,35 +756,16 @@ class PythonTool(BaseTool):
                     keep_len = MAX_TOOL_SUMMARY_CHARS - len(suffix)
                     result.summary = f"{result.summary[:keep_len]}{suffix}"
                     result.truncated = True
-            auth_output = str(result.summary or "")
             if self._broker is not None:
                 result = scrub_result_with_broker(result, self._broker, cid)
-            if (
-                cred_ref
-                and cred_purpose
-                and auth_oracle
-                and result.ok
-                and self._broker is not None
-                and auth_oracle in auth_output
-                and cred_purpose in ("ssh", "scp", "sftp", "ftp", "db", "mysql", "postgres", "postgresql", "sql", "api", "bearer", "token")
-            ):
-                try:
-                    rec_fn = getattr(self._broker, "record_auth_capability", None)
-                    if callable(rec_fn):
-                        rec_fn(
-                            cid,
-                            cred_ref=cred_ref,
-                            role=cred_purpose or "exec",
-                            access_level=f"{cred_purpose or 'python'}_exec",
-                            replay_ref=f"python_exec:{cred_ref}",
-                            evidence_ref=(
-                                f"log:{result.full_log_path}"
-                                if result.full_log_path
-                                else f"python_exec:{cred_ref}:gen={cur_gen or 1}"
-                            ),
-                            verified_gen=cur_gen,
-                            service=cred_purpose or "python",
-                        )
-                except Exception:
-                    pass
+            if cred_ref and auth_oracle:
+                notice = (
+                    "\n[auth_capability=not_automatically_verified] 自由子进程输出仅作执行结果，"
+                    "不得由 echo/print/stdout/stderr 自动证明认证；需由受控协议验证路径确认。"
+                )
+                if len(result.summary) + len(notice) <= MAX_TOOL_SUMMARY_CHARS:
+                    result.summary += notice
+                else:
+                    result.summary = result.summary[: max(0, MAX_TOOL_SUMMARY_CHARS - len(notice))] + notice
+                    result.truncated = True
             return result

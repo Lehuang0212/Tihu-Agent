@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import base64
+import json
 import math
+import re
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -54,6 +56,111 @@ def _substitute_cred_placeholders(obj: Any, user: str, secret: str) -> tuple[Any
             changed = changed or ch
         return out_list, changed
     return obj, False
+
+
+_AUTH_FAILURE_RE = re.compile(
+    r"(?i)(?:invalid\s+password|incorrect\s+password|login\s+failed|log\s+in\s+failed|"
+    r"authentication\s+failed|unauthorized|密码错误|认证失败|登录失败|未授权)"
+)
+
+
+def _oracle_matches(text: str, oracle: str) -> bool:
+    token = str(oracle or "").strip()
+    if len(token) < 4:
+        return False
+    return re.search(r"(?<![A-Za-z0-9_])" + re.escape(token) + r"(?![A-Za-z0-9_])", str(text or "")) is not None
+
+
+def _credential_variants(user: str, secret: str) -> tuple[str, ...]:
+    variants = {str(secret or "")}
+    if user and secret:
+        variants.add(f"{user}:{secret}")
+    for raw in tuple(variants):
+        variants.add(base64.b64encode(raw.encode("utf-8")).decode("ascii"))
+        variants.add(quote(raw, safe=""))
+    return tuple(sorted(value for value in variants if value))
+
+
+def _oracle_uses_secret(oracle: str, user: str, secret: str) -> bool:
+    token = str(oracle or "")
+    return any(value in token for value in _credential_variants(user, secret))
+
+
+def _request_contains_oracle(oracle: str, *, url: str, headers: Any, params: Any, data: Any, json_body: Any) -> bool:
+    parts = [url, data]
+    for value in (headers, params, json_body):
+        try:
+            parts.append(json.dumps(value, ensure_ascii=False, default=str))
+        except (TypeError, ValueError):
+            parts.append(str(value))
+    return any(oracle in str(part or "") for part in parts)
+
+
+def _strip_control_credentials(value: Any, secrets: tuple[str, ...] = ()) -> Any:
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            if str(key).lower() == "authorization":
+                continue
+            cleaned = _strip_control_credentials(item, secrets)
+            if cleaned is not None:
+                out[key] = cleaned
+        return out
+    if isinstance(value, list):
+        return [x for x in (_strip_control_credentials(item, secrets) for item in value) if x is not None]
+    if isinstance(value, str):
+        if "{{CRED_USER}}" in value or "{{CRED_SECRET}}" in value:
+            return None
+        if any(secret and secret in value for secret in secrets):
+            return None
+    return value
+
+
+async def _control_shares_oracle(
+    *,
+    method: str,
+    url: str,
+    headers: Any,
+    params: Any,
+    data: Any,
+    json_body: Any,
+    follow_redirects: bool,
+    verify_tls: bool,
+    timeout: float,
+    transport: httpx.AsyncBaseTransport | None,
+    oracle: str,
+    peer_check: Callable[[str], bool],
+    secrets: tuple[str, ...],
+) -> bool | None:
+    """Return True only when an unauthenticated control also exposes the same protected marker."""
+    request_kwargs: dict[str, Any] = {
+        "headers": _strip_control_credentials(headers, secrets) or {},
+        "params": _strip_control_credentials(params, secrets) or None,
+    }
+    if json_body is not None:
+        request_kwargs["json"] = _strip_control_credentials(json_body, secrets)
+    elif data is not None:
+        clean_data = _strip_control_credentials(data, secrets)
+        if isinstance(clean_data, dict):
+            request_kwargs["data"] = clean_data
+        elif clean_data is not None:
+            request_kwargs["content"] = clean_data if isinstance(clean_data, (str, bytes)) else str(clean_data)
+    try:
+        async with httpx.AsyncClient(
+            follow_redirects=follow_redirects,
+            verify=verify_tls,
+            timeout=timeout,
+            transport=transport,
+        ) as client:
+            async with client.stream(method, url, **request_kwargs) as response:
+                if peer_check(str(response.url)):
+                    return None
+                if int(response.status_code) >= 500:
+                    return None
+                response_text = (await response.aread()).decode(response.encoding or "utf-8", errors="replace")
+    except httpx.HTTPError:
+        return None
+    return bool(200 <= int(response.status_code) < 300 and _oracle_matches(response_text, oracle))
 
 
 class HttpTool(BaseTool):
@@ -440,6 +547,12 @@ class HttpTool(BaseTool):
         cred_ref = str(kwargs.get("cred_ref") or "").strip()
         cred_purpose = str(kwargs.get("cred_purpose") or "").strip().lower()
         auth_oracle = str(kwargs.get("auth_oracle") or "").strip()
+        control_headers = dict(headers or {})
+        control_params = dict(params or {}) if params is not None else None
+        control_data = data
+        control_json = json_body
+        user = ""
+        secret = ""
         if cred_ref:
             if self._broker is None:
                 return ToolResult(
@@ -695,34 +808,57 @@ class HttpTool(BaseTool):
             log_dir=log_dir,
             tool_name=self.name,
         )
-        if (
+        verify_capability = bool(
             cred_ref
-            and cred_purpose
-            and auth_oracle
-            and 200 <= int(status_code) < 300
             and self._broker is not None
-            and auth_oracle in body_text
+            and 200 <= int(status_code) < 300
             and cred_purpose in ("http_basic", "basic", "api", "bearer", "token", "http_form", "form")
-        ):
-            try:
-                rec_fn = getattr(self._broker, "record_auth_capability", None)
-                if callable(rec_fn):
-                    rec_fn(
-                        cid,
-                        cred_ref=cred_ref,
-                        role=cred_purpose or "http",
-                        access_level=f"http_{cred_purpose or 'auth'}",
-                        replay_ref=f"http_client:{method} {url}:{cred_ref}",
-                        evidence_ref=(
-                            f"log:{full_log_path}"
-                            if full_log_path
-                            else f"http:{status_code}:{cred_ref}"
-                        ),
-                        verified_gen=cur_gen,
-                        service=cred_purpose or "http",
-                    )
-            except Exception:
-                pass
+            and _oracle_matches(summary, auth_oracle)
+            and not _oracle_uses_secret(auth_oracle, user, secret)
+            and not _request_contains_oracle(
+                auth_oracle,
+                url=url,
+                headers=headers,
+                params=params,
+                data=data,
+                json_body=json_body,
+            )
+            and _AUTH_FAILURE_RE.search(body_text) is None
+        )
+        if verify_capability:
+            control_public = await _control_shares_oracle(
+                method=method,
+                url=url,
+                headers=control_headers,
+                params=control_params,
+                data=control_data,
+                json_body=control_json,
+                follow_redirects=follow_redirects,
+                verify_tls=verify_tls,
+                timeout=timeout,
+                transport=self._transport,
+                oracle=auth_oracle,
+                peer_check=self._is_peer_blocked_url,
+                secrets=_credential_variants(user, secret),
+            )
+            verify_capability = control_public is False
+        if verify_capability:
+            rec_fn = getattr(self._broker, "record_auth_capability", None)
+            if callable(rec_fn):
+                rec_fn(
+                    cid,
+                    cred_ref=cred_ref,
+                    role=cred_purpose,
+                    access_level=f"http_{cred_purpose}",
+                    replay_ref=f"http_client:{method} {url}:{cred_ref}",
+                    evidence_ref=(
+                        f"log:{full_log_path}"
+                        if full_log_path
+                        else f"http:{status_code}:{cred_ref}"
+                    ),
+                    verified_gen=cur_gen,
+                    service=cred_purpose,
+                )
         return ToolResult(
             ok=True,
             summary=summary,
