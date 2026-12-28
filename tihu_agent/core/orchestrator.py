@@ -210,6 +210,7 @@ class Orchestrator:
         self.llm_router = llm_router
         self.tools = tools
         self.active_container_ips: dict[str, set[str]] = {}
+        self._hot_leased_challenges: dict[str, dict[str, Any]] = {}
 
         self.checkpoints = CheckpointManager(settings.checkpoints_dir)
         self.logger = logger or TraceLogger(settings.logs_dir)
@@ -845,8 +846,81 @@ class Orchestrator:
                         data={"error": f"{type(exc).__name__}: {str(exc)[:200]}"},
                     )
 
+    def can_retain_hot_lease(self, challenge_id: str, reason: str = "") -> tuple[bool, str]:
+        """Check slot quota & competitor priority before retaining a warm container lease."""
+        cid = str(challenge_id or "").strip()
+        if not cid:
+            return False, "empty_challenge_id"
+        if not bool(getattr(self.settings.budget, "hot_instance_lease_enabled", True)):
+            return False, "hot_lease_disabled"
+        stream_mode = self.settings.budget.schedule_mode == "single_challenge_stream"
+        max_slots = 1 if stream_mode else min(3, max(1, int(self.settings.budget.max_concurrent_challenges)))
+        now_mono = time.monotonic()
+        # Prune expired lease entries locally (actual close happens on release/reap)
+        active_other_leases = sum(
+            1
+            for k, v in self._hot_leased_challenges.items()
+            if k != cid and float(v.get("expires_mono", 0.0) or 0.0) > now_mono
+        )
+        running_other = sum(
+            1
+            for k, cov in self.state.manifest.task_coverage.items()
+            if k != cid and getattr(cov, "result_state", "") == "running"
+        )
+        if (running_other + active_other_leases + 1) > max_slots:
+            return False, f"slot_quota_full:{running_other}+{active_other_leases}>={max_slots}"
+        # Check if any higher-priority / uncovered competitor is waiting for a slot
+        for k, cov in self.state.manifest.task_coverage.items():
+            if k == cid:
+                continue
+            if k in self.state.solved_ids or k in self.state.terminal_failed_ids or k in self.state.stalled_ids:
+                continue
+            if getattr(cov, "result_state", "") in ("unvisited", "pending"):
+                return False, f"uncovered_competitor_waiting:{k}"
+        return True, "slot_available_no_competitor"
+
+    async def _release_hot_lease(self, challenge_id: str, *, reason: str = "") -> bool:
+        """Explicitly close a hot-leased container (respecting resource_registry/owner_proof_ref)."""
+        cid = str(challenge_id or "").strip()
+        meta = self._hot_leased_challenges.pop(cid, None)
+        if meta is None:
+            return False
+        reg = getattr(self.adapter, "resource_registry", None)
+        run_id = getattr(self.adapter, "run_id", self.logger.run_id)
+        if reg is not None and reg.get_active_for_task(run_id, cid) is None:
+            return False
+        try:
+            await asyncio.wait_for(self.adapter.close_challenge(cid), timeout=5.0)
+            self.logger.log_event(
+                "hot_lease_released",
+                challenge_id=cid,
+                data={"reason": reason[:120], "generation": meta.get("generation", 0)},
+            )
+            return True
+        except Exception as exc:
+            self.logger.log_event(
+                "hot_lease_release_warn",
+                challenge_id=cid,
+                data={"reason": reason[:120], "error": f"{type(exc).__name__}: {str(exc)[:160]}"},
+            )
+            return False
+        finally:
+            self.unregister_container_ips(cid)
+
+    async def _reap_expired_hot_leases(self) -> None:
+        now_mono = time.monotonic()
+        expired = [
+            cid
+            for cid, meta in list(self._hot_leased_challenges.items())
+            if float(meta.get("expires_mono", 0.0) or 0.0) <= now_mono
+        ]
+        for cid in expired:
+            await self._release_hot_lease(cid, reason="hot_lease_ttl_expired")
+
     async def _cleanup_owned_active_resources(self) -> None:
         """Guarantee owned active containers are cleanly released concurrently within SIGTERM window."""
+        for cid in list(self._hot_leased_challenges.keys()):
+            await self._release_hot_lease(cid, reason="orchestrator_shutdown")
         reg = getattr(self.adapter, "resource_registry", None)
         run_id = getattr(self.adapter, "run_id", self.logger.run_id)
         if reg is None:
@@ -1169,6 +1243,8 @@ class Orchestrator:
                     solve_kwargs["peer_blocked_ips_getter"] = _peer_blocked_ips_getter
                 if "on_container_ips_change" in solver_params:
                     solve_kwargs["on_container_ips_change"] = _on_container_ips_change
+                if "can_retain_hot_lease" in solver_params:
+                    solve_kwargs["can_retain_hot_lease"] = self.can_retain_hot_lease
                 outcome = await self.solver.solve_challenge(target, **solve_kwargs)
             except PlatformAPIError as exc:
                 if exc.status_code == 404 and exc.code == "task_not_found":
@@ -1403,6 +1479,8 @@ class Orchestrator:
                         data={"old_concurrency": old_c, "new_concurrency": effective_concurrency},
                     )
                 if outcome.solved:
+                    if cid in self._hot_leased_challenges:
+                        await self._release_hot_lease(cid, reason="challenge_solved")
                     if cid not in self.state.solved_ids:
                         self.state.solved_ids.append(cid)
                     if cid in self.state.stalled_ids:
@@ -1411,6 +1489,20 @@ class Orchestrator:
                     self.state.revisit_cooldown_until_ts.pop(cid, None)
                     cov.result_state = "solved"
                     cov.absence_reason = outcome.reason[:200]
+                elif getattr(outcome, "hot_lease_active", False):
+                    self._hot_leased_challenges[cid] = {
+                        "expires_mono": float(
+                            getattr(outcome, "hot_lease_expires_mono", 0.0)
+                            or (
+                                time.monotonic()
+                                + float(getattr(self.settings.budget, "hot_instance_lease_max_duration_sec", 1800.0) or 1800.0)
+                            )
+                        ),
+                        "generation": int(getattr(outcome.blackboard, "instance_generation", 1) or 1),
+                        "reason": str(outcome.reason or "")[:120],
+                    }
+                elif cid in self._hot_leased_challenges:
+                    await self._release_hot_lease(cid, reason=str(outcome.reason or outcome.status)[:120])
                 elif outcome.status == "budget_paused":
                     reason_str = outcome.reason or ""
                     if self._is_global_or_reservation_budget_reason(reason_str):

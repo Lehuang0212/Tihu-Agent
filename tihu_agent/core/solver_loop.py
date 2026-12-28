@@ -35,7 +35,7 @@ from tihu_agent.core.category_router import classify_challenge_stage0, probe_and
 from tihu_agent.core.evidence_store import EvidenceStore
 from tihu_agent.core.evolution import EvolutionMemory
 from tihu_agent.core.handoff import ChapHandoffManager
-from tihu_agent.core.intent_lease import IntentLeaseManager
+from tihu_agent.core.intent_lease import IntentLeaseManager, RedAmonController
 from tihu_agent.core.llm_router import (
     _CHINESE_LANGUAGE_DIRECTIVE,
     LLMRouter,
@@ -355,6 +355,17 @@ def _ends_with_complete_turn(messages: list[dict[str, Any]]) -> bool:
     return True
 
 
+class HotInstanceLease(BaseModel):
+    """Tracks an active warm container retained across slice yields."""
+
+    challenge_id: str
+    generation: int = 1
+    acquired_mono: float = 0.0
+    expires_mono: float = 0.0
+    reason: str = ""
+    active: bool = True
+
+
 class ChallengeCheckpoint(BaseModel):
     """Serializable checkpoint for resuming a challenge mid-flight across shutdowns."""
 
@@ -417,6 +428,13 @@ class ChallengeCheckpoint(BaseModel):
     pending_injected_messages: list[str] = Field(default_factory=list)
     effective_category: str = ""
     container_started_mono: float | None = Field(default=None, exclude=True)
+    # v1.2.0 Track A1 / A5 hot lease & Pro novelty gate state
+    hot_lease_active: bool = False
+    hot_lease_expires_mono: float = 0.0
+    last_takeover_state_digest: str = ""
+    last_takeover_direction_key: str = ""
+    last_takeover_exit_abnormal: bool = False
+    pro_takeover_directions_used: list[str] = Field(default_factory=list)
 
 
 class ReasonerDecision(BaseModel):
@@ -443,6 +461,8 @@ class SolveOutcome(BaseModel):
     blackboard: Blackboard
     started_confirmed: bool = False
     close_confirmed: bool | None = None
+    hot_lease_active: bool = False
+    hot_lease_expires_mono: float = 0.0
 
 
 _PLACEHOLDER_FLAG_RE = re.compile(
@@ -560,6 +580,7 @@ class _SolverRuntimeContext:
         peer_blocked_ips_getter: Callable[[], set[str]] | None = None,
         on_container_ips_change: Callable[[set[str]], None] | None = None,
         broker: InternalTypedBroker | None = None,
+        evidence_store: EvidenceStore | None = None,
     ) -> None:
         self.adapter = adapter
         self.logger = logger
@@ -574,6 +595,7 @@ class _SolverRuntimeContext:
         self.peer_blocked_ips_getter: Callable[[], set[str]] | None = peer_blocked_ips_getter
         self.on_container_ips_change: Callable[[set[str]], None] | None = on_container_ips_change
         self.broker: InternalTypedBroker | None = broker
+        self.evidence_store: EvidenceStore | None = evidence_store
         self.solved_result: SubmitResult | None = None
         self.blackboard_progressed: bool = False
         self.rule_out_recorded: bool = False
@@ -654,6 +676,24 @@ class SubmitFlagTool(BaseTool):
                     "Do not resubmit; continue hunting remaining uncollected flags."
                 ),
             )
+        if ctx.blackboard is not None and hasattr(ctx.blackboard, "is_flag_slot_already_accepted"):
+            try:
+                slot_accepted, slot_rec = ctx.blackboard.is_flag_slot_already_accepted(answer)
+            except Exception:
+                slot_accepted, slot_rec = False, None
+            if slot_accepted and slot_rec is not None:
+                c_cur = _bb_effective_correct_flags(ctx.blackboard)
+                t_cur = _bb_effective_total_flags(ctx.blackboard)
+                r_cur = _bb_remaining_flags(ctx.blackboard)
+                return ToolResult(
+                    ok=True,
+                    error="flag_slot_already_accepted",
+                    summary=(
+                        f"[槽位永久锁定·0 HTTP] 该 Flag 来源槽位 (slot_key={slot_rec.slot_key}, "
+                        f"flag_index={slot_rec.flag_index}) 已验收，禁止重复提交。"
+                        f" 当前权威进度 {c_cur}/{t_cur} (仍缺 {r_cur})，请继续寻找其余未解 Flag。"
+                    ),
+                )
         if ctx.blackboard is not None and answer in (getattr(ctx.blackboard, "duplicate_flags", None) or []):
             c_cur = _bb_effective_correct_flags(ctx.blackboard)
             t_cur = _bb_effective_total_flags(ctx.blackboard)
@@ -733,6 +773,30 @@ class SubmitFlagTool(BaseTool):
             fact_prefix="Accepted flag",
         )
         if res.accepted:
+            if ctx.blackboard is not None and hasattr(ctx.blackboard, "bind_accepted_flag_slot"):
+                try:
+                    slot_rec_new = ctx.blackboard.bind_accepted_flag_slot(
+                        answer,
+                        flag_index=getattr(res, "flag_index", None),
+                        evidence_ref=f"platform_submit:{ctx.challenge_id}",
+                        accepted_gen=max(1, int(getattr(ctx.blackboard, "instance_generation", 1) or 1)),
+                    )
+                    if slot_rec_new is not None and ctx.evidence_store is not None:
+                        ctx.evidence_store.upsert_flag_slot(
+                            ctx.challenge_id,
+                            slot_rec_new.slot_key,
+                            flag_index=slot_rec_new.flag_index,
+                            origin_role=slot_rec_new.origin_role,
+                            origin_artifact=slot_rec_new.origin_artifact,
+                            stable_locator=slot_rec_new.stable_locator,
+                            accepted=True,
+                            evidence_ref=slot_rec_new.evidence_ref,
+                            observed_gen=slot_rec_new.observed_gen,
+                            accepted_gen=slot_rec_new.accepted_gen,
+                            last_candidate_sha8=slot_rec_new.last_candidate_sha8,
+                        )
+                except Exception:
+                    pass
             c_cur = _bb_effective_correct_flags(ctx.blackboard)
             t_cur = _bb_effective_total_flags(ctx.blackboard)
             r_cur = _bb_remaining_flags(ctx.blackboard)
@@ -795,11 +859,16 @@ class UpdateBlackboardTool(BaseTool):
         "properties": {
             "entry_type": {
                 "type": "string",
-                "enum": ["fact", "target", "hypothesis", "rule_out"],
+                "enum": ["fact", "target", "hypothesis", "rule_out", "pivot_edge"],
                 "description": "Entry type.",
             },
             "content": {"type": "string", "description": "Fact, target path, or dead end."},
             "detail": {"type": "string", "description": "Evidence or reason."},
+            "evidence_refs": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Optional structured evidence_ref IDs from tool outputs.",
+            },
             "target_status": {
                 "type": "string",
                 "enum": ["untested", "probing", "exploited", "dead"],
@@ -809,6 +878,12 @@ class UpdateBlackboardTool(BaseTool):
             "tried": {"type": "string", "description": "Optional tried action/payload for rule_out."},
             "observed": {"type": "string", "description": "Optional concrete observed result for rule_out."},
             "excluded": {"type": "string", "description": "Optional ruled-out scope/assumption for rule_out."},
+            "from_role": {"type": "string", "description": "Source host/role for pivot_edge."},
+            "to_role": {"type": "string", "description": "Destination host/role for pivot_edge."},
+            "service": {"type": "string", "description": "Service/protocol for pivot_edge."},
+            "cred_id": {"type": "string", "description": "Optional cred:// ref for pivot_edge."},
+            "oracle": {"type": "string", "description": "Optional success oracle for pivot_edge."},
+            "priority": {"type": "integer", "description": "Optional priority (1=highest) for pivot_edge."},
         },
         "required": ["entry_type", "content"],
         "additionalProperties": False,
@@ -833,15 +908,74 @@ class UpdateBlackboardTool(BaseTool):
         changed = False
         progressed = False
         if entry_type == "fact":
-            refs = [f"step:{step}:tool_observed"] if detail else []
-            changed = bb.add_fact(
-                content,
-                evidence=detail,
-                evidence_refs=refs,
-                step=step,
-                state="verified" if detail else "candidate",
+            raw_ev_refs = kwargs.get("evidence_refs")
+            explicit_refs = (
+                [str(r).strip() for r in raw_ev_refs if str(r).strip()]
+                if isinstance(raw_ev_refs, list)
+                else []
             )
-            progressed = bool(changed and detail)
+            cur_gen = max(1, int(getattr(bb, "instance_generation", 1) or 1))
+            has_registry = bool(getattr(bb, "evidence_registry", None))
+            if explicit_refs or has_registry:
+                refs = explicit_refs or ([f"step:{step}:tool_observed"] if detail else [])
+                changed = bb.add_fact(
+                    content,
+                    evidence=detail,
+                    evidence_refs=refs,
+                    step=step,
+                    state="verified" if (refs and detail) else ("verified" if explicit_refs else "candidate"),
+                    validate_evidence_registry=True,
+                    current_gen=cur_gen,
+                )
+            else:
+                refs = [f"step:{step}:tool_observed"] if detail else []
+                changed = bb.add_fact(
+                    content,
+                    evidence=detail,
+                    evidence_refs=refs,
+                    step=step,
+                    state="verified" if detail else "candidate",
+                )
+            progressed = bool(changed and (detail or explicit_refs))
+        elif entry_type == "pivot_edge":
+            from_r = str(kwargs.get("from_role") or "entry").strip()
+            to_r = str(kwargs.get("to_role") or content).strip()
+            svc = str(kwargs.get("service") or "unknown").strip()
+            cred_id = str(kwargs.get("cred_id") or "").strip()
+            oracle = str(kwargs.get("oracle") or detail).strip()
+            try:
+                prio = int(kwargs.get("priority", 5) or 5)
+            except (TypeError, ValueError):
+                prio = 5
+            edge_rec = bb.add_pivot_edge(
+                from_r,
+                to_r,
+                svc,
+                cred_id=cred_id,
+                oracle=oracle,
+                priority=prio,
+                observed_gen=max(1, int(getattr(bb, "instance_generation", 1) or 1)),
+            )
+            changed = edge_rec is not None
+            progressed = bool(changed)
+            if edge_rec is not None and ctx.evidence_store is not None:
+                try:
+                    ctx.evidence_store.upsert_pivot_edge(
+                        ctx.challenge_id,
+                        edge_rec.edge_id,
+                        from_role=edge_rec.from_role,
+                        to_role=edge_rec.to_role,
+                        service=edge_rec.service,
+                        cred_id=edge_rec.cred_id,
+                        status=edge_rec.status,
+                        oracle=edge_rec.oracle,
+                        last_error=edge_rec.last_error,
+                        priority=edge_rec.priority,
+                        observed_gen=edge_rec.observed_gen,
+                        verified_gen=edge_rec.verified_gen,
+                    )
+                except Exception:
+                    pass
         elif entry_type == "target":
             status = kwargs.get("target_status", "probing")
             surface_type = str(kwargs.get("surface_type", "endpoint"))
@@ -1862,9 +1996,362 @@ class SolverLoop:
 
     def _build_solve_scripts_summary(self, challenge_id: str) -> str:
         scripts_dir = self.settings.ensure_challenge_workspace(challenge_id)
-        existing_scripts = sorted(p.name for p in scripts_dir.iterdir() if p.is_file())[:12]
+        manifest_path = scripts_dir / "manifest.json"
+        if manifest_path.exists():
+            try:
+                raw_m = json.loads(manifest_path.read_text(encoding="utf-8"))
+                entries = (
+                    (raw_m.get("entries") or raw_m.get("scripts"))
+                    if isinstance(raw_m, dict)
+                    else (raw_m if isinstance(raw_m, list) else [])
+                )
+                if isinstance(entries, list) and entries:
+                    by_name: dict[str, dict[str, Any]] = {}
+                    for it in entries:
+                        if isinstance(it, dict) and it.get("name"):
+                            by_name[str(it["name"])] = it
+                    # Topological sort over requires -> produces
+                    ordered: list[dict[str, Any]] = []
+                    visited: set[str] = set()
+                    visiting: set[str] = set()
+
+                    def _visit(nm: str) -> None:
+                        if nm in visited or nm in visiting or nm not in by_name:
+                            return
+                        visiting.add(nm)
+                        node = by_name[nm]
+                        reqs = node.get("requires") or []
+                        if isinstance(reqs, list):
+                            for r in reqs:
+                                rs = str(r)
+                                if rs in by_name:
+                                    _visit(rs)
+                                else:
+                                    for cand_nm, cand_node in by_name.items():
+                                        prods = cand_node.get("produces") or []
+                                        if isinstance(prods, list) and rs in [str(p) for p in prods]:
+                                            _visit(cand_nm)
+                        visiting.discard(nm)
+                        visited.add(nm)
+                        ordered.append(node)
+
+                    for nm in by_name:
+                        _visit(nm)
+                    dag_lines: list[str] = []
+                    for node in ordered:
+                        nm = str(node.get("name", ""))
+                        stg = str(node.get("stage", ""))
+                        role = str(node.get("role", ""))
+                        reqs = node.get("requires") or []
+                        prods = node.get("produces") or []
+                        gen = node.get("last_verified_gen", "")
+                        dag_lines.append(
+                            f"  - [{stg}|{role}] {nm} req={reqs} prod={prods} gen={gen}"
+                        )
+                    if dag_lines:
+                        return f"目录: `{scripts_dir}` | DAG脚本({len(ordered)}):\n" + "\n".join(dag_lines)
+            except Exception:
+                pass
+        existing_scripts = sorted(p.name for p in scripts_dir.iterdir() if p.is_file() and p.name != "manifest.json")
         scripts_desc = ", ".join(existing_scripts) if existing_scripts else "暂无"
         return f"目录: `{scripts_dir}` | 已有脚本: {scripts_desc}"
+
+    @staticmethod
+    def _compute_pro_state_digest(bb: Blackboard) -> str:
+        """Compute deterministic digest of high-value Blackboard state for Pro novelty gating."""
+        parts = [
+            f"v={len(bb.verified_only())}",
+            f"f={_bb_effective_correct_flags(bb)}/{_bb_effective_total_flags(bb)}",
+            f"c={sorted(getattr(bb, 'credentials', {}).keys())}",
+            f"cap={sorted(getattr(bb, 'capabilities', {}).keys())}",
+            f"pe={sorted(getattr(bb, 'pivot_edge_records', {}).keys())}",
+            f"ro={len(bb.ruled_out)}",
+            f"s={sorted(k for k, v in bb.attack_surface.items() if v.status == 'exploited')}",
+        ]
+        return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+
+    def _evaluate_pro_takeover_novelty(
+        self,
+        state: ChallengeCheckpoint,
+        *,
+        direction_key: str,
+        has_new_orthogonal_hypothesis: bool = False,
+    ) -> tuple[bool, str, str]:
+        """Allow Pro takeover iff new direction, state delta, orthogonal hypothesis, or prior abnormal exit."""
+        digest = self._compute_pro_state_digest(state.blackboard)
+        norm_dir = str(direction_key or "").strip().lower() or "default"
+        used_dirs = [str(d).strip().lower() for d in (state.pro_takeover_directions_used or [])]
+        if state.last_takeover_exit_abnormal:
+            return True, "prior_takeover_exit_abnormal", digest
+        if norm_dir not in used_dirs:
+            return True, "new_direction_key", digest
+        if not state.last_takeover_state_digest or digest != state.last_takeover_state_digest:
+            return True, "state_digest_changed", digest
+        if has_new_orthogonal_hypothesis:
+            return True, "new_orthogonal_hypothesis", digest
+        return False, "pro_novelty_gate_blocked", digest
+
+    @staticmethod
+    def _snapshot_growth_counters(bb: Blackboard) -> dict[str, int]:
+        """Program-owned counters for RedAmonController.compute_state_growth."""
+        return {
+            "credentials": len(getattr(bb, "credentials", {}) or {}),
+            "capabilities": len(getattr(bb, "capabilities", {}) or {}),
+            "host_roles": len(getattr(bb, "host_roles", {}) or {}),
+            "verified_vulns": len(bb.verified_only()),
+            "accepted_flags": _bb_effective_correct_flags(bb),
+        }
+
+    def _evaluate_hot_lease_decision(
+        self,
+        *,
+        challenge: ChallengeSpec,
+        state: ChallengeCheckpoint,
+        status: str,
+        close_kind: CloseKind,
+        reason_msg: str,
+        is_stream_non_terminal: bool = False,
+        can_retain_hot_lease: Callable[[str, str], tuple[bool, str]] | None = None,
+        has_idle_competitor: Callable[[], bool] | None = None,
+        has_uncovered_coverage: Callable[[], bool] | None = None,
+    ) -> tuple[bool, str, str]:
+        """Evaluate whether to retain a warm container instance across slice yields."""
+        if is_stream_non_terminal:
+            return True, "stream_defer", "single_challenge_stream_non_terminal"
+        if not bool(getattr(self.settings.budget, "hot_instance_lease_enabled", True)):
+            return False, "release", "hot_lease_disabled"
+        non_terminal = (
+            status == "step_slice_done"
+            or close_kind in ("slice_yield", "no_tool_stop")
+        ) and reason_msg not in (
+            "solved",
+            "budget_paused",
+            "terminal_failed",
+            "platform_challenge_expired",
+        ) and close_kind != "ttl_renewal"
+        if not non_terminal:
+            return False, "release", f"terminal_or_ttl_exit:{reason_msg or close_kind}"
+        min_ttl = float(getattr(self.settings.budget, "hot_instance_lease_min_ttl_sec", 300.0) or 300.0)
+        ttl_guard = float(getattr(self.settings.budget, "container_ttl_guard_sec", 0.0) or 0.0)
+        if ttl_guard > 0.0 and state.container_started_mono is not None:
+            rem_ttl = ttl_guard - (time.monotonic() - state.container_started_mono)
+            if rem_ttl <= min_ttl:
+                return False, "release", f"insufficient_ttl:{int(rem_ttl)}s<={int(min_ttl)}s"
+        if get_target_health_monitor(challenge.challenge_id).is_degraded():
+            return False, "release", "target_health_degraded"
+        min_flags = int(getattr(self.settings.budget, "hot_instance_lease_min_flags", 2) or 2)
+        eff_total = _bb_effective_total_flags(state.blackboard, challenge.total_flags)
+        eff_rem = _bb_remaining_flags(state.blackboard, challenge.total_flags)
+        if eff_total < min_flags or eff_rem <= 0:
+            return False, "release", f"not_high_value_multi_flag:{eff_total}_rem={eff_rem}"
+        if callable(can_retain_hot_lease):
+            try:
+                ok_quota, q_reason = can_retain_hot_lease(challenge.challenge_id, reason_msg)
+            except Exception as exc:
+                return False, "release", f"quota_callback_error:{type(exc).__name__}"
+            if not ok_quota:
+                return False, "release", str(q_reason or "quota_denied")
+            return True, "retain", str(q_reason or "all_hot_lease_checks_passed")
+        if callable(has_idle_competitor) and has_idle_competitor():
+            return False, "release", "idle_competitor_waiting"
+        if callable(has_uncovered_coverage) and has_uncovered_coverage():
+            return False, "release", "uncovered_coverage_waiting"
+        return True, "retain", "all_hot_lease_checks_passed"
+
+    _TSG_INGEST_TOOLS: frozenset[str] = frozenset(
+        (
+            "bash_exec",
+            "python_exec",
+            "http_client",
+            "batch_probe",
+            "binary_inspect",
+            "code_inspect",
+            "agent_prober",
+        )
+    )
+    _BRUTE_FORCE_GUARD_RE = re.compile(
+        r"(?i)\b(?:rockyou|hydra|medusa|patator|crackmapexec|dict[_-]?brute|wordlist[_-]?brute|brute[_-]?force)\b"
+    )
+
+    def _sync_tsg_metadata_to_store(self, challenge_id: str, bb: Blackboard) -> None:
+        if self.evidence_store is None:
+            return
+        try:
+            for ref, rec in list((getattr(bb, "evidence_registry", None) or {}).items()):
+                self.evidence_store.upsert_evidence_item(
+                    challenge_id,
+                    ref,
+                    observed_gen=rec.observed_gen,
+                    validity_scope=rec.validity_scope,
+                    verified_gen=rec.verified_gen,
+                    source_tool=rec.source_tool,
+                    summary=rec.summary,
+                )
+            for cid_k, crec in list((getattr(bb, "credentials", None) or {}).items()):
+                self.evidence_store.upsert_cred_metadata(
+                    challenge_id,
+                    cid_k,
+                    kind=crec.kind,
+                    principal=crec.principal,
+                    secret_ref=crec.secret_ref,
+                    source_evidence=crec.source_evidence,
+                    scope_state=crec.scope_state,
+                    observed_gen=crec.observed_gen,
+                    validity_scope=crec.validity_scope,
+                    priority_role=crec.priority_role,
+                    notes=crec.notes,
+                )
+            for eid, erec in list((getattr(bb, "pivot_edge_records", None) or {}).items()):
+                self.evidence_store.upsert_pivot_edge(
+                    challenge_id,
+                    eid,
+                    from_role=erec.from_role,
+                    to_role=erec.to_role,
+                    service=erec.service,
+                    cred_id=erec.cred_id,
+                    status=erec.status,
+                    oracle=erec.oracle,
+                    last_error=erec.last_error,
+                    priority=erec.priority,
+                    observed_gen=erec.observed_gen,
+                    verified_gen=erec.verified_gen,
+                )
+            for cap_id, cap_rec in list((getattr(bb, "capabilities", None) or {}).items()):
+                self.evidence_store.upsert_capability(
+                    challenge_id,
+                    cap_id,
+                    role=cap_rec.role,
+                    access_level=cap_rec.access_level,
+                    replay_ref=cap_rec.replay_ref,
+                    verified=cap_rec.verified,
+                    consumed=cap_rec.consumed,
+                    observed_gen=cap_rec.observed_gen,
+                    verified_gen=cap_rec.verified_gen,
+                    evidence_ref=cap_rec.evidence_ref,
+                )
+            for skey, srec in list((getattr(bb, "flag_slots", None) or {}).items()):
+                self.evidence_store.upsert_flag_slot(
+                    challenge_id,
+                    skey,
+                    flag_index=srec.flag_index,
+                    origin_role=srec.origin_role,
+                    origin_artifact=srec.origin_artifact,
+                    stable_locator=srec.stable_locator,
+                    accepted=srec.accepted,
+                    evidence_ref=srec.evidence_ref,
+                    observed_gen=srec.observed_gen,
+                    accepted_gen=srec.accepted_gen,
+                    last_candidate_sha8=srec.last_candidate_sha8,
+                )
+        except Exception:
+            pass
+
+    def _ingest_and_scrub_tool_output(
+        self,
+        *,
+        challenge: ChallengeSpec,
+        state: ChallengeCheckpoint,
+        tc_name: str,
+        tc_args: dict[str, Any],
+        result: ToolResult,
+    ) -> tuple[str, str]:
+        """Ingest domain tool outputs into TSG, sync metadata to SQLite, scrub secrets, and check brute-force guardrail."""
+        raw_summary = result.summary or ""
+        guardrail_note = ""
+        if tc_name in self._TSG_INGEST_TOOLS and raw_summary:
+            ev_ref = (
+                shorten_evidence_ref(f"log:{result.full_log_path}")
+                if result.full_log_path
+                else f"tool:{tc_name}:s{state.global_step}"
+            )
+            origin_art = str(
+                tc_args.get("url")
+                or tc_args.get("path")
+                or tc_args.get("binary_path")
+                or tc_name
+            )[:120]
+            if hasattr(state.blackboard, "ingest_tool_output_to_tsg"):
+                try:
+                    state.blackboard.ingest_tool_output_to_tsg(
+                        tc_name,
+                        raw_summary,
+                        step=state.global_step,
+                        evidence_ref=ev_ref,
+                        current_gen=max(1, int(state.instance_generation or 1)),
+                        broker=self.broker,
+                        origin_role="entry",
+                        origin_artifact=origin_art,
+                    )
+                except Exception:
+                    pass
+            self._sync_tsg_metadata_to_store(challenge.challenge_id, state.blackboard)
+        if tc_name in ("bash_exec", "python_exec"):
+            cmd_blob = json.dumps(tc_args, ensure_ascii=False)
+            if (
+                hasattr(state.blackboard, "has_untested_source_creds")
+                and state.blackboard.has_untested_source_creds()
+                and self._BRUTE_FORCE_GUARD_RE.search(cmd_blob)
+            ):
+                guardrail_note = (
+                    "\n[凭证优先护栏] 检测到黑板中仍存在未测试的源码/配置凭据 (cred://)，"
+                    "请先验证已发现凭据，禁止在未测完前执行通用字典爆破。"
+                )
+        scrubbed = raw_summary
+        if self.broker is not None and scrubbed:
+            try:
+                scrubbed = str(self.broker.scrub_secrets(scrubbed, challenge_id=challenge.challenge_id))
+            except Exception:
+                pass
+        return scrubbed, guardrail_note
+
+    async def dispatch_foothold_parallel_branches(
+        self,
+        *,
+        challenge: ChallengeSpec,
+        state: ChallengeCheckpoint,
+        branches: Sequence[str],
+        branch_fn: Callable[[str, int, float], Awaitable[dict[str, Any]]],
+        budget_calls: int = 30,
+        budget_sec: float = 240.0,
+    ) -> list[dict[str, Any]]:
+        """Run loot/pivot/logic branches under mutex IntentLeases with state-growth-gated budgets."""
+        if _bb_effective_total_flags(state.blackboard, challenge.total_flags) < 2:
+            return []
+        eff_calls = max(25, min(40, int(budget_calls)))
+        eff_sec = max(60.0, min(300.0, float(budget_sec)))
+        controller = RedAmonController()
+        results: list[dict[str, Any]] = []
+
+        async def _run_branch(branch_name: str) -> dict[str, Any] | None:
+            lease = self.lease_manager.acquire(
+                challenge.challenge_id,
+                f"foothold:{branch_name}",
+                f"foothold_worker:{branch_name}",
+                ttl_sec=eff_sec,
+            )
+            if lease is None:
+                return None
+            prev_snap = self._snapshot_growth_counters(state.blackboard)
+            try:
+                res = await asyncio.wait_for(branch_fn(branch_name, eff_calls, eff_sec), timeout=eff_sec)
+                curr_snap = self._snapshot_growth_counters(state.blackboard)
+                growth = controller.compute_state_growth(prev_snap, curr_snap)
+                out = dict(res or {})
+                out.setdefault("branch", branch_name)
+                out["state_growth"] = growth
+                out["budget_refreshed"] = controller.should_refresh_branch_budget(growth)
+                return out
+            finally:
+                self.lease_manager.release(lease.lease_id, state="completed", outcome_ref=f"foothold:{branch_name}")
+
+        raw_outcomes = await asyncio.gather(
+            *(_run_branch(str(b)) for b in branches),
+            return_exceptions=True,
+        )
+        for item in raw_outcomes:
+            if isinstance(item, dict):
+                results.append(item)
+        return results
 
     def _call_build_epoch_initial_messages(
         self,
@@ -2149,6 +2636,10 @@ class SolverLoop:
         next_added = 0
         next_lines: list[str] = []
         raw_next = parsed.get("next_hypotheses")
+        accepted_slots = [
+            s for s in (getattr(state.blackboard, "flag_slots", None) or {}).values() if getattr(s, "accepted", False)
+        ]
+        _resubmit_kw_re = re.compile(r"(?i)(?:resubmit|re-?test|re-?submit|重提|重复提交|再次提交|重新验证已得)")
         if isinstance(raw_next, list):
             for item in raw_next[:5]:
                 if isinstance(item, dict):
@@ -2160,6 +2651,30 @@ class SolverLoop:
                 else:
                     continue
                 if stmt:
+                    blob_s = f"{stmt} {plan}".lower()
+                    blocked_slot_key = ""
+                    if accepted_slots and _resubmit_kw_re.search(blob_s):
+                        for srec in accepted_slots:
+                            markers = [
+                                m.lower()
+                                for m in (
+                                    srec.origin_artifact,
+                                    srec.stable_locator,
+                                    f"flag_index={srec.flag_index}" if srec.flag_index is not None else "",
+                                    f"flag {srec.flag_index}" if srec.flag_index is not None else "",
+                                )
+                                if m
+                            ]
+                            if markers and any(mk in blob_s for mk in markers):
+                                blocked_slot_key = srec.slot_key
+                                break
+                    if blocked_slot_key:
+                        self.logger.log_event(
+                            "supervisor_accepted_slot_suggestion_blocked",
+                            challenge_id=state.challenge_id,
+                            data={"slot_key": blocked_slot_key, "suggestion": stmt[:160]},
+                        )
+                        continue
                     added = state.blackboard.add_hypothesis(
                         stmt[:240],
                         related_target=(plan[:240] or None),
@@ -2352,6 +2867,7 @@ class SolverLoop:
         remaining_unsolved_count: int | None = None,
         has_idle_competitor: Callable[[], bool] | None = None,
         has_uncovered_coverage: Callable[[], bool] | None = None,
+        can_retain_hot_lease: Callable[[str, str], tuple[bool, str]] | None = None,
         schedule_mode: Literal["multi_slot_coverage", "single_challenge_stream"] | None = None,
         on_lifecycle_event: Callable[[str, bool], None] | None = None,
         on_category_refined: Callable[[str, str], None] | None = None,
@@ -2403,8 +2919,16 @@ class SolverLoop:
         if state.revive_pending:
             state.revive_pending = False
             state.stagnant_rounds = 0
-            initial_force_pro_takeover = True
-            state.last_reason_note = "停滞复活重战：禁止重复死胡同，优先全面重构视角或直接由 Pro 接管破局"
+            nov_ok, nov_reason, _ = self._evaluate_pro_takeover_novelty(
+                state,
+                direction_key="revive_pending",
+                has_new_orthogonal_hypothesis=bool(state.blackboard.active_hypotheses),
+            )
+            initial_force_pro_takeover = nov_ok
+            if nov_ok:
+                state.last_reason_note = "停滞复活重战：禁止重复死胡同，优先全面重构视角或直接由 Pro 接管破局"
+            else:
+                state.last_reason_note = f"停滞复活重战：Pro 新颖度门控拦截({nov_reason})，改由常规策略探索"
 
         sync_fn = getattr(state.blackboard, "sync_platform_flag_progress", None)
         if callable(sync_fn):
@@ -2509,6 +3033,11 @@ class SolverLoop:
                     pass
             # P0-8: Explicitly invalidate stale auth_sessions on every container rebuild (even if IP is reused)
             if state.instance_generation > 1:
+                if self.broker is not None and hasattr(self.broker, "invalidate_generation_creds"):
+                    try:
+                        self.broker.invalidate_generation_creds(challenge.challenge_id, state.instance_generation)
+                    except Exception:
+                        pass
                 invalidated_sessions = 0
                 if hasattr(state.blackboard, "invalidate_stale_sessions") and callable(
                     getattr(state.blackboard, "invalidate_stale_sessions")
@@ -2597,6 +3126,7 @@ class SolverLoop:
             peer_blocked_ips_getter=peer_blocked_ips_getter,
             on_container_ips_change=on_container_ips_change,
             broker=self.broker,
+            evidence_store=self.evidence_store,
         )
         self.broker.bind_blackboard(challenge.challenge_id, state.blackboard)
         active_entry_url = state.instance_target_url or challenge.target_url
@@ -2607,6 +3137,9 @@ class SolverLoop:
                 active_entry_url,
                 gen=max(1, int(state.instance_generation or 1)),
             )
+        resolved_entry_ep = self.broker.resolve_role_endpoint(challenge.challenge_id, "entry")
+        if resolved_entry_ep and not challenge.target_url:
+            challenge = challenge.model_copy(update={"target_url": resolved_entry_ep})
         self._ctx.challenge_id = challenge.challenge_id
         self._ctx.blackboard = state.blackboard
         self._ctx.current_step = state.global_step
@@ -2615,6 +3148,7 @@ class SolverLoop:
         self._ctx.failed_flag_submits_this_slice = 0
         self._ctx.max_failed_flag_submits_per_slice = max_failed_slice
         self._ctx.broker = self.broker
+        self._ctx.evidence_store = self.evidence_store
 
         with scoped_tool_context(scope_str), _scoped_solver_ctx(task_ctx):
             for reg in (self.registry, self.intent_worker.registry):
@@ -2639,6 +3173,7 @@ class SolverLoop:
                         remaining_unsolved_count=remaining_unsolved_count,
                         has_idle_competitor=has_idle_competitor,
                         has_uncovered_coverage=has_uncovered_coverage,
+                        can_retain_hot_lease=can_retain_hot_lease,
                         schedule_mode=schedule_mode,
                         initial_force_pro_takeover=initial_force_pro_takeover,
                         was_revive_pending=was_revive_pending,
@@ -2663,6 +3198,7 @@ class SolverLoop:
                         remaining_unsolved_count=remaining_unsolved_count,
                         has_idle_competitor=has_idle_competitor,
                         has_uncovered_coverage=has_uncovered_coverage,
+                        can_retain_hot_lease=can_retain_hot_lease,
                         schedule_mode=schedule_mode,
                         initial_force_pro_takeover=initial_force_pro_takeover,
                         was_revive_pending=was_revive_pending,
@@ -4269,13 +4805,22 @@ class SolverLoop:
                     state=state,
                     challenge_id=challenge.challenge_id,
                 )
-                content = _wrap_untrusted_tool_output(
-                    tc.name, result.summary, nonce=self.prompt_fence_nonce
+                scrubbed_summary, guard_note = self._ingest_and_scrub_tool_output(
+                    challenge=challenge,
+                    state=state,
+                    tc_name=tc.name,
+                    tc_args=tc.arguments,
+                    result=result,
                 )
-                if result.full_log_path and result.full_log_path not in result.summary:
+                content = _wrap_untrusted_tool_output(
+                    tc.name, scrubbed_summary, nonce=self.prompt_fence_nonce
+                )
+                if result.full_log_path and result.full_log_path not in scrubbed_summary:
                     content += f"\n[full_log_path={result.full_log_path}]"
                 if diag_hint:
                     content += diag_hint
+                if guard_note:
+                    content += guard_note
                 if idx == len(resp.tool_calls) - 1:
                     rem_steps_w = max(0, max_steps - local_steps)
                     rem_sec_w = (
@@ -4812,6 +5357,7 @@ class SolverLoop:
         remaining_unsolved_count: int | None = None,
         has_idle_competitor: Callable[[], bool] | None = None,
         has_uncovered_coverage: Callable[[], bool] | None = None,
+        can_retain_hot_lease: Callable[[str, str], tuple[bool, str]] | None = None,
         schedule_mode: Literal["multi_slot_coverage", "single_challenge_stream"] | None = None,
         initial_force_pro_takeover: bool = False,
         was_revive_pending: bool = False,
@@ -4977,17 +5523,52 @@ class SolverLoop:
                 )
                 and reason_msg not in ("platform_challenge_expired",)
             )
+            should_retain, hot_lease_decision, hot_lease_reason = self._evaluate_hot_lease_decision(
+                challenge=challenge,
+                state=state,
+                status=status,
+                close_kind=close_kind,
+                reason_msg=reason_msg,
+                is_stream_non_terminal=is_stream_non_terminal,
+                can_retain_hot_lease=can_retain_hot_lease,
+                has_idle_competitor=has_idle_competitor,
+                has_uncovered_coverage=has_uncovered_coverage,
+            )
+            adapter_close_called = False
             if is_stream_non_terminal:
+                state.hot_lease_active = True
+                state.hot_lease_expires_mono = time.monotonic() + float(
+                    getattr(self.settings.budget, "hot_instance_lease_max_duration_sec", 1800.0) or 1800.0
+                )
                 self.logger.log_event(
                     "stream_defer_close_challenge",
                     challenge_id=challenge.challenge_id,
                     data={"status": status, "close_kind": close_kind, "reason": reason_msg[:160]},
                 )
+            elif should_retain:
+                state.hot_lease_active = True
+                state.hot_lease_expires_mono = time.monotonic() + float(
+                    getattr(self.settings.budget, "hot_instance_lease_max_duration_sec", 1800.0) or 1800.0
+                )
             else:
+                state.hot_lease_active = False
+                state.hot_lease_expires_mono = 0.0
                 reset_msgs = (status != "step_slice_done") and (close_kind != "ttl_renewal")
                 await self._release_instance(
                     state, reset_messages=reset_msgs, on_lifecycle_event=on_lifecycle_event
                 )
+                adapter_close_called = True
+            self.logger.log_event(
+                "slice_exit_lifecycle",
+                challenge_id=challenge.challenge_id,
+                data={
+                    "slice_exit_reason": reason_msg,
+                    "hot_lease_decision": hot_lease_decision,
+                    "hot_lease_reason": hot_lease_reason,
+                    "adapter_close_called": adapter_close_called,
+                    "solver_mode": "continuous",
+                },
+            )
             self._save_checkpoint(state)
             return SolveOutcome(
                 challenge_id=challenge.challenge_id,
@@ -4997,6 +5578,8 @@ class SolverLoop:
                 chap_epochs=state.chap_epoch,
                 reason=reason_msg,
                 blackboard=state.blackboard,
+                hot_lease_active=bool(state.hot_lease_active),
+                hot_lease_expires_mono=float(state.hot_lease_expires_mono or 0.0),
             )
 
         # Phase 0: 0-Token Deterministic HTTP Pre-Recon
@@ -5084,8 +5667,33 @@ class SolverLoop:
                             break
                         if not await self._verify_flag_candidate(challenge=challenge, flag_str=hit.flag, obs=pre_obs):
                             continue
-                        sub_res = await self._throttled_submit_answer(challenge.challenge_id, hit.flag)
-                        new_acc = _is_new_flag_accepted(sub_res)
+                        self.broker.bind_blackboard(challenge.challenge_id, state.blackboard)
+                        eff_pre_gen = max(1, int(state.instance_generation or 1))
+                        pre_ev_ref = (
+                            short_pre_ref
+                            if short_pre_ref.startswith(("log:", "http://", "https://", "tool:"))
+                            else f"tool:pre_recon:gen={eff_pre_gen}"
+                        )
+                        b_res = await self.broker.submit_candidate(
+                            challenge.challenge_id,
+                            hit.flag,
+                            evidence_ref=pre_ev_ref,
+                            observed_outputs=pre_obs.observed_tool_snippets,
+                            current_gen=eff_pre_gen,
+                            evidence_gen=eff_pre_gen,
+                            source="continuous_pre_recon_zero_token",
+                        )
+                        sub_res = SubmitResult(
+                            accepted=bool(b_res.get("accepted", False)),
+                            is_duplicate=bool(b_res.get("is_duplicate", False)),
+                            challenge_completed=bool(b_res.get("challenge_completed", False)),
+                            score_delta=float(b_res.get("score_delta", 0.0) or 0.0),
+                            message=str(b_res.get("message") or b_res.get("error") or ""),
+                            flag_index=b_res.get("flag_index"),
+                            correct_flag_count=b_res.get("correct_flag_count"),
+                            total_flag_count=b_res.get("total_flag_count"),
+                        )
+                        new_acc = bool(b_res.get("is_new_flag_accepted", _is_new_flag_accepted(sub_res)))
                         self.logger.log_event(
                             "flag_submit",
                             challenge_id=challenge.challenge_id,
@@ -5256,6 +5864,8 @@ class SolverLoop:
         observer_invoked_this_cycle = False
         consecutive_conn_errors = 0
         last_hint_poll_step = -999
+        redamon_ctrl = RedAmonController()
+        prev_growth_snap = self._snapshot_growth_counters(state.blackboard)
 
         async def _try_continuous_pro_takeover(trigger_reason: str) -> tuple[SolveOutcome | None, bool]:
             """Execute a real tool-calling Pro Takeover window when quota/cooldown/points gates pass."""
@@ -5279,6 +5889,22 @@ class SolverLoop:
                 or challenge.points >= int(self.settings.budget.pro_takeover_min_points)
             )
             if not (state.pro_takeover_used < eff_takeover_max and pro_cooldown_ok and pro_points_ok):
+                return None, False
+
+            nov_ok, nov_reason, tk_state_digest = self._evaluate_pro_takeover_novelty(
+                state,
+                direction_key=trigger_reason,
+                has_new_orthogonal_hypothesis=bool(
+                    [h for h in state.blackboard.active_hypotheses if h.status == "active"]
+                ),
+            )
+            if not nov_ok:
+                self.logger.log_event(
+                    "pro_takeover_novelty_blocked",
+                    challenge_id=challenge.challenge_id,
+                    tier="pro",
+                    data={"trigger": trigger_reason, "reason": nov_reason, "digest": tk_state_digest},
+                )
                 return None, False
 
             eff_step_tk, _ = self._effective_challenge_budget_caps(state, global_step_limit)
@@ -5329,21 +5955,30 @@ class SolverLoop:
                 },
             )
             pro_steps_ref = [steps_executed]
-            solved_tk, tk_status, tk_reason = await self._run_react_window(
-                challenge=challenge,
-                state=state,
-                tier="pro",
-                role="pro_takeover",
-                messages=takeover_msgs,
-                max_steps=takeover_cap,
-                round_deadline=round_deadline,
-                phase=phase,
-                global_step_limit=global_step_limit,
-                scope_key=f"{scope_key}:pro_takeover",
-                ctx=ctx,
-                steps_executed_ref=pro_steps_ref,
-                force_wrapup_on_exhaust=True,
-            )
+            state.last_takeover_state_digest = tk_state_digest
+            state.last_takeover_direction_key = str(trigger_reason or "").strip().lower()
+            if state.last_takeover_direction_key and state.last_takeover_direction_key not in state.pro_takeover_directions_used:
+                state.pro_takeover_directions_used.append(state.last_takeover_direction_key)
+            try:
+                solved_tk, tk_status, tk_reason = await self._run_react_window(
+                    challenge=challenge,
+                    state=state,
+                    tier="pro",
+                    role="pro_takeover",
+                    messages=takeover_msgs,
+                    max_steps=takeover_cap,
+                    round_deadline=round_deadline,
+                    phase=phase,
+                    global_step_limit=global_step_limit,
+                    scope_key=f"{scope_key}:pro_takeover",
+                    ctx=ctx,
+                    steps_executed_ref=pro_steps_ref,
+                    force_wrapup_on_exhaust=True,
+                )
+                state.last_takeover_exit_abnormal = tk_status in ("circuit_broken",)
+            except Exception:
+                state.last_takeover_exit_abnormal = True
+                raise
             steps_executed = pro_steps_ref[0]
             self._harvest_auth_sessions_from_scope(
                 chal_scope, state, challenge.target_url, source_tag="pro_takeover"
@@ -5934,13 +6569,22 @@ class SolverLoop:
                     state=state,
                     challenge_id=challenge.challenge_id,
                 )
-                content = _wrap_untrusted_tool_output(
-                    tc.name, result.summary, nonce=self.prompt_fence_nonce
+                scrubbed_summary_c, guard_note_c = self._ingest_and_scrub_tool_output(
+                    challenge=challenge,
+                    state=state,
+                    tc_name=tc.name,
+                    tc_args=tc.arguments,
+                    result=result,
                 )
-                if result.full_log_path and result.full_log_path not in result.summary:
+                content = _wrap_untrusted_tool_output(
+                    tc.name, scrubbed_summary_c, nonce=self.prompt_fence_nonce
+                )
+                if result.full_log_path and result.full_log_path not in scrubbed_summary_c:
                     content += f"\n[full_log_path={result.full_log_path}]"
                 if diag_hint:
                     content += diag_hint
+                if guard_note_c:
+                    content += guard_note_c
                 if idx == len(resp.tool_calls) - 1:
                     rem_sec_c = (
                         int(max(0.0, round_deadline - time.monotonic()))
@@ -5989,6 +6633,33 @@ class SolverLoop:
             verified_grew = len(state.blackboard.verified_only()) > verified_before
             sessions_grew = len(state.blackboard.auth_sessions) > sessions_before
             flags_grew = _bb_effective_correct_flags(state.blackboard) > flags_before
+            curr_growth_snap = self._snapshot_growth_counters(state.blackboard)
+            step_state_growth = redamon_ctrl.compute_state_growth(prev_growth_snap, curr_growth_snap)
+            prev_growth_snap = curr_growth_snap
+            if step_sigs:
+                probe_sig_str = " ".join(f"{t}:{s}" for t, s in step_sigs)
+                is_novel_p, max_sim_p = redamon_ctrl.check_probe_novelty(probe_sig_str)
+                axis_key_p = f"{step_sigs[0][0]}:{step_sigs[0][1][:48]}"
+                axis_locked, axis_reason = redamon_ctrl.record_axis_step(
+                    axis_key_p, state_growth=step_state_growth
+                )
+                if (not is_novel_p) or axis_locked:
+                    self.logger.log_event(
+                        "redamon_anti_anchoring_triggered",
+                        challenge_id=challenge.challenge_id,
+                        data={
+                            "novel": is_novel_p,
+                            "max_jaccard": round(max_sim_p, 3),
+                            "axis_locked": axis_locked,
+                            "axis_reason": axis_reason,
+                            "state_growth": step_state_growth,
+                        },
+                    )
+                    _append_user_message_folding(
+                        state.messages,
+                        f"[RedAmon 反锚定纠偏] 检测到重复探测或轴锁定({axis_reason}, jaccard={max_sim_p:.2f})，"
+                        "请立即切换到尚未探索的攻击面/凭证/端口/参数轴，严禁在零增长方向原地重复！",
+                    )
 
             # P0-2: Activate promising_bonus_granted on continuous verified_only() / auth_sessions breakthrough
             if (verified_grew or sessions_grew) and not state.promising_bonus_granted:
@@ -6196,6 +6867,12 @@ class SolverLoop:
                     if recent_4_sup
                     else "- （暂无最近工具输出）"
                 )
+                tsg_sup_proj = ""
+                if hasattr(state.blackboard, "to_tsg_projection"):
+                    try:
+                        tsg_sup_proj = str(state.blackboard.to_tsg_projection(max_tokens=3600) or "").strip()
+                    except Exception:
+                        tsg_sup_proj = ""
                 sup_user_content = (
                     f"## 题目: {challenge.challenge_id} | {challenge.title} ({challenge.category})\n"
                     f"- 当前靶机 URL: {challenge.target_url or '暂无'}\n"
@@ -6203,7 +6880,8 @@ class SolverLoop:
                     f"- 持久化脚本目录 ({scripts_dir_path}): {scripts_list_str}\n"
                     f"## 审校裁决: {verdict.verdict} | 矛盾={verdict.contradictions}\n\n"
                     f"{self._ensure_clean_blackboard_snapshot(challenge, state)}\n\n"
-                    f"## 最近工具输出摘要（最多 4 条）\n{recent_sup_block}"
+                    + (f"## TSG 状态投影\n{tsg_sup_proj}\n\n" if tsg_sup_proj else "")
+                    + f"## 最近工具输出摘要（最多 4 条）\n{recent_sup_block}"
                 )
                 if sup_rag_md:
                     sup_user_content += f"\n\n{sup_rag_md}"
@@ -6308,6 +6986,7 @@ class SolverLoop:
         remaining_unsolved_count: int | None = None,
         has_idle_competitor: Callable[[], bool] | None = None,
         has_uncovered_coverage: Callable[[], bool] | None = None,
+        can_retain_hot_lease: Callable[[str, str], tuple[bool, str]] | None = None,
         schedule_mode: Literal["multi_slot_coverage", "single_challenge_stream"] | None = None,
         initial_force_pro_takeover: bool = False,
         was_revive_pending: bool = False,
@@ -6388,7 +7067,23 @@ class SolverLoop:
                 )
                 and reason_msg not in ("platform_challenge_expired",)
             )
+            should_retain_c, hot_lease_decision_c, hot_lease_reason_c = self._evaluate_hot_lease_decision(
+                challenge=challenge,
+                state=state,
+                status=status,
+                close_kind=close_kind,
+                reason_msg=reason_msg,
+                is_stream_non_terminal=is_stream_non_terminal_c,
+                can_retain_hot_lease=can_retain_hot_lease,
+                has_idle_competitor=has_idle_competitor,
+                has_uncovered_coverage=has_uncovered_coverage,
+            )
+            adapter_close_called_c = False
             if is_stream_non_terminal_c:
+                state.hot_lease_active = True
+                state.hot_lease_expires_mono = time.monotonic() + float(
+                    getattr(self.settings.budget, "hot_instance_lease_max_duration_sec", 1800.0) or 1800.0
+                )
                 self.logger.log_event(
                     "stream_defer_close_challenge",
                     challenge_id=challenge.challenge_id,
@@ -6399,11 +7094,30 @@ class SolverLoop:
                         "solver_mode": "cairn",
                     },
                 )
+            elif should_retain_c:
+                state.hot_lease_active = True
+                state.hot_lease_expires_mono = time.monotonic() + float(
+                    getattr(self.settings.budget, "hot_instance_lease_max_duration_sec", 1800.0) or 1800.0
+                )
             else:
+                state.hot_lease_active = False
+                state.hot_lease_expires_mono = 0.0
                 reset_msgs_c = (status != "step_slice_done") and (close_kind != "ttl_renewal")
                 await self._release_instance(
                     state, reset_messages=reset_msgs_c, on_lifecycle_event=on_lifecycle_event
                 )
+                adapter_close_called_c = True
+            self.logger.log_event(
+                "slice_exit_lifecycle",
+                challenge_id=challenge.challenge_id,
+                data={
+                    "slice_exit_reason": reason_msg,
+                    "hot_lease_decision": hot_lease_decision_c,
+                    "hot_lease_reason": hot_lease_reason_c,
+                    "adapter_close_called": adapter_close_called_c,
+                    "solver_mode": "cairn",
+                },
+            )
             self._save_checkpoint(state)
             return SolveOutcome(
                 challenge_id=challenge.challenge_id,
@@ -6413,6 +7127,8 @@ class SolverLoop:
                 chap_epochs=state.chap_epoch,
                 reason=reason_msg,
                 blackboard=state.blackboard,
+                hot_lease_active=bool(state.hot_lease_active),
+                hot_lease_expires_mono=float(state.hot_lease_expires_mono or 0.0),
             )
 
         # Phase 0: 0-Token Deterministic HTTP Pre-Recon
@@ -6500,8 +7216,33 @@ class SolverLoop:
                             break
                         if not await self._verify_flag_candidate(challenge=challenge, flag_str=hit.flag, obs=pre_obs):
                             continue
-                        sub_res = await self._throttled_submit_answer(challenge.challenge_id, hit.flag)
-                        new_acc_c = _is_new_flag_accepted(sub_res)
+                        self.broker.bind_blackboard(challenge.challenge_id, state.blackboard)
+                        eff_pre_gen_c = max(1, int(state.instance_generation or 1))
+                        pre_ev_ref_c = (
+                            short_pre_ref
+                            if short_pre_ref.startswith(("log:", "http://", "https://", "tool:"))
+                            else f"tool:pre_recon:gen={eff_pre_gen_c}"
+                        )
+                        b_res_c = await self.broker.submit_candidate(
+                            challenge.challenge_id,
+                            hit.flag,
+                            evidence_ref=pre_ev_ref_c,
+                            observed_outputs=pre_obs.observed_tool_snippets,
+                            current_gen=eff_pre_gen_c,
+                            evidence_gen=eff_pre_gen_c,
+                            source="pre_recon_zero_token",
+                        )
+                        sub_res = SubmitResult(
+                            accepted=bool(b_res_c.get("accepted", False)),
+                            is_duplicate=bool(b_res_c.get("is_duplicate", False)),
+                            challenge_completed=bool(b_res_c.get("challenge_completed", False)),
+                            score_delta=float(b_res_c.get("score_delta", 0.0) or 0.0),
+                            message=str(b_res_c.get("message") or b_res_c.get("error") or ""),
+                            flag_index=b_res_c.get("flag_index"),
+                            correct_flag_count=b_res_c.get("correct_flag_count"),
+                            total_flag_count=b_res_c.get("total_flag_count"),
+                        )
+                        new_acc_c = bool(b_res_c.get("is_new_flag_accepted", _is_new_flag_accepted(sub_res)))
                         self.logger.log_event(
                             "flag_submit",
                             challenge_id=challenge.challenge_id,

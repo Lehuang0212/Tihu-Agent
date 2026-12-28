@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -24,7 +25,9 @@ from tihu_agent.tools.base import (
     PollStreakGuard,
     ToolResult,
     get_active_tool_scope,
+    resolve_tool_scope_challenge_and_gen,
     run_subprocess_safe,
+    scrub_tool_output_with_broker,
     truncate_output,
 )
 from tihu_agent.tools.bash_tool import (
@@ -50,6 +53,149 @@ def safe_challenge_dirname(challenge_id: str) -> str:
     return safe
 
 
+_MANIFEST_STAGE_RANKS: dict[str, int] = {
+    "recon": 0,
+    "foothold": 1,
+    "loot": 2,
+    "pivot": 3,
+    "privesc": 4,
+    "flag": 5,
+    "custom": 6,
+}
+
+_MANIFEST_STAGE_RE = re.compile(r"^\s*#\s*@stage\s*:\s*([A-Za-z0-9_-]+)\s*$", re.IGNORECASE)
+_MANIFEST_ROLE_RE = re.compile(r"^\s*#\s*@role\s*:\s*(.+?)\s*$", re.IGNORECASE)
+_MANIFEST_REQUIRES_RE = re.compile(r"^\s*#\s*@requires\s*:\s*(.*?)\s*$", re.IGNORECASE)
+_MANIFEST_PRODUCES_RE = re.compile(r"^\s*#\s*@produces\s*:\s*(.*?)\s*$", re.IGNORECASE)
+_MANIFEST_GEN_RE = re.compile(r"^\s*#\s*@last_verified_gen\s*:\s*(\d+)\s*$", re.IGNORECASE)
+
+
+def _split_manifest_tokens(raw: str) -> list[str]:
+    return [tok.strip() for tok in raw.split(",") if tok.strip()]
+
+
+def _parse_script_manifest_annotations(script_path: Path) -> dict[str, Any]:
+    """Parse optional `# @stage/@role/@requires/@produces/@last_verified_gen` headers from a script."""
+    out: dict[str, Any] = {}
+    try:
+        lines = script_path.read_text(encoding="utf-8", errors="ignore").splitlines()[:80]
+    except OSError:
+        return out
+    for line in lines:
+        if m := _MANIFEST_STAGE_RE.match(line):
+            out["stage"] = m.group(1).strip().lower()
+        elif m := _MANIFEST_ROLE_RE.match(line):
+            out["role"] = m.group(1).strip()
+        elif m := _MANIFEST_REQUIRES_RE.match(line):
+            out["requires"] = _split_manifest_tokens(m.group(1))
+        elif m := _MANIFEST_PRODUCES_RE.match(line):
+            out["produces"] = _split_manifest_tokens(m.group(1))
+        elif m := _MANIFEST_GEN_RE.match(line):
+            out["last_verified_gen"] = int(m.group(1))
+    return out
+
+
+def topological_sort_manifest_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Order solve_scripts manifest entries by DAG dependencies with deterministic cycle-safe fallback.
+
+    Each entry carries: name, replay_order, target_url_arg, stage, role, requires, produces, last_verified_gen.
+    Dependencies in `requires` may reference either another entry's `name` or a token in another
+    entry's `produces`. Ties break by stage rank (recon < foothold < loot < pivot < privesc < flag < custom),
+    prior replay_order, then name.
+    """
+    n = len(entries)
+    if n == 0:
+        return []
+
+    normalized: list[dict[str, Any]] = []
+    name_to_idx: dict[str, int] = {}
+    producers: dict[str, list[int]] = {}
+    for idx, raw in enumerate(entries):
+        name = str(raw.get("name") or "")
+        stage = str(raw.get("stage") or "custom").strip().lower() or "custom"
+        role = str(raw.get("role") or "").strip()
+        req_raw = raw.get("requires")
+        prod_raw = raw.get("produces")
+        requires = [str(x).strip() for x in req_raw if str(x).strip()] if isinstance(req_raw, list) else []
+        produces = [str(x).strip() for x in prod_raw if str(x).strip()] if isinstance(prod_raw, list) else []
+        try:
+            orig_order = int(raw.get("replay_order") if raw.get("replay_order") is not None else idx + 1)
+        except (ValueError, TypeError):
+            orig_order = idx + 1
+        try:
+            last_gen = int(raw.get("last_verified_gen") or 0)
+        except (ValueError, TypeError):
+            last_gen = 0
+        item: dict[str, Any] = {
+            "name": name,
+            "replay_order": orig_order,
+            "target_url_arg": str(raw.get("target_url_arg") or ""),
+            "stage": stage,
+            "role": role,
+            "requires": requires,
+            "produces": produces,
+            "last_verified_gen": last_gen,
+        }
+        normalized.append(item)
+        if name:
+            name_to_idx[name] = idx
+        for tok in produces:
+            producers.setdefault(tok, []).append(idx)
+
+    adj: list[set[int]] = [set() for _ in range(n)]
+    in_degree: list[int] = [0] * n
+    for idx, item in enumerate(normalized):
+        for req in item["requires"]:
+            dep_indices: list[int] = []
+            if req in name_to_idx:
+                dep_indices.append(name_to_idx[req])
+            for p_idx in producers.get(req, ()):
+                dep_indices.append(p_idx)
+            for dep_idx in dep_indices:
+                if dep_idx != idx and idx not in adj[dep_idx]:
+                    adj[dep_idx].add(idx)
+                    in_degree[idx] += 1
+
+    def _priority_key(i: int) -> tuple[int, int, str]:
+        it = normalized[i]
+        return (
+            _MANIFEST_STAGE_RANKS.get(it["stage"], _MANIFEST_STAGE_RANKS["custom"]),
+            int(it["replay_order"]),
+            str(it["name"]),
+        )
+
+    heap: list[tuple[tuple[int, int, str], int]] = []
+    for i in range(n):
+        if in_degree[i] == 0:
+            heapq.heappush(heap, (_priority_key(i), i))
+
+    ordered_indices: list[int] = []
+    visited: set[int] = set()
+    while heap:
+        _, cur = heapq.heappop(heap)
+        if cur in visited:
+            continue
+        visited.add(cur)
+        ordered_indices.append(cur)
+        for nxt in adj[cur]:
+            in_degree[nxt] -= 1
+            if in_degree[nxt] == 0:
+                heapq.heappush(heap, (_priority_key(nxt), nxt))
+
+    # Cycle-safe fallback: append remaining nodes deterministically by priority key
+    if len(ordered_indices) < n:
+        remaining = [i for i in range(n) if i not in visited]
+        remaining.sort(key=_priority_key)
+        ordered_indices.extend(remaining)
+
+    ordered: list[dict[str, Any]] = []
+    for seq, idx in enumerate(ordered_indices, start=1):
+        entry = dict(normalized[idx])
+        entry["replay_order"] = seq
+        ordered.append(entry)
+    return ordered
+
+
 class PythonTool(BaseTool):
     """Execute Python code in an isolated temporary script with timeout and truncation."""
 
@@ -66,6 +212,14 @@ class PythonTool(BaseTool):
             "background": {
                 "type": "boolean",
                 "description": "Run asynchronously in background and return proc://job_<id> handle (default false).",
+            },
+            "cred_ref": {
+                "type": "string",
+                "description": "Optional Broker cred://<id> reference resolved inside current challenge scope.",
+            },
+            "cred_purpose": {
+                "type": "string",
+                "description": "Optional credential usage context (ssh, ftp, db, api, http_basic, http_form).",
             },
         },
         "required": ["code"],
@@ -214,15 +368,15 @@ class PythonTool(BaseTool):
         try:
             manifest_dir.mkdir(parents=True, exist_ok=True)
             manifest_path = manifest_dir / "manifest.json"
-            existing_orders: dict[str, int] = {}
+            existing_meta: dict[str, dict[str, Any]] = {}
             if manifest_path.is_file():
                 try:
                     prev = json.loads(manifest_path.read_text(encoding="utf-8"))
                     prev_entries = prev.get("entries") if isinstance(prev, dict) else None
                     if isinstance(prev_entries, list):
                         for item in prev_entries:
-                            if isinstance(item, dict) and item.get("name") and item.get("replay_order") is not None:
-                                existing_orders[str(item["name"])] = int(item["replay_order"])
+                            if isinstance(item, dict) and item.get("name"):
+                                existing_meta[str(item["name"])] = item
                 except (OSError, ValueError, TypeError):
                     pass
 
@@ -233,24 +387,58 @@ class PythonTool(BaseTool):
             )
             meta_entries: list[dict[str, Any]] = []
             for idx, name in enumerate(entries, start=1):
+                script_file = manifest_dir / name
+                prev_item = existing_meta.get(name, {})
+                ann = _parse_script_manifest_annotations(script_file)
                 if replay_orders and name in replay_orders:
                     order = int(replay_orders[name])
-                elif name in existing_orders:
-                    order = existing_orders[name]
+                elif prev_item.get("replay_order") is not None:
+                    try:
+                        order = int(prev_item["replay_order"])
+                    except (ValueError, TypeError):
+                        order = idx
                 else:
-                    order = len(meta_entries) + 1
+                    order = idx
+                stage = str(ann.get("stage") or prev_item.get("stage") or "custom").strip().lower()
+                role = str(ann["role"] if "role" in ann else prev_item.get("role") or "").strip()
+                if "requires" in ann:
+                    requires = ann["requires"]
+                elif isinstance(prev_item.get("requires"), list):
+                    requires = [str(x).strip() for x in prev_item["requires"] if str(x).strip()]
+                else:
+                    requires = []
+                if "produces" in ann:
+                    produces = ann["produces"]
+                elif isinstance(prev_item.get("produces"), list):
+                    produces = [str(x).strip() for x in prev_item["produces"] if str(x).strip()]
+                else:
+                    produces = []
+                if "last_verified_gen" in ann:
+                    last_verified_gen = int(ann["last_verified_gen"])
+                else:
+                    try:
+                        last_verified_gen = int(prev_item.get("last_verified_gen") or 0)
+                    except (ValueError, TypeError):
+                        last_verified_gen = 0
                 meta_entries.append(
                     {
                         "name": name,
                         "replay_order": order,
-                        "target_url_arg": PythonTool._detect_target_url_arg(manifest_dir / name),
+                        "target_url_arg": PythonTool._detect_target_url_arg(script_file),
+                        "stage": stage,
+                        "role": role,
+                        "requires": requires,
+                        "produces": produces,
+                        "last_verified_gen": last_verified_gen,
                     }
                 )
+            ordered_entries = topological_sort_manifest_entries(meta_entries)
+            ordered_scripts = [item["name"] for item in ordered_entries]
             payload = {
                 "challenge_id": challenge_id or "",
                 "updated_utc": datetime.now(timezone.utc).isoformat(),
-                "scripts": entries,
-                "entries": meta_entries,
+                "scripts": ordered_scripts,
+                "entries": ordered_entries,
             }
             tmp_path = manifest_dir / f"manifest.json.{uuid4().hex}.tmp"
             tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -388,6 +576,31 @@ class PythonTool(BaseTool):
         if target_url:
             child_env["TIHU_TARGET_URL"] = target_url  # pass through only when already set
 
+        scope_cid, cur_gen = resolve_tool_scope_challenge_and_gen(scope)
+        cid = self._resolve_challenge_id() or scope_cid
+        cred_ref = str(kwargs.get("cred_ref") or "").strip()
+        cred_purpose = str(kwargs.get("cred_purpose") or "").strip().lower()
+        if cred_ref:
+            if self._broker is None:
+                return ToolResult(
+                    ok=False,
+                    error="cred_ref_unauthorized",
+                    summary="[BLOCKED] cred_ref requires active InternalTypedBroker in current challenge scope.",
+                )
+            cred_env, _auth_params, cred_err = self._broker.inject_cred_env(
+                cred_ref,
+                challenge_id=cid,
+                purpose=cred_purpose,
+                current_gen=cur_gen,
+            )
+            if cred_err != "ok":
+                return ToolResult(
+                    ok=False,
+                    error=cred_err,
+                    summary=f"[BLOCKED] Credential reference {cred_ref} rejected ({cred_err}).",
+                )
+            child_env.update(cred_env)
+
         if bool(kwargs.get("background", False)):
             bg_tmp = Path(tempfile.mkdtemp(prefix="tihu_py_bg_"))
             bg_script = bg_tmp / f"run_{uuid4().hex[:8]}.py"
@@ -489,4 +702,26 @@ class PythonTool(BaseTool):
                     keep_len = MAX_TOOL_SUMMARY_CHARS - len(suffix)
                     result.summary = f"{result.summary[:keep_len]}{suffix}"
                     result.truncated = True
+            if self._broker is not None:
+                result.summary = scrub_tool_output_with_broker(result.summary, self._broker, cid)
+            if cred_ref and result.ok and self._broker is not None:
+                try:
+                    rec_fn = getattr(self._broker, "record_auth_capability", None)
+                    if callable(rec_fn):
+                        rec_fn(
+                            cid,
+                            cred_ref=cred_ref,
+                            role=cred_purpose or "exec",
+                            access_level=f"{cred_purpose or 'python'}_exec",
+                            replay_ref=f"python_exec:{cred_ref}",
+                            evidence_ref=(
+                                f"log:{result.full_log_path}"
+                                if result.full_log_path
+                                else f"python_exec:{cred_ref}:gen={cur_gen or 1}"
+                            ),
+                            verified_gen=cur_gen,
+                            service=cred_purpose or "python",
+                        )
+                except Exception:
+                    pass
             return result

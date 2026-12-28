@@ -17,6 +17,123 @@ if TYPE_CHECKING:
 TargetStatus = Literal["untested", "probing", "exploited", "dead"]
 HypothesisStatus = Literal["active", "confirmed", "rejected", "stale"]
 ClaimState = Literal["candidate", "verified", "disputed"]
+EvidenceValidityScope = Literal["current_gen", "cross_gen_static"]
+CredentialScopeState = Literal["untested", "active", "expired", "invalid", "cross_gen_static"]
+PivotEdgeStatus = Literal["untested", "probing", "verified", "failed", "stale"]
+
+_PRIORITY_ROLE_RE = re.compile(
+    r"(?i)(?:^|[^a-z0-9])(?:it|ops|devops|admin|root|svc|sysadmin|infra|sre|backup|deploy|dba|operator)(?:$|[^a-z0-9])"
+)
+_SOURCE_CRED_KINDS: frozenset[str] = frozenset(
+    {"password", "md5_plaintext", "ssh_key", "token", "api_key", "db"}
+)
+_SQL_INSERT_RE = re.compile(
+    r"(?is)INSERT\s+INTO\s+[`\"'\[]?([A-Za-z0-9_.\-]+)[`\"'\]]?\s*(?:\([^)]*\))?\s*VALUES\s*(.+?)(?:;|$)"
+)
+_SQL_MD5_RE = re.compile(r"(?i)MD5\s*\(\s*['\"]([^'\"]{2,128})['\"]\s*\)")
+_ENV_CRED_RE = re.compile(
+    r"(?im)^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.\-]*(?:password|passwd|pwd|secret|token|api_key|db_pass|auth_token|access_key)[A-Za-z0-9_.\-]*)\s*[:=]\s*[\"']?([^\s\"';,#]{2,128})[\"']?"
+)
+_URL_CRED_RE = re.compile(
+    r"\b([a-zA-Z][a-zA-Z0-9+.\-]{1,15})://([A-Za-z0-9._\-]{1,64}):([^\s/@\"']{2,128})@([A-Za-z0-9._\-:\[\]]{1,128})"
+)
+_SSH_KEY_RE = re.compile(
+    r"(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{16,8192}?-----END [A-Z0-9 ]*PRIVATE KEY-----)"
+)
+_BASH_SSH_SCP_RE = re.compile(
+    r"(?im)\b(ssh|scp)\b[^\n;]*?\b([A-Za-z0-9._\-]{1,48})@([A-Za-z0-9._\-]{1,120})(?::([^\s\"';]+))?"
+)
+_LOOT_FILE_RE = re.compile(
+    r"(?<![A-Za-z0-9_.\-])((?:/[A-Za-z0-9_.\-]+)+|[A-Za-z0-9_.\-]{1,64})\.(zip|xlsx|docx|tar\.gz|tgz|sql|bak)\b",
+    re.IGNORECASE,
+)
+
+
+class EvidenceRecord(BaseModel):
+    """Structured evidence record with generation lifecycle metadata."""
+
+    evidence_ref: str
+    observed_gen: int = 1
+    validity_scope: EvidenceValidityScope = "current_gen"
+    verified_gen: int | None = None
+    challenge_id: str = ""
+    source_tool: str = ""
+    summary: str = ""
+
+
+class HostRoleRecord(BaseModel):
+    """Structured host/role binding with generation tracking."""
+
+    role: str
+    endpoint: str = ""
+    gen: int = 1
+    services: list[str] = Field(default_factory=list)
+    stale: bool = False
+    notes: str = ""
+
+
+class CredentialRecord(BaseModel):
+    """Metadata-only credential record referencing an opaque cred:// vault entry."""
+
+    cred_id: str
+    kind: str = "password"
+    principal: str = ""
+    secret_ref: str = ""
+    source_evidence: str = ""
+    scope_state: CredentialScopeState = "untested"
+    observed_gen: int = 1
+    validity_scope: EvidenceValidityScope = "cross_gen_static"
+    priority_role: bool = False
+    notes: str = ""
+
+    @property
+    def cred_ref(self) -> str:
+        return self.secret_ref if self.secret_ref.startswith("cred://") else f"cred://{self.cred_id}"
+
+
+class CapabilityRecord(BaseModel):
+    """Verified or observed access capability gained on a target role."""
+
+    cap_id: str
+    role: str
+    access_level: str
+    replay_ref: str = ""
+    verified: bool = False
+    consumed: bool = False
+    observed_gen: int = 1
+    verified_gen: int = 0
+    evidence_ref: str = ""
+
+
+class PivotEdgeRecord(BaseModel):
+    """Structured lateral-movement edge between host roles (closes G-04)."""
+
+    edge_id: str
+    from_role: str
+    to_role: str
+    service: str
+    cred_id: str = ""
+    status: PivotEdgeStatus = "untested"
+    oracle: str = ""
+    last_error: str = ""
+    priority: int = 5
+    observed_gen: int = 1
+    verified_gen: int = 0
+
+
+class FlagSlotRecord(BaseModel):
+    """Provenance-keyed flag slot preventing duplicate submission of the same logical flag."""
+
+    slot_key: str
+    flag_index: int | None = None
+    origin_role: str = ""
+    origin_artifact: str = ""
+    stable_locator: str = ""
+    accepted: bool = False
+    evidence_ref: str = ""
+    observed_gen: int = 1
+    accepted_gen: int = 0
+    last_candidate_sha8: str = ""
 
 _STATUS_PRIORITY: dict[TargetStatus, int] = {
     "dead": 0,
@@ -186,6 +303,12 @@ class Blackboard(BaseModel):
     unlocked_hints: list[str] = Field(default_factory=list)
     last_progress_step: int = 0
     instance_generation: int = 0
+    evidence_registry: dict[str, EvidenceRecord] = Field(default_factory=dict)
+    credentials: dict[str, CredentialRecord] = Field(default_factory=dict)
+    capabilities: dict[str, CapabilityRecord] = Field(default_factory=dict)
+    pivot_edge_records: dict[str, PivotEdgeRecord] = Field(default_factory=dict)
+    flag_slots: dict[str, FlagSlotRecord] = Field(default_factory=dict)
+    candidate_provenance: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
     @property
     def effective_total_flags(self) -> int:
@@ -215,6 +338,66 @@ class Blackboard(BaseModel):
     def disputed_only(self) -> list[FactEntry]:
         return [f for f in self.verified_facts if f.state == "disputed"]
 
+    def register_evidence(
+        self,
+        evidence_ref: str,
+        *,
+        observed_gen: int | None = None,
+        validity_scope: EvidenceValidityScope = "current_gen",
+        verified_gen: int | None = None,
+        source_tool: str = "",
+        summary: str = "",
+    ) -> EvidenceRecord:
+        """Register or update a structured evidence record in the generation-aware registry."""
+        ref = str(evidence_ref or "").strip()
+        eff_gen = (
+            max(1, int(observed_gen))
+            if (observed_gen is not None and int(observed_gen) > 0)
+            else max(1, int(self.instance_generation or 1))
+        )
+        eff_ver_gen = int(verified_gen) if (verified_gen is not None and int(verified_gen) > 0) else None
+        rec = EvidenceRecord(
+            evidence_ref=ref,
+            observed_gen=eff_gen,
+            validity_scope=validity_scope,
+            verified_gen=eff_ver_gen,
+            challenge_id=self.challenge_id,
+            source_tool=str(source_tool or "").strip()[:64],
+            summary=str(summary or "").strip()[:240],
+        )
+        if ref:
+            self.evidence_registry[ref] = rec
+        return rec
+
+    def validate_evidence_ref_for_gen(
+        self,
+        evidence_ref: str,
+        *,
+        current_gen: int | None = None,
+        require_registered: bool = False,
+    ) -> tuple[bool, str]:
+        """Validate evidence reference lifecycle against current generation."""
+        ref = str(evidence_ref or "").strip()
+        if not ref:
+            return False, "empty_evidence_ref"
+        eff_gen = (
+            int(current_gen)
+            if (current_gen is not None and int(current_gen) > 0)
+            else max(1, int(self.instance_generation or 1))
+        )
+        rec = self.evidence_registry.get(ref)
+        if rec is None:
+            if require_registered:
+                return False, "unregistered_evidence_ref"
+            return True, "unregistered_allowed"
+        if rec.validity_scope == "cross_gen_static":
+            if rec.verified_gen == eff_gen:
+                return True, "ok"
+            return True, "cross_gen_static"
+        if int(rec.observed_gen) != eff_gen:
+            return False, f"stale_evidence_gen:{rec.observed_gen}!={eff_gen}"
+        return True, "ok"
+
     def add_fact(
         self,
         statement: str,
@@ -224,6 +407,8 @@ class Blackboard(BaseModel):
         step: int = 0,
         confidence: float = 1.0,
         state: ClaimState | None = None,
+        validate_evidence_registry: bool = False,
+        current_gen: int | None = None,
     ) -> bool:
         """Add or upgrade a Claim. Merges evidence_refs and promotes candidate -> verified."""
         normalized = statement.strip()
@@ -231,8 +416,23 @@ class Blackboard(BaseModel):
             return False
 
         clean_refs = [str(r).strip() for r in (evidence_refs or []) if str(r).strip()]
-        if state is not None:
-            target_state: ClaimState = state
+        if validate_evidence_registry:
+            has_valid_ref = any(
+                self.validate_evidence_ref_for_gen(
+                    r,
+                    current_gen=current_gen,
+                    require_registered=True,
+                )[0]
+                for r in clean_refs
+            )
+            if not has_valid_ref:
+                target_state: ClaimState = "candidate"
+            elif state is not None:
+                target_state = state
+            else:
+                target_state = "verified"
+        elif state is not None:
+            target_state = state
         elif clean_refs:
             target_state = "verified"
         else:
@@ -258,7 +458,10 @@ class Blackboard(BaseModel):
             if target_state == "disputed":
                 existing.state = "disputed"
                 upgraded = True
-            elif existing.state == "candidate" and (target_state == "verified" or bool(clean_refs)):
+            elif existing.state == "candidate" and (
+                target_state == "verified"
+                or (not validate_evidence_registry and bool(clean_refs))
+            ):
                 existing.state = "verified"
                 existing.confidence = max(existing.confidence, confidence)
                 existing.source_step = max(existing.source_step, step)
@@ -623,15 +826,104 @@ class Blackboard(BaseModel):
         *,
         step: int = 0,
         evidence_ref: str = "",
-    ) -> dict[str, int]:
-        """Deterministically extract routes, open ports/services, and file paths into TSG structures."""
+        current_gen: int | None = None,
+        broker: Any = None,
+        origin_role: str = "entry",
+        origin_artifact: str = "",
+    ) -> dict[str, Any]:
+        """Deterministically extract routes, ports, files, credentials, history targets, and pivot edges."""
         text = str(output_text or "")
         if not text:
-            return {"assets_added": 0, "surfaces_added": 0, "unexplored_added": 0}
+            return {
+                "assets_added": 0,
+                "surfaces_added": 0,
+                "unexplored_added": 0,
+                "creds_added": 0,
+                "pivot_edges_added": 0,
+                "loot_files_added": 0,
+                "history_targets_added": 0,
+            }
+        eff_gen = (
+            max(1, int(current_gen))
+            if (current_gen is not None and int(current_gen) > 0)
+            else max(1, int(self.instance_generation or 1))
+        )
         ev_ref = str(evidence_ref or f"tool:{tool_name}:s{step}").strip()
+        self.register_evidence(
+            ev_ref,
+            observed_gen=eff_gen,
+            validity_scope="current_gen",
+            source_tool=tool_name,
+            summary=f"ingested from {tool_name} ({len(text)} chars)",
+        )
+
         assets_added = 0
         surfaces_added = 0
         unexplored_added = 0
+        creds_added = 0
+        pivot_edges_added = 0
+        loot_files_added = 0
+        history_targets_added = 0
+        discovered_services: list[str] = []
+        new_cred_ids: list[tuple[str, bool, str]] = []  # (cred_id, is_priority_or_source, default_svc)
+
+        def _register_extracted_cred(
+            *,
+            principal: str,
+            secret_value: str,
+            kind: str,
+            service: str = "",
+            notes: str = "",
+        ) -> None:
+            nonlocal creds_added
+            sec = str(secret_value or "").strip()
+            if len(sec) < 2:
+                return
+            clean_user = str(principal or "").strip()[:120]
+            clean_kind = str(kind or "password").strip().lower()[:48]
+            prev_cred_keys = set(self.credentials.keys())
+            cred_ref = ""
+            if broker is not None and hasattr(broker, "register_cred"):
+                try:
+                    res_ref = broker.register_cred(
+                        self.challenge_id,
+                        username=clean_user,
+                        secret_value=sec,
+                        kind=clean_kind,
+                        service=service,
+                        host_role=origin_role,
+                        source_evidence=ev_ref,
+                        validity_scope="cross_gen_static",
+                        observed_gen=eff_gen,
+                    )
+                    if isinstance(res_ref, str) and res_ref.startswith("cred://"):
+                        cred_ref = res_ref
+                except Exception:
+                    cred_ref = ""
+            if not cred_ref:
+                cid_hash = hashlib.sha256(
+                    f"{self.challenge_id}|{clean_kind}|{clean_user}|{sec}".encode("utf-8")
+                ).hexdigest()[:10]
+                cred_id = f"cred_{cid_hash}"
+                cred_ref = f"cred://{cred_id}"
+            else:
+                cred_id = cred_ref[len("cred://"):]
+            existed = cred_id in prev_cred_keys
+            rec = self.add_credential_record(
+                cred_id=cred_id,
+                kind=clean_kind,
+                principal=clean_user,
+                secret_ref=cred_ref,
+                source_evidence=ev_ref,
+                scope_state="untested",
+                observed_gen=eff_gen,
+                validity_scope="cross_gen_static",
+                notes=notes[:180],
+            )
+            if not existed:
+                creds_added += 1
+            is_high = bool(rec.priority_role or clean_kind in ("password", "md5_plaintext", "ssh_key", "token", "api_key"))
+            new_cred_ids.append((rec.cred_id, is_high, service or "ssh"))
 
         # 1. HTTP routes (method + path or standalone /api/ /admin/ /v1/ paths)
         static_exts = (".png", ".jpg", ".jpeg", ".gif", ".css", ".svg", ".ico", ".woff", ".woff2")
@@ -643,7 +935,7 @@ class Blackboard(BaseModel):
         for route in dict.fromkeys(route_matches):
             if route.lower().endswith(static_exts):
                 continue
-            if self.add_asset("http_route", route, gen=self.instance_generation, evidence_ref=ev_ref):
+            if self.add_asset("http_route", route, role=origin_role, gen=eff_gen, evidence_ref=ev_ref):
                 assets_added += 1
             nid = f"route:{route}"
             if nid not in self.attack_surface:
@@ -656,7 +948,8 @@ class Blackboard(BaseModel):
         for m in re.finditer(r"\b(\d{1,5})/(tcp|udp)\s+open\s+([A-Za-z0-9_.\-/]+)", text, re.IGNORECASE):
             port_s, proto, svc = m.group(1), m.group(2).lower(), m.group(3).lower()
             val = f"{port_s}/{proto}:{svc}"
-            if self.add_asset("port_service", val, gen=self.instance_generation, evidence_ref=ev_ref):
+            discovered_services.append(svc)
+            if self.add_asset("port_service", val, role=origin_role, gen=eff_gen, evidence_ref=ev_ref):
                 assets_added += 1
             nid = f"port:{port_s}/{proto}"
             if nid not in self.attack_surface:
@@ -672,15 +965,148 @@ class Blackboard(BaseModel):
         for m in re.finditer(r"\b([A-Za-z0-9_.\-]{1,40}\.(?:py|php|java|go|js|conf|env|sqlite|db|yaml|yml|json))\b", text):
             file_matches.append(m.group(1))
         for fpath in dict.fromkeys(file_matches):
-            if self.add_asset("file_path", fpath, gen=self.instance_generation, evidence_ref=ev_ref):
+            if self.add_asset("file_path", fpath, role=origin_role, gen=eff_gen, evidence_ref=ev_ref):
                 assets_added += 1
             if self.add_unexplored_surface(fpath):
                 unexplored_added += 1
+
+        # 4. SQL INSERT INTO ... VALUES (...) & MD5('<plaintext>')
+        for ins_m in _SQL_INSERT_RE.finditer(text):
+            tbl = ins_m.group(1)
+            vals_chunk = ins_m.group(2)
+            for md5_m in _SQL_MD5_RE.finditer(vals_chunk):
+                plain_pw = md5_m.group(1)
+                prefix = vals_chunk[max(0, md5_m.start() - 120):md5_m.start()]
+                user_candidates = re.findall(r"['\"]([A-Za-z0-9._\-]{2,48})['\"]", prefix)
+                principal = user_candidates[-1] if user_candidates else ""
+                _register_extracted_cred(
+                    principal=principal,
+                    secret_value=plain_pw,
+                    kind="md5_plaintext",
+                    service="ssh",
+                    notes=f"sql:{tbl}",
+                )
+        # Standalone MD5('<plaintext>') outside INSERT
+        for md5_m in _SQL_MD5_RE.finditer(text):
+            plain_pw = md5_m.group(1)
+            prefix = text[max(0, md5_m.start() - 80):md5_m.start()]
+            user_candidates = re.findall(r"['\"]([A-Za-z0-9._\-]{2,48})['\"]", prefix)
+            principal = user_candidates[-1] if user_candidates else ""
+            _register_extracted_cred(
+                principal=principal,
+                secret_value=plain_pw,
+                kind="md5_plaintext",
+                service="ssh",
+                notes="md5_literal",
+            )
+
+        # 5. .env / config / JSON / YAML credential lines
+        for m in _ENV_CRED_RE.finditer(text):
+            key_name, val = m.group(1), m.group(2)
+            key_low = key_name.lower()
+            if val.lower() in ("none", "null", "true", "false", "changeme", "xxx", "redacted", "[redacted]"):
+                continue
+            if "api_key" in key_low:
+                kind = "api_key"
+            elif "token" in key_low:
+                kind = "token"
+            elif "db" in key_low:
+                kind = "db"
+            else:
+                kind = "password"
+            _register_extracted_cred(
+                principal=key_name,
+                secret_value=val,
+                kind=kind,
+                service="db" if kind == "db" else "api" if kind in ("token", "api_key") else "http",
+                notes=f"config:{origin_artifact or tool_name}",
+            )
+
+        # 6. URL credentials scheme://user:pass@host
+        for m in _URL_CRED_RE.finditer(text):
+            scheme, user, pw, host = m.group(1).lower(), m.group(2), m.group(3), m.group(4)
+            _register_extracted_cred(
+                principal=user,
+                secret_value=pw,
+                kind="db" if scheme in ("mysql", "postgres", "postgresql", "redis", "mongodb") else "password",
+                service=scheme,
+                notes=f"url:{scheme}://{host}",
+            )
+
+        # 7. SSH private key blocks
+        for m in _SSH_KEY_RE.finditer(text):
+            key_block = m.group(1)
+            _register_extracted_cred(
+                principal="ssh_key",
+                secret_value=key_block,
+                kind="ssh_key",
+                service="ssh",
+                notes=f"key_block:{origin_artifact or tool_name}",
+            )
+
+        # 8. .bash_history ssh / scp targets
+        history_targets: list[tuple[str, str, str]] = []
+        for m in _BASH_SSH_SCP_RE.finditer(text):
+            cmd, user, host, remote_path = m.group(1).lower(), m.group(2), m.group(3), m.group(4) or ""
+            tgt = f"{user}@{host}" + (f":{remote_path}" if remote_path else "")
+            if self.add_asset("history_target", f"{cmd}:{tgt}", role=origin_role, gen=eff_gen, evidence_ref=ev_ref):
+                history_targets_added += 1
+                assets_added += 1
+            history_targets.append((user, host, cmd))
+            if self.add_unexplored_surface(f"{cmd}:{user}@{host}"):
+                unexplored_added += 1
+
+        # 9. Attachment / archive loot paths
+        for m in _LOOT_FILE_RE.finditer(text):
+            loot_path = f"{m.group(1)}.{m.group(2)}"
+            if self.add_asset("loot_file", loot_path, role=origin_role, gen=eff_gen, evidence_ref=ev_ref):
+                loot_files_added += 1
+                assets_added += 1
+            if self.add_unexplored_surface(loot_path):
+                unexplored_added += 1
+
+        # 10. Auto-derive Credential x Service PivotEdgeRecords
+        target_svcs = list(dict.fromkeys(discovered_services)) or ["ssh"]
+        for cred_id, is_high, default_svc in new_cred_ids:
+            prio = 1 if is_high else 3
+            edge_svcs = list(dict.fromkeys([default_svc, *target_svcs]))[:3]
+            if history_targets:
+                for _u, host, cmd in history_targets[:3]:
+                    prev_count = len(self.pivot_edge_records)
+                    self.add_pivot_edge(
+                        origin_role,
+                        host,
+                        cmd if cmd in ("ssh", "scp") else "ssh",
+                        cred_id=f"cred://{cred_id}",
+                        status="untested",
+                        priority=prio,
+                        observed_gen=eff_gen,
+                    )
+                    if len(self.pivot_edge_records) > prev_count:
+                        pivot_edges_added += 1
+            else:
+                for svc in edge_svcs:
+                    prev_count = len(self.pivot_edge_records)
+                    self.add_pivot_edge(
+                        origin_role,
+                        "internal",
+                        svc,
+                        cred_id=f"cred://{cred_id}",
+                        status="untested",
+                        priority=prio,
+                        observed_gen=eff_gen,
+                    )
+                    if len(self.pivot_edge_records) > prev_count:
+                        pivot_edges_added += 1
 
         return {
             "assets_added": assets_added,
             "surfaces_added": surfaces_added,
             "unexplored_added": unexplored_added,
+            "creds_added": creds_added,
+            "pivot_edges_added": pivot_edges_added,
+            "loot_files_added": loot_files_added,
+            "history_targets_added": history_targets_added,
         }
 
     def to_tsg_projection(self, max_tokens: int = 3800) -> str:
@@ -690,16 +1116,73 @@ class Blackboard(BaseModel):
 
         header = f"### TSG ({self.challenge_id} | {self.category} | gen={self.instance_generation})"
 
-        # Priority-locked sections: flags, deadends, unexplored surfaces
-        flags_lines: list[str] = []
-        if self.discovered_flags or self.effective_correct_flags > 0 or self.effective_total_flags > 1:
-            flags_lines.append(
-                f"Flags: {self.effective_correct_flags}/{self.effective_total_flags} "
+        # Priority-locked 1: FlagSlots (accepted + missing count)
+        flag_slots_lines: list[str] = []
+        if (
+            self.flag_slots
+            or self.discovered_flags
+            or self.effective_correct_flags > 0
+            or self.effective_total_flags > 1
+        ):
+            flag_slots_lines.append(
+                f"**FlagSlots**: {self.effective_correct_flags}/{self.effective_total_flags} "
                 f"(remaining={self.remaining_flags})"
             )
+            for slot in list(self.flag_slots.values())[:10]:
+                st = "accepted" if slot.accepted else "pending"
+                idx_s = f"#{slot.flag_index}" if slot.flag_index is not None else "#?"
+                flag_slots_lines.append(
+                    f"- [{idx_s} {st}] role={slot.origin_role} artifact={slot.origin_artifact} loc={slot.stable_locator}"
+                )
             for fl in self.discovered_flags:
-                flags_lines.append(f"- `{fl}`")
-        flags_block = "\n".join(flags_lines)
+                flag_slots_lines.append(f"- `{fl}`")
+        flags_block = "\n".join(flag_slots_lines)
+
+        missing_slots_block = ""
+        if self.remaining_flags > 0:
+            missing_slots_block = f"**Missing Flag Slots**: {self.remaining_flags}"
+
+        # Priority-locked 2: Capabilities (Unconsumed first)
+        caps_block = ""
+        if self.capabilities:
+            sorted_caps = sorted(
+                self.capabilities.values(),
+                key=lambda c: (1 if c.consumed else 0, 0 if c.verified else 1, c.cap_id),
+            )
+            c_lines = ["**Capabilities (Unconsumed)**"]
+            for cap in sorted_caps[:8]:
+                st = "consumed" if cap.consumed else ("verified" if cap.verified else "unverified")
+                c_lines.append(
+                    f"- [{cap.cap_id}] role={cap.role} level={cap.access_level} ({st}, gen={cap.verified_gen or cap.observed_gen})"
+                )
+            caps_block = "\n".join(c_lines)
+
+        # Priority-locked 3: PivotEdges & Creds (never plaintext secrets!)
+        def _render_pivots_and_creds(edge_limit: int = 8, cred_limit: int = 8) -> str:
+            lines: list[str] = []
+            if self.pivot_edge_records and edge_limit > 0:
+                sorted_edges = sorted(
+                    self.pivot_edge_records.values(),
+                    key=lambda e: (0 if e.status == "untested" else 1, int(e.priority), e.edge_id),
+                )
+                for e in sorted_edges[:edge_limit]:
+                    cref = e.cred_id if (not e.cred_id or e.cred_id.startswith("cred://")) else f"cred://{e.cred_id}"
+                    lines.append(
+                        f"- edge[{e.status},p={e.priority}] {e.from_role}->{e.to_role} ({e.service}) {cref}".rstrip()
+                    )
+            if self.credentials and cred_limit > 0:
+                sorted_creds = sorted(
+                    self.credentials.values(),
+                    key=lambda c: (0 if c.scope_state == "untested" else 1, 0 if c.priority_role else 1, c.cred_id),
+                )
+                for c in sorted_creds[:cred_limit]:
+                    prio_tag = ",priority" if c.priority_role else ""
+                    lines.append(
+                        f"- {c.cred_ref} kind={c.kind} principal={c.principal or '?'} state={c.scope_state}{prio_tag}"
+                    )
+            if not lines:
+                return ""
+            return "**PivotEdges & Creds**\n" + "\n".join(lines)
 
         def _render_deadends(limit: int = 12, field_cap: int = 90) -> str:
             if not self.ruled_out or limit <= 0:
@@ -756,18 +1239,21 @@ class Blackboard(BaseModel):
             return "\n".join(b for b in blocks if b)
 
         ladders = [
-            (20, 15, 12, 12, 20, 90, 120),
-            (12, 10, 8, 8, 15, 70, 90),
-            (8, 6, 5, 6, 10, 55, 70),
-            (4, 4, 3, 4, 8, 40, 50),
-            (2, 2, 2, 2, 5, 32, 40),
-            (0, 1, 0, 2, 4, 24, 32),
+            (20, 15, 12, 12, 20, 8, 8, 90, 120),
+            (12, 10, 8, 8, 15, 6, 6, 70, 90),
+            (8, 6, 5, 6, 10, 5, 5, 55, 70),
+            (4, 4, 3, 4, 8, 4, 4, 40, 50),
+            (2, 2, 2, 2, 5, 2, 2, 32, 40),
+            (0, 1, 0, 2, 4, 2, 2, 24, 32),
         ]
-        for a_lim, f_lim, v_lim, d_lim, u_lim, d_cap, f_cap in ladders:
+        for a_lim, f_lim, v_lim, d_lim, u_lim, pe_lim, cr_lim, d_cap, f_cap in ladders:
             rendered = _join(
                 [
                     header,
                     flags_block,
+                    caps_block,
+                    _render_pivots_and_creds(pe_lim, cr_lim),
+                    missing_slots_block,
                     _render_assets(a_lim),
                     _render_facts(f_lim, f_cap),
                     _render_vulns(v_lim),
@@ -778,8 +1264,8 @@ class Blackboard(BaseModel):
             if len(rendered) <= max_chars:
                 return rendered
 
-        # Hard cap guard preserving header + flags + truncated deadends/unexplored
-        minimal = _join([header, flags_block, _render_deadends(1, 24), _render_unexplored(3)])
+        # Hard cap guard preserving header + flags + caps + missing + truncated deadends/unexplored
+        minimal = _join([header, flags_block, caps_block, missing_slots_block, _render_deadends(1, 24), _render_unexplored(3)])
         if len(minimal) <= max_chars:
             return minimal
         return minimal[:max_chars]
@@ -991,57 +1477,364 @@ class Blackboard(BaseModel):
             self.found_credentials = self.found_credentials[-30:]
         return True
 
-    def add_pivot_edge(
+    def add_credential_record(
         self,
         *,
+        cred_id: str = "",
+        kind: str = "password",
+        principal: str = "",
+        secret_ref: str = "",
+        source_evidence: str = "",
+        scope_state: CredentialScopeState = "untested",
+        observed_gen: int | None = None,
+        validity_scope: EvidenceValidityScope = "cross_gen_static",
+        notes: str = "",
+    ) -> CredentialRecord:
+        """Register metadata-only CredentialRecord (never plaintext) and dual-sync found_credentials."""
+        clean_kind = str(kind or "password").strip().lower()[:48] or "password"
+        clean_principal = str(principal or "").strip()[:120]
+        clean_ref = str(secret_ref or "").strip()[:120]
+        eff_gen = (
+            max(1, int(observed_gen))
+            if (observed_gen is not None and int(observed_gen) > 0)
+            else max(1, int(self.instance_generation or 1))
+        )
+        if not cred_id:
+            if clean_ref.startswith("cred://"):
+                cred_id = clean_ref[len("cred://"):].strip()
+            else:
+                digest_src = f"{self.challenge_id}|{clean_kind}|{clean_principal}|{clean_ref}|{source_evidence}"
+                cred_id = f"cred_{hashlib.sha256(digest_src.encode('utf-8')).hexdigest()[:10]}"
+        cred_id = str(cred_id).strip()[:64]
+        safe_ref = clean_ref if clean_ref.startswith("cred://") else f"cred://{cred_id}"
+        is_priority = bool(_PRIORITY_ROLE_RE.search(f"{clean_principal} {notes}"))
+        rec = CredentialRecord(
+            cred_id=cred_id,
+            kind=clean_kind,
+            principal=clean_principal,
+            secret_ref=safe_ref,
+            source_evidence=str(source_evidence or "").strip()[:160],
+            scope_state=scope_state,
+            observed_gen=eff_gen,
+            validity_scope=validity_scope,
+            priority_role=is_priority,
+            notes=str(notes or "").strip()[:200],
+        )
+        existing = self.credentials.get(cred_id)
+        if existing is not None:
+            if existing.priority_role and not rec.priority_role:
+                rec.priority_role = True
+            if existing.scope_state == "active" and rec.scope_state == "untested":
+                rec.scope_state = "active"
+            if not rec.principal and existing.principal:
+                rec.principal = existing.principal
+            if not rec.source_evidence and existing.source_evidence:
+                rec.source_evidence = existing.source_evidence
+        self.credentials[cred_id] = rec
+        self.record_credential(
+            kind=rec.kind,
+            principal=rec.principal,
+            secret_ref=rec.secret_ref,
+            notes=rec.notes or (f"ev={rec.source_evidence}" if rec.source_evidence else ""),
+        )
+        return rec
+
+    def add_capability(
+        self,
+        *,
+        role: str,
+        access_level: str,
+        replay_ref: str = "",
+        verified: bool = True,
+        consumed: bool = False,
+        observed_gen: int | None = None,
+        verified_gen: int | None = None,
+        evidence_ref: str = "",
+        cap_id: str = "",
+    ) -> CapabilityRecord:
+        """Record an observed or verified access capability on a target role."""
+        clean_role = str(role or "").strip().lower()[:64] or "entry"
+        clean_level = str(access_level or "").strip()[:64] or "unknown"
+        eff_gen = (
+            max(1, int(observed_gen))
+            if (observed_gen is not None and int(observed_gen) > 0)
+            else max(1, int(self.instance_generation or 1))
+        )
+        eff_ver_gen = (
+            int(verified_gen)
+            if verified_gen is not None
+            else (eff_gen if verified else 0)
+        )
+        cid = str(cap_id or "").strip()[:64]
+        if not cid:
+            digest_src = f"{self.challenge_id}|{clean_role}|{clean_level}|{replay_ref}"
+            cid = f"cap_{hashlib.sha256(digest_src.encode('utf-8')).hexdigest()[:10]}"
+        rec = CapabilityRecord(
+            cap_id=cid,
+            role=clean_role,
+            access_level=clean_level,
+            replay_ref=str(replay_ref or "").strip()[:160],
+            verified=bool(verified),
+            consumed=bool(consumed),
+            observed_gen=eff_gen,
+            verified_gen=eff_ver_gen,
+            evidence_ref=str(evidence_ref or "").strip()[:160],
+        )
+        self.capabilities[cid] = rec
+        return rec
+
+    def mark_capability_consumed(self, cap_id: str) -> bool:
+        """Mark a tracked capability as consumed."""
+        rec = self.capabilities.get(str(cap_id or "").strip())
+        if rec is None or rec.consumed:
+            return False
+        rec.consumed = True
+        return True
+
+    def has_untested_source_creds(self) -> bool:
+        """Return True iff untested source credentials or high-priority untested pivot edges remain."""
+        for cred in self.credentials.values():
+            if cred.scope_state == "untested" and cred.kind in _SOURCE_CRED_KINDS:
+                return True
+        for edge in self.pivot_edge_records.values():
+            if edge.status == "untested" and int(edge.priority) <= 2:
+                return True
+        return False
+
+    @staticmethod
+    def make_flag_slot_key(
+        origin_role: str,
+        origin_artifact: str,
+        stable_locator: str,
+    ) -> str:
+        """Build normalized provenance key iff at least origin_artifact or stable_locator is known."""
+        r = str(origin_role or "").strip().lower()
+        a = str(origin_artifact or "").strip().lower()
+        loc = str(stable_locator or "").strip().lower()
+        if not a and not loc:
+            return ""
+        return f"{r}|{a}|{loc}"
+
+    def register_flag_candidate_provenance(
+        self,
+        candidate: str,
+        *,
+        origin_role: str = "",
+        origin_artifact: str = "",
+        stable_locator: str = "",
+        evidence_ref: str = "",
+        observed_gen: int | None = None,
+    ) -> str | None:
+        """Record candidate provenance and ensure a non-accepted FlagSlotRecord exists if keyed."""
+        cand = str(candidate or "").strip()
+        if not cand:
+            return None
+        eff_gen = (
+            max(1, int(observed_gen))
+            if (observed_gen is not None and int(observed_gen) > 0)
+            else max(1, int(self.instance_generation or 1))
+        )
+        slot_key = self.make_flag_slot_key(origin_role, origin_artifact, stable_locator)
+        self.candidate_provenance[cand] = {
+            "origin_role": str(origin_role or "").strip()[:64],
+            "origin_artifact": str(origin_artifact or "").strip()[:160],
+            "stable_locator": str(stable_locator or "").strip()[:160],
+            "evidence_ref": str(evidence_ref or "").strip()[:160],
+            "observed_gen": eff_gen,
+            "slot_key": slot_key,
+        }
+        if slot_key and slot_key not in self.flag_slots:
+            self.flag_slots[slot_key] = FlagSlotRecord(
+                slot_key=slot_key,
+                origin_role=str(origin_role or "").strip()[:64],
+                origin_artifact=str(origin_artifact or "").strip()[:160],
+                stable_locator=str(stable_locator or "").strip()[:160],
+                accepted=False,
+                evidence_ref=str(evidence_ref or "").strip()[:160],
+                observed_gen=eff_gen,
+            )
+        return slot_key or None
+
+    def is_flag_slot_already_accepted(
+        self,
+        candidate: str,
+        *,
+        origin_role: str = "",
+        origin_artifact: str = "",
+        stable_locator: str = "",
+    ) -> tuple[bool, FlagSlotRecord | None]:
+        """Return (True, slot) only when provenance resolves to an already-accepted FlagSlotRecord."""
+        cand = str(candidate or "").strip()
+        prov = self.candidate_provenance.get(cand) if cand else None
+        r = str(origin_role or (prov.get("origin_role", "") if isinstance(prov, dict) else "")).strip()
+        a = str(origin_artifact or (prov.get("origin_artifact", "") if isinstance(prov, dict) else "")).strip()
+        loc = str(stable_locator or (prov.get("stable_locator", "") if isinstance(prov, dict) else "")).strip()
+        slot_key = self.make_flag_slot_key(r, a, loc)
+        if not slot_key:
+            return False, None
+        slot = self.flag_slots.get(slot_key)
+        if slot is not None and slot.accepted:
+            return True, slot
+        return False, slot
+
+    def bind_accepted_flag_slot(
+        self,
+        candidate: str,
+        *,
+        flag_index: int | None = None,
+        evidence_ref: str = "",
+        origin_role: str = "",
+        origin_artifact: str = "",
+        stable_locator: str = "",
+        accepted_gen: int | None = None,
+    ) -> FlagSlotRecord | None:
+        """Bind an accepted flag to its provenance-keyed FlagSlotRecord."""
+        cand = str(candidate or "").strip()
+        prov = self.candidate_provenance.get(cand) if cand else None
+        r = str(origin_role or (prov.get("origin_role", "") if isinstance(prov, dict) else "")).strip()[:64]
+        a = str(origin_artifact or (prov.get("origin_artifact", "") if isinstance(prov, dict) else "")).strip()[:160]
+        loc = str(stable_locator or (prov.get("stable_locator", "") if isinstance(prov, dict) else "")).strip()[:160]
+        ev = str(evidence_ref or (prov.get("evidence_ref", "") if isinstance(prov, dict) else "")).strip()[:160]
+        slot_key = self.make_flag_slot_key(r, a, loc)
+        if not slot_key:
+            return None
+        eff_gen = (
+            max(1, int(accepted_gen))
+            if (accepted_gen is not None and int(accepted_gen) > 0)
+            else max(1, int(self.instance_generation or 1))
+        )
+        sha8 = hashlib.sha256(cand.encode("utf-8")).hexdigest()[:8] if cand else ""
+        existing = self.flag_slots.get(slot_key)
+        if existing is None:
+            rec = FlagSlotRecord(
+                slot_key=slot_key,
+                flag_index=int(flag_index) if flag_index is not None else None,
+                origin_role=r,
+                origin_artifact=a,
+                stable_locator=loc,
+                accepted=True,
+                evidence_ref=ev,
+                observed_gen=eff_gen,
+                accepted_gen=eff_gen,
+                last_candidate_sha8=sha8,
+            )
+            self.flag_slots[slot_key] = rec
+            return rec
+        existing.accepted = True
+        if flag_index is not None:
+            existing.flag_index = int(flag_index)
+        if ev:
+            existing.evidence_ref = ev
+        existing.accepted_gen = eff_gen
+        if sha8:
+            existing.last_candidate_sha8 = sha8
+        return existing
+
+    def add_pivot_edge(
+        self,
         from_role: str,
         to_role: str,
         service: str,
+        *,
+        cred_id: str = "",
+        status: PivotEdgeStatus = "untested",
+        oracle: str = "",
+        last_error: str = "",
+        priority: int = 5,
+        observed_gen: int | None = None,
+        verified_gen: int = 0,
         auth_ref: str = "",
         gen: int | None = None,
         verified: bool = False,
-    ) -> bool:
-        """Add or update a directed pivot edge deduped by (from_role, to_role, service)."""
+    ) -> PivotEdgeRecord:
+        """Add or update a structured PivotEdgeRecord and dual-sync legacy self.pivot_edges (closes G-04)."""
         src = str(from_role or "").strip()[:64]
         dst = str(to_role or "").strip()[:64]
         svc = str(service or "").strip()[:64]
-        if not src or not dst or not svc:
-            return False
-        auth = str(auth_ref or "").strip()[:120]
-        eff_gen = int(self.instance_generation if gen is None else gen)
-        is_verified = bool(verified)
-
-        for edge in self.pivot_edges:
-            if (
-                str(edge.get("from_role", "")).strip() == src
-                and str(edge.get("to_role", "")).strip() == dst
-                and str(edge.get("service", "")).strip() == svc
-            ):
-                changed = False
-                if is_verified and not bool(edge.get("verified", False)):
-                    edge["verified"] = True
-                    changed = True
-                if auth and str(edge.get("auth_ref", "")).strip() != auth:
-                    edge["auth_ref"] = auth
-                    changed = True
-                if eff_gen > int(edge.get("gen", 0) or 0):
-                    edge["gen"] = eff_gen
-                    changed = True
-                return changed
-
-        self.pivot_edges.append(
-            {
-                "from_role": src,
-                "to_role": dst,
-                "service": svc,
-                "auth_ref": auth,
-                "gen": eff_gen,
-                "verified": is_verified,
-            }
+        eff_cred = str(cred_id or auth_ref or "").strip()[:120]
+        eff_obs_gen = (
+            max(1, int(observed_gen))
+            if (observed_gen is not None and int(observed_gen) > 0)
+            else (
+                max(1, int(gen))
+                if (gen is not None and int(gen) > 0)
+                else max(1, int(self.instance_generation or 1))
+            )
         )
-        if len(self.pivot_edges) > 40:
-            self.pivot_edges = self.pivot_edges[-40:]
-        return True
+        eff_status: PivotEdgeStatus = "verified" if (verified or status == "verified") else status
+        eff_ver_gen = (
+            int(verified_gen)
+            if int(verified_gen or 0) > 0
+            else (eff_obs_gen if eff_status == "verified" else 0)
+        )
+        edge_key = f"{src}|{dst}|{svc}|{eff_cred}"
+        edge_id = f"edge_{hashlib.sha256(edge_key.encode('utf-8')).hexdigest()[:10]}"
+        existing = self.pivot_edge_records.get(edge_id)
+        if existing is not None:
+            if eff_status == "verified" or existing.status != "verified":
+                existing.status = eff_status
+            if oracle:
+                existing.oracle = str(oracle).strip()[:200]
+            if last_error:
+                existing.last_error = str(last_error).strip()[:200]
+            existing.priority = min(int(existing.priority), int(priority))
+            existing.observed_gen = max(int(existing.observed_gen), eff_obs_gen)
+            if eff_ver_gen > int(existing.verified_gen):
+                existing.verified_gen = eff_ver_gen
+            rec = existing
+        else:
+            rec = PivotEdgeRecord(
+                edge_id=edge_id,
+                from_role=src,
+                to_role=dst,
+                service=svc,
+                cred_id=eff_cred,
+                status=eff_status,
+                oracle=str(oracle or "").strip()[:200],
+                last_error=str(last_error or "").strip()[:200],
+                priority=int(priority),
+                observed_gen=eff_obs_gen,
+                verified_gen=eff_ver_gen,
+            )
+            if src and dst and svc:
+                self.pivot_edge_records[edge_id] = rec
+
+        # Dual-sync legacy self.pivot_edges list
+        if src and dst and svc:
+            is_verified = rec.status == "verified"
+            synced = False
+            for edge in self.pivot_edges:
+                if (
+                    str(edge.get("from_role", "")).strip() == src
+                    and str(edge.get("to_role", "")).strip() == dst
+                    and str(edge.get("service", "")).strip() == svc
+                ):
+                    if is_verified:
+                        edge["verified"] = True
+                    if eff_cred and str(edge.get("auth_ref", "")).strip() != eff_cred:
+                        edge["auth_ref"] = eff_cred
+                    if eff_obs_gen > int(edge.get("gen", 0) or 0):
+                        edge["gen"] = eff_obs_gen
+                    edge["status"] = rec.status
+                    edge["priority"] = rec.priority
+                    synced = True
+                    break
+            if not synced:
+                self.pivot_edges.append(
+                    {
+                        "from_role": src,
+                        "to_role": dst,
+                        "service": svc,
+                        "auth_ref": eff_cred,
+                        "gen": eff_obs_gen,
+                        "verified": is_verified,
+                        "status": rec.status,
+                        "priority": rec.priority,
+                    }
+                )
+                if len(self.pivot_edges) > 40:
+                    self.pivot_edges = self.pivot_edges[-40:]
+        return rec
 
     def mark_rfc1918_pivots_stale(
         self,

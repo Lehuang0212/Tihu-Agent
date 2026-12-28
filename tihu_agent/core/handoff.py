@@ -300,11 +300,25 @@ class ChapHandoffManager:
             if not next_priorities:
                 next_priorities = active_hyps or ["Continue probing untested attack surface nodes."]
             recent_obs = "; ".join(tool_snippets[-6:]) or "No tool outputs recorded."
+            extra_state_parts: list[str] = []
+            if blackboard.flag_slots:
+                accepted_n = sum(1 for s in blackboard.flag_slots.values() if s.accepted)
+                extra_state_parts.append(f"FlagSlots: {accepted_n}/{len(blackboard.flag_slots)}")
+            if blackboard.capabilities:
+                unconsumed_n = sum(1 for c in blackboard.capabilities.values() if not c.consumed)
+                extra_state_parts.append(f"Capabilities(unconsumed): {unconsumed_n}/{len(blackboard.capabilities)}")
+            if blackboard.credentials:
+                cred_refs = [c.cred_ref for c in list(blackboard.credentials.values())[:5]]
+                extra_state_parts.append(f"Credentials: [{', '.join(cred_refs)}]")
+            if blackboard.pivot_edge_records:
+                untested_edges = sum(1 for e in blackboard.pivot_edge_records.values() if e.status == "untested")
+                extra_state_parts.append(f"PivotEdges(untested): {untested_edges}/{len(blackboard.pivot_edge_records)}")
+            extra_suffix = (" " + ", ".join(extra_state_parts) + ".") if extra_state_parts else ""
             summary_text = (
                 f"CHAP Epoch {epoch} closed ({reason}) at step {current_step}. "
                 f"Verified facts: {len(blackboard.verified_only())}, "
                 f"Candidate claims: {len(blackboard.candidate_only())}, "
-                f"Ruled out: {len(blackboard.ruled_out)}. "
+                f"Ruled out: {len(blackboard.ruled_out)}.{extra_suffix} "
                 f"Recent observations: {recent_obs}"
             )
             tsg_snippet = blackboard.to_tsg_projection(max_tokens=1200)

@@ -176,6 +176,12 @@ class BudgetConfig(BaseModel):
     submit_wrong_backoff_base_sec: float = 1.0
     submit_wrong_backoff_max_sec: float = 30.0
 
+    # v1.2.0 Track A1 hot instance lease retention thresholds
+    hot_instance_lease_enabled: bool = True
+    hot_instance_lease_min_ttl_sec: float = 300.0
+    hot_instance_lease_max_duration_sec: float = 1800.0
+    hot_instance_lease_min_flags: int = 2
+
     def local_session_timeout_enabled(self) -> bool:
         """Gate local SESSION_HOURS timeout: False by default in single_challenge_stream, True in multi_slot_coverage."""
         if self.enforce_local_session_timeout is not None:

@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 import time
 from typing import Any, Awaitable, Callable, Sequence
 
 from tihu_agent.core.blackboard import Blackboard
 from tihu_agent.core.intent_lease import IntentLease, IntentLeaseManager, LeaseState
+
+CRED_REF_UNAUTHORIZED_ERROR = "cred_ref_unauthorized"
+CRED_REF_EXPIRED_ERROR = "cred_ref_expired"
+CRED_REF_NOT_FOUND_ERROR = "cred_ref_not_found"
+FLAG_SLOT_ALREADY_ACCEPTED_ERROR = "flag_slot_already_accepted"
 
 _SECRET_LEAK_RE = re.compile(
     r"(?i)(?:bearer\s+[A-Za-z0-9._\-]{8,}|(?:benchmark_token|auth_token|api_key|secret)\s*[:=]\s*[^\s,;\"']+)"
@@ -128,26 +134,50 @@ def is_valid_structured_evidence_ref(
 
 
 def _has_genuine_target_observation(text: str, candidate: str) -> bool:
-    """Return True iff `candidate` appears in `text` outside self-echo/command/input/docs noise."""
+    """Return True iff `candidate` appears in `text` outside self-echo/command/input/docs noise.
+
+    Fixes D-01: when a command/echo line contains `candidate`, the immediately following
+    non-empty bare line echoing just `candidate` (optionally quote-wrapped) is rejected as
+    self-echo transcript output.
+    """
     raw = str(text or "")
     cand = str(candidate or "").strip()
     if not raw or not cand or cand not in raw:
         return False
-    for match in re.finditer(re.escape(cand), raw):
-        start = match.start()
-        line_start = raw.rfind("\n", 0, start) + 1
-        line_end = raw.find("\n", match.end())
-        if line_end == -1:
-            line_end = len(raw)
-        line_before = raw[line_start:start]
-        full_line = raw[line_start:line_end]
-        if _SELF_ECHO_LINE_START_RE.search(line_before):
+
+    prev_was_self_echo_of_cand = False
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped:
             continue
-        if _SELF_ECHO_PREFIX_RE.search(line_before):
+        if cand not in line:
+            prev_was_self_echo_of_cand = False
             continue
-        if _SELF_ECHO_EXAMPLE_RE.search(line_before[-64:]):
+
+        # Check if this line is itself a command / self-echo line containing `candidate`
+        is_echo_cmd_line = False
+        for match in re.finditer(re.escape(cand), line):
+            line_before = line[: match.start()]
+            if (
+                _SELF_ECHO_LINE_START_RE.search(line_before)
+                or _SELF_ECHO_PREFIX_RE.search(line_before)
+                or _SELF_ECHO_EXAMPLE_RE.search(line_before[-64:])
+            ):
+                is_echo_cmd_line = True
+                break
+        if is_echo_cmd_line:
+            prev_was_self_echo_of_cand = True
             continue
-        if _NOISE_TOOL_OUTPUT_RE.search(full_line[:48]):
+
+        # Reject immediately following bare/quote-wrapped echoed candidate line (D-01)
+        if prev_was_self_echo_of_cand:
+            unwrapped = stripped.strip("'\"`")
+            if unwrapped == cand:
+                prev_was_self_echo_of_cand = False
+                continue
+            prev_was_self_echo_of_cand = False
+
+        if _NOISE_TOOL_OUTPUT_RE.search(line[:48]):
             continue
         return True
     return False
@@ -225,6 +255,7 @@ class InternalTypedBroker:
         self._adapter = adapter
         self._blackboards: dict[str, Blackboard] = {}
         self._role_endpoints: dict[str, dict[str, dict[str, Any]]] = {}
+        self._cred_vault: dict[str, dict[str, Any]] = {}
         self._lease_manager = lease_manager or IntentLeaseManager()
         self._wrong_submit_counts: dict[str, int] = {}
         self._last_wrong_submit_ts: dict[str, float] = {}
@@ -232,6 +263,9 @@ class InternalTypedBroker:
         self._clock_fn = clock_fn or time.monotonic
         self._backoff_base_sec = max(0.0, float(backoff_base_sec))
         self._backoff_cap_sec = max(0.0, float(backoff_cap_sec))
+
+    def __repr__(self) -> str:
+        return f"<InternalTypedBroker challenges={len(self._blackboards)} vault_entries={len(self._cred_vault)}>"
 
     def bind_blackboard(self, challenge_id: str, blackboard: Blackboard) -> None:
         cid = str(challenge_id or "").strip()
@@ -318,20 +352,268 @@ class InternalTypedBroker:
         *,
         username: str = "",
         secret_ref: str = "",
+        secret_value: str | None = None,
         service: str = "",
         host_role: str = "entry",
+        kind: str = "password",
+        source_evidence: str = "",
         evidence_ref: str = "",
-    ) -> bool:
-        bb = self._blackboards.get(str(challenge_id or "").strip())
-        if bb is None:
-            return False
-        notes_parts = [p for p in (f"role={host_role}" if host_role else "", f"ref={evidence_ref}" if evidence_ref else "") if p]
-        return bb.record_credential(
-            kind=service or "credential",
-            principal=username,
-            secret_ref=secret_ref,
-            notes=", ".join(notes_parts),
+        validity_scope: str = "cross_gen_static",
+        observed_gen: int | None = None,
+        scope_key: str = "",
+    ) -> str:
+        """Store secret privately in vault and publish metadata-only cred:// ref to Blackboard."""
+        cid = str(challenge_id or "").strip()
+        if not cid:
+            return ""
+        clean_user = str(username or "").strip()
+        clean_svc = str(service or "").strip()
+        clean_kind = str(kind or clean_svc or "password").strip().lower()
+        clean_ev = str(source_evidence or evidence_ref or "").strip()
+        clean_scope_type = "current_gen" if validity_scope == "current_gen" else "cross_gen_static"
+        bb = self._blackboards.get(cid)
+        eff_gen = (
+            max(1, int(observed_gen))
+            if (observed_gen is not None and int(observed_gen) > 0)
+            else (max(1, int(bb.instance_generation or 1)) if bb is not None else 1)
         )
+
+        raw_ref = str(secret_ref or "").strip()
+        if raw_ref.startswith("cred://"):
+            cred_ref = raw_ref
+            cred_id = raw_ref[len("cred://"):].strip()
+        else:
+            digest_src = f"{cid}|{clean_kind}|{clean_user}|{secret_value or raw_ref}|{clean_svc}"
+            cred_id = f"cred_{hashlib.sha256(digest_src.encode('utf-8')).hexdigest()[:10]}"
+            cred_ref = f"cred://{cred_id}"
+
+        self._cred_vault[cred_ref] = {
+            "cred_id": cred_id,
+            "cred_ref": cred_ref,
+            "challenge_id": cid,
+            "scope_key": str(scope_key or "").strip(),
+            "username": clean_user,
+            "secret": str(secret_value) if secret_value is not None else "",
+            "kind": clean_kind,
+            "service": clean_svc,
+            "host_role": str(host_role or "entry").strip(),
+            "source_evidence": clean_ev,
+            "observed_gen": eff_gen,
+            "validity_scope": clean_scope_type,
+            "expired": False,
+        }
+
+        if bb is not None:
+            notes_parts = [
+                p
+                for p in (
+                    f"role={host_role}" if host_role else "",
+                    f"svc={clean_svc}" if clean_svc else "",
+                    f"ref={clean_ev}" if clean_ev else "",
+                )
+                if p
+            ]
+            bb.add_credential_record(
+                cred_id=cred_id,
+                kind=clean_kind,
+                principal=clean_user,
+                secret_ref=cred_ref,
+                source_evidence=clean_ev,
+                scope_state="untested",
+                observed_gen=eff_gen,
+                validity_scope=clean_scope_type,  # type: ignore[arg-type]
+                notes=", ".join(notes_parts),
+            )
+        return cred_ref
+
+    def expire_cred(self, cred_ref: str) -> bool:
+        """Mark a vaulted credential reference as expired."""
+        entry = self._cred_vault.get(str(cred_ref or "").strip())
+        if entry is None:
+            return False
+        entry["expired"] = True
+        cid = str(entry.get("challenge_id") or "")
+        cred_id = str(entry.get("cred_id") or "")
+        bb = self._blackboards.get(cid)
+        if bb is not None and cred_id in bb.credentials:
+            bb.credentials[cred_id].scope_state = "expired"
+        return True
+
+    def invalidate_generation_creds(self, challenge_id: str, new_gen: int) -> int:
+        """Expire current_gen credentials from older generations while preserving cross_gen_static."""
+        cid = str(challenge_id or "").strip()
+        eff_new_gen = int(new_gen)
+        expired_count = 0
+        for cred_ref, entry in list(self._cred_vault.items()):
+            if str(entry.get("challenge_id") or "") != cid:
+                continue
+            if entry.get("validity_scope") != "current_gen":
+                continue
+            if int(entry.get("observed_gen", 0) or 0) < eff_new_gen and not entry.get("expired", False):
+                if self.expire_cred(cred_ref):
+                    expired_count += 1
+        return expired_count
+
+    def resolve_cred_for_exec(
+        self,
+        cred_ref: str,
+        *,
+        challenge_id: str,
+        current_gen: int | None = None,
+        purpose: str = "",
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Fail-closed resolution of a cred:// reference scoped to challenge_id and generation."""
+        ref = str(cred_ref or "").strip()
+        cid = str(challenge_id or "").strip()
+        if not ref or not ref.startswith("cred://"):
+            return None, CRED_REF_NOT_FOUND_ERROR
+        entry = self._cred_vault.get(ref)
+        if entry is None:
+            return None, CRED_REF_NOT_FOUND_ERROR
+        if str(entry.get("challenge_id") or "") != cid:
+            return None, CRED_REF_UNAUTHORIZED_ERROR
+        if bool(entry.get("expired", False)):
+            return None, CRED_REF_EXPIRED_ERROR
+        if (
+            entry.get("validity_scope") == "current_gen"
+            and current_gen is not None
+            and int(current_gen) > 0
+            and int(entry.get("observed_gen", 0) or 0) != int(current_gen)
+        ):
+            return None, CRED_REF_EXPIRED_ERROR
+        return dict(entry), "ok"
+
+    def inject_cred_env(
+        self,
+        cred_ref: str,
+        *,
+        challenge_id: str,
+        purpose: str = "",
+        current_gen: int | None = None,
+    ) -> tuple[dict[str, str], dict[str, Any], str]:
+        """Build controlled subprocess env vars and auth params for a resolved cred:// ref."""
+        rec, err = self.resolve_cred_for_exec(
+            cred_ref,
+            challenge_id=challenge_id,
+            current_gen=current_gen,
+            purpose=purpose,
+        )
+        if rec is None:
+            return {}, {}, err
+        user = str(rec.get("username") or "")
+        secret = str(rec.get("secret") or "")
+        kind = str(rec.get("kind") or "password")
+        purp = str(purpose or rec.get("service") or "").strip().lower()
+
+        env_vars: dict[str, str] = {
+            "TIHU_CRED_REF": str(rec.get("cred_ref") or cred_ref),
+            "TIHU_CRED_USER": user,
+            "TIHU_CRED_SECRET": secret,
+            "TIHU_CRED_KIND": kind,
+        }
+        if purp in ("ssh", "scp", "sftp"):
+            env_vars["SSHPASS"] = secret
+        elif purp == "ftp":
+            env_vars["FTP_USER"] = user
+            env_vars["FTP_PASS"] = secret
+        elif purp in ("db", "mysql", "postgres", "postgresql", "sql"):
+            env_vars["MYSQL_PWD"] = secret
+            env_vars["PGPASSWORD"] = secret
+        elif purp in ("api", "bearer", "token"):
+            env_vars["TIHU_AUTH_TOKEN"] = secret
+
+        auth_params: dict[str, Any] = {
+            "username": user,
+            "secret": secret,
+            "purpose": purp,
+        }
+        if purp == "http_basic":
+            auth_params["basic_auth"] = (user, secret)
+        elif purp in ("api", "bearer", "token"):
+            auth_params["bearer_token"] = secret
+        elif purp == "http_form":
+            auth_params["form_fields"] = {"username": user, "password": secret}
+
+        return env_vars, auth_params, "ok"
+
+    def scrub_secrets(self, text: str, *, challenge_id: str | None = None) -> str:
+        """Replace vaulted plaintext secrets (len >= 4) with cred:// refs and redact common patterns."""
+        out = str(text or "")
+        if not out:
+            return ""
+        cid_filter = str(challenge_id or "").strip() if challenge_id is not None else ""
+        # Replace longer secrets first to avoid partial substring corruption
+        items = sorted(
+            self._cred_vault.items(),
+            key=lambda kv: len(str(kv[1].get("secret") or "")),
+            reverse=True,
+        )
+        for cred_ref, entry in items:
+            if cid_filter and str(entry.get("challenge_id") or "") != cid_filter:
+                continue
+            secret = str(entry.get("secret") or "")
+            if len(secret) >= 4 and secret in out:
+                out = out.replace(secret, cred_ref)
+        return _SECRET_LEAK_RE.sub("[REDACTED]", out)
+
+    def record_auth_capability(
+        self,
+        challenge_id: str,
+        *,
+        cred_ref: str,
+        role: str,
+        access_level: str,
+        replay_ref: str = "",
+        evidence_ref: str = "",
+        verified_gen: int | None = None,
+        service: str = "",
+    ) -> Any:
+        """Record a verified CapabilityRecord on the Blackboard and mark matching pivot edge verified."""
+        cid = str(challenge_id or "").strip()
+        bb = self._blackboards.get(cid)
+        if bb is None:
+            return None
+        eff_gen = (
+            max(1, int(verified_gen))
+            if (verified_gen is not None and int(verified_gen) > 0)
+            else max(1, int(bb.instance_generation or 1))
+        )
+        cap = bb.add_capability(
+            role=role,
+            access_level=access_level,
+            replay_ref=replay_ref or cred_ref,
+            verified=True,
+            consumed=False,
+            observed_gen=eff_gen,
+            verified_gen=eff_gen,
+            evidence_ref=evidence_ref,
+        )
+        norm_role = str(role or "").strip().lower()
+        norm_svc = str(service or "").strip().lower()
+        norm_cred = str(cred_ref or "").strip()
+        if norm_cred.startswith("cred://"):
+            cred_id = norm_cred[len("cred://"):]
+            if cred_id in bb.credentials:
+                bb.credentials[cred_id].scope_state = "active"
+        for edge in bb.pivot_edge_records.values():
+            role_match = edge.to_role.lower() == norm_role
+            cred_match = not norm_cred or edge.cred_id == norm_cred
+            svc_match = not norm_svc or edge.service.lower() == norm_svc
+            if role_match and cred_match and svc_match:
+                edge.status = "verified"
+                edge.verified_gen = eff_gen
+                bb.add_pivot_edge(
+                    edge.from_role,
+                    edge.to_role,
+                    edge.service,
+                    cred_id=edge.cred_id,
+                    status="verified",
+                    oracle=edge.oracle,
+                    priority=edge.priority,
+                    observed_gen=edge.observed_gen,
+                    verified_gen=eff_gen,
+                )
+        return cap
 
     def claim_lease(
         self,
@@ -371,8 +653,11 @@ class InternalTypedBroker:
         evidence_gen: int | None = None,
         source: str = "broker",
         require_evidence: bool = True,
+        origin_role: str = "",
+        origin_artifact: str = "",
+        stable_locator: str = "",
     ) -> dict[str, Any]:
-        """Submit a candidate answer through the mechanical verification gate, dedup, and backoff."""
+        """Submit a candidate answer through the mechanical verification gate, slot dedup, and backoff."""
         cid = str(challenge_id or "").strip()
         cand = str(candidate or "").strip()
         ev_ref = str(evidence_ref or "").strip()
@@ -382,11 +667,11 @@ class InternalTypedBroker:
             if str(r or "").strip()
         ]
         bb = self._blackboards.get(cid)
+        eff_curr_gen: int | None = (
+            int(current_gen) if (current_gen is not None and int(current_gen) > 0) else None
+        )
 
         if require_evidence:
-            eff_curr_gen: int | None = (
-                int(current_gen) if (current_gen is not None and int(current_gen) > 0) else None
-            )
             if eff_curr_gen is None and bb is not None and int(bb.instance_generation or 0) > 0:
                 if evidence_gen is not None or any(
                     parse_evidence_ref_generation(r) is not None for r in all_refs
@@ -420,6 +705,23 @@ class InternalTypedBroker:
             }
 
         if bb is not None:
+            slot_done, slot_rec = bb.is_flag_slot_already_accepted(
+                cand,
+                origin_role=origin_role,
+                origin_artifact=origin_artifact,
+                stable_locator=stable_locator,
+            )
+            if slot_done and slot_rec is not None:
+                return {
+                    "ok": True,
+                    "accepted": False,
+                    "is_new_flag_accepted": False,
+                    "is_duplicate": True,
+                    "error": FLAG_SLOT_ALREADY_ACCEPTED_ERROR,
+                    "slot_key": slot_rec.slot_key,
+                    "flag_index": slot_rec.flag_index,
+                    "source": source,
+                }
             if cand in bb.discovered_flags or cand in bb.duplicate_flags:
                 return {
                     "ok": True,
@@ -465,6 +767,16 @@ class InternalTypedBroker:
                     res,
                     evidence_ref=primary_ev_ref,
                 )
+                if accepted:
+                    bb.bind_accepted_flag_slot(
+                        cand,
+                        flag_index=int(flag_index) if flag_index is not None else None,
+                        evidence_ref=primary_ev_ref,
+                        origin_role=origin_role,
+                        origin_artifact=origin_artifact,
+                        stable_locator=stable_locator,
+                        accepted_gen=eff_curr_gen,
+                    )
             else:
                 bb.add_rejected_flag(cand)
 
@@ -474,6 +786,7 @@ class InternalTypedBroker:
             self._wrong_submit_counts[cid] = wrong_count + 1
             self._last_wrong_submit_ts[cid] = float(self._clock_fn())
 
+        scrubbed_msg = self.scrub_secrets(raw_msg, challenge_id=cid)
         return {
             "ok": accepted,
             "accepted": accepted,
@@ -484,7 +797,7 @@ class InternalTypedBroker:
             "flag_index": int(flag_index) if flag_index is not None else None,
             "correct_flag_count": int(correct_count) if correct_count is not None else None,
             "total_flag_count": int(total_count) if total_count is not None else None,
-            "message": _sanitize_message(raw_msg),
+            "message": _sanitize_message(scrubbed_msg),
             "source": source,
             "backoff_applied_sec": round(backoff_sec, 4),
         }

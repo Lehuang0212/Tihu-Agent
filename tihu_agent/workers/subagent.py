@@ -336,10 +336,12 @@ class SubagentWorker:
         timeout_sec: float | None = None,
         log_dir: Path | None = None,
         step_limit_override: int | None = None,
+        state_growth_fn: Any = None,
     ) -> SubagentResult:
         """Execute an isolated sub-task with parent budget, deadline, and strict result status."""
         capped_steps = max(1, min(int(max_steps), 12))
         deadline = (time.monotonic() + float(timeout_sec)) if timeout_sec is not None else None
+        eff_tool_call_budget: int | None = self.tool_call_budget
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": SUBAGENT_SYSTEM_PROMPT},
             {
@@ -509,6 +511,11 @@ class SubagentWorker:
                             **exec_kwargs,
                         )
                     content = res.summary
+                    if self._broker is not None and hasattr(self._broker, "scrub_secrets") and content:
+                        try:
+                            content = str(self._broker.scrub_secrets(content, challenge_id=challenge_id))
+                        except Exception:
+                            pass
                     if res.full_log_path and res.full_log_path not in content:
                         content += f"\n[full_log_path={res.full_log_path}]"
                     if idx == len(resp.tool_calls) - 1:
@@ -521,8 +528,18 @@ class SubagentWorker:
                         }
                     )
 
+                if (
+                    eff_tool_call_budget is not None
+                    and callable(state_growth_fn)
+                ):
+                    try:
+                        if int(state_growth_fn() or 0) > 0:
+                            eff_tool_call_budget = min(eff_tool_call_budget + 25, tool_calls_count + 40)
+                    except Exception:
+                        pass
+
                 if step == capped_steps or (
-                    self.tool_call_budget is not None and tool_calls_count >= self.tool_call_budget
+                    eff_tool_call_budget is not None and tool_calls_count >= eff_tool_call_budget
                 ):
                     deadline_ok = deadline is None or (deadline - time.monotonic()) > 1.0
                     wrap_can_go = False
@@ -1160,9 +1177,11 @@ class IntentWorker:
         blackboard: Any = None,
         step_limit_override: int | None = None,
         experiences_md: str = "",
+        state_growth_fn: Any = None,
     ) -> IntentObservation:
         """Execute a bounded stateless exploration branch inside an isolated ContextVar scope."""
         max_steps_cap = max(1, min(int(ticket.max_steps), int(self.settings.budget.intent_worker_max_steps), 10))
+        eff_tool_call_budget: int | None = self.tool_call_budget
         worker_scope = f"{challenge.challenge_id}::gen={generation}::r{cairn_round}::w={ticket.intent_id}"
         scope_key = f"{self.budget.run_clock.run_id}:{worker_scope}"
 
@@ -1430,8 +1449,16 @@ class IntentWorker:
                             step_had_err = True
                             step_err_sig = f"{tc.name}:{res.error or res.summary[:80]}"
 
+                        safe_summary = res.summary
+                        if self._broker is not None and hasattr(self._broker, "scrub_secrets") and safe_summary:
+                            try:
+                                safe_summary = str(
+                                    self._broker.scrub_secrets(safe_summary, challenge_id=challenge.challenge_id)
+                                )
+                            except Exception:
+                                pass
                         content = _wrap_untrusted_tool_output(
-                            tc.name, res.summary, nonce=self.prompt_fence_nonce
+                            tc.name, safe_summary, nonce=self.prompt_fence_nonce
                         )
                         if is_validation_err:
                             content += "\n[参数校验提示：此错误为工具入参格式问题，请修正 URL/参数重试，不代表目标死路]"
@@ -1462,7 +1489,13 @@ class IntentWorker:
 
                     if obs_buf.should_stop_early:
                         break
-                    if self.tool_call_budget is not None and tool_calls_count >= self.tool_call_budget:
+                    if eff_tool_call_budget is not None and callable(state_growth_fn):
+                        try:
+                            if int(state_growth_fn() or 0) > 0:
+                                eff_tool_call_budget = min(eff_tool_call_budget + 25, tool_calls_count + 40)
+                        except Exception:
+                            pass
+                    if eff_tool_call_budget is not None and tool_calls_count >= eff_tool_call_budget:
                         break
 
                     # Identical-response anti-spin check: deep_single / >=8 steps tolerates diverse multi-step probing

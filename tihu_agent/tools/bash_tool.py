@@ -21,7 +21,9 @@ from tihu_agent.tools.base import (
     PollStreakGuard,
     ToolResult,
     get_active_tool_scope,
+    resolve_tool_scope_challenge_and_gen,
     run_subprocess_safe,
+    scrub_tool_output_with_broker,
     truncate_output,
 )
 
@@ -291,6 +293,14 @@ class BashTool(BaseTool):
                 "type": "boolean",
                 "description": "Run asynchronously in background and return proc://job_<id> handle (default false).",
             },
+            "cred_ref": {
+                "type": "string",
+                "description": "Optional Broker cred://<id> reference resolved inside current challenge scope.",
+            },
+            "cred_purpose": {
+                "type": "string",
+                "description": "Optional credential usage context (ssh, ftp, db, api, http_basic, http_form).",
+            },
         },
         "required": ["command"],
         "additionalProperties": False,
@@ -309,6 +319,7 @@ class BashTool(BaseTool):
             poll_guard if poll_guard is not None else SHARED_POLL_STREAK_GUARD
         )
         self._cwd_getter: Callable[[], Any] | None = None
+        self._challenge_getter: Callable[[], Any] | None = None
         self._peer_blocked_ips_getter: Callable[[], set[str]] | None = None
         self._broker: Any = None
         self._recent_cmds_by_scope: dict[str, deque[str]] = {}
@@ -319,6 +330,21 @@ class BashTool(BaseTool):
     def bind_broker(self, broker: Any) -> None:
         """Bind optional InternalTypedBroker (duck-typed; never exposes raw adapters/tokens)."""
         self._broker = broker
+
+    def bind_challenge_getter(self, getter: Callable[[], Any] | None) -> None:
+        """Bind a per-challenge id getter (duck-typed) for Broker cred:// scoping."""
+        self._challenge_getter = getter
+
+    def _resolve_challenge_id(self, scope: str) -> str:
+        if self._challenge_getter is not None:
+            try:
+                val = str(self._challenge_getter() or "").strip()
+                if val:
+                    return val
+            except Exception:
+                pass
+        cid, _ = resolve_tool_scope_challenge_and_gen(scope)
+        return cid
 
     def _active_poll_guard(self, scope: str) -> PollStreakGuard:
         if self._explicit_poll_guard is not None:
@@ -491,6 +517,33 @@ class BashTool(BaseTool):
             return ToolResult(ok=False, summary="Parameter 'env' must be an object.", error="invalid_env")
 
         scope = get_active_tool_scope() or "__default__"
+        cid = self._resolve_challenge_id(scope)
+        _, cur_gen = resolve_tool_scope_challenge_and_gen(scope)
+        cred_ref = str(kwargs.get("cred_ref") or "").strip()
+        cred_purpose = str(kwargs.get("cred_purpose") or "").strip().lower()
+        effective_env: dict[str, str] | None = dict(env) if env is not None else None
+        if cred_ref:
+            if self._broker is None:
+                return ToolResult(
+                    ok=False,
+                    error="cred_ref_unauthorized",
+                    summary="[BLOCKED] cred_ref requires active InternalTypedBroker in current challenge scope.",
+                )
+            cred_env, _auth_params, cred_err = self._broker.inject_cred_env(
+                cred_ref,
+                challenge_id=cid,
+                purpose=cred_purpose,
+                current_gen=cur_gen,
+            )
+            if cred_err != "ok":
+                return ToolResult(
+                    ok=False,
+                    error=cred_err,
+                    summary=f"[BLOCKED] Credential reference {cred_ref} rejected ({cred_err}).",
+                )
+            effective_env = dict(effective_env or {})
+            effective_env.update(cred_env)
+
         block_polling, warn_polling = self._evaluate_polling(command, record_history=True)
         if block_polling:
             return build_sleep_poll_loop_blocked_result()
@@ -500,7 +553,7 @@ class BashTool(BaseTool):
                 command,
                 shell=True,
                 cwd=cwd,
-                env=env,
+                env=effective_env,
                 timeout_sec=timeout_sec,
                 scope=scope,
                 log_dir=log_dir,
@@ -519,7 +572,7 @@ class BashTool(BaseTool):
             command,
             shell=True,
             cwd=cwd,
-            env=env,
+            env=effective_env,
             timeout_sec=timeout_sec,
             log_dir=log_dir,
             tool_name=self.name,
@@ -541,4 +594,26 @@ class BashTool(BaseTool):
                 result.summary = (
                     result.summary[: max(0, 3000 - len(_POLL_WARNING_TEXT))] + _POLL_WARNING_TEXT
                 )
+        if self._broker is not None:
+            result.summary = scrub_tool_output_with_broker(result.summary, self._broker, cid)
+        if cred_ref and result.ok and self._broker is not None:
+            try:
+                rec_fn = getattr(self._broker, "record_auth_capability", None)
+                if callable(rec_fn):
+                    rec_fn(
+                        cid,
+                        cred_ref=cred_ref,
+                        role=cred_purpose or "exec",
+                        access_level=f"{cred_purpose or 'shell'}_exec",
+                        replay_ref=f"bash_exec:{cred_ref}",
+                        evidence_ref=(
+                            f"log:{result.full_log_path}"
+                            if result.full_log_path
+                            else f"bash_exec:{cred_ref}:gen={cur_gen or 1}"
+                        ),
+                        verified_gen=cur_gen,
+                        service=cred_purpose or "shell",
+                    )
+            except Exception:
+                pass
         return result

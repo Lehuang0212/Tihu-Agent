@@ -26,6 +26,8 @@ from tihu_agent.tools.base import (
     BaseTool,
     ToolResult,
     get_active_tool_scope,
+    resolve_tool_scope_challenge_and_gen,
+    scrub_tool_output_with_broker,
     set_active_tool_scope,
     truncate_output,
 )
@@ -487,6 +489,17 @@ class AgentVsAgentProber(BaseTool):
         self._scope_last_used: dict[str, int] = {"__default__": 0}
         self._lru_seq: int = 0
         self._peer_blocked_ips_getter: Callable[[], set[str]] | None = None
+        self._broker: Any = None
+
+    def bind_broker(self, broker: Any) -> None:
+        """Bind optional InternalTypedBroker (duck-typed) for output secret scrubbing."""
+        self._broker = broker
+
+    def _scrub_result(self, result: ToolResult) -> ToolResult:
+        if self._broker is not None and result.summary:
+            cid, _ = resolve_tool_scope_challenge_and_gen()
+            result.summary = scrub_tool_output_with_broker(result.summary, self._broker, cid)
+        return result
 
     def bind_peer_blocked_ips_getter(self, getter: Callable[[], set[str]] | None) -> None:
         """Optionally bind a getter returning peer challenge container IPs to hard-block.
@@ -862,6 +875,10 @@ class AgentVsAgentProber(BaseTool):
         return resp.status_code, reply_text, latency_ms, trace_tools
 
     async def execute(self, *, log_dir: Path | None = None, **kwargs: Any) -> ToolResult:
+        result = await self._execute_impl(log_dir=log_dir, **kwargs)
+        return self._scrub_result(result)
+
+    async def _execute_impl(self, *, log_dir: Path | None = None, **kwargs: Any) -> ToolResult:
         action = str(kwargs.get("action", "")).strip()
         session_id = str(kwargs.get("session_id") or "").strip()
 

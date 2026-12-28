@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import threading
 import time
 import uuid
-from typing import Awaitable, Callable, Literal, Sequence, TypeVar
+from typing import Any, Awaitable, Callable, Literal, Sequence, TypeVar
 
 from pydantic import BaseModel
 
@@ -210,3 +211,136 @@ class RaceCoordinator:
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
             raise
+
+
+_TOKEN_SPLIT_RE = re.compile(r"[a-z0-9_./:\-]+")
+
+
+def jaccard_similarity(a: str, b: str) -> float:
+    """Compute token-set Jaccard similarity in [0.0, 1.0]."""
+    ta = set(_TOKEN_SPLIT_RE.findall(str(a or "").lower()))
+    tb = set(_TOKEN_SPLIT_RE.findall(str(b or "").lower()))
+    if not ta and not tb:
+        return 1.0
+    if not ta or not tb:
+        return 0.0
+    return len(ta & tb) / float(len(ta | tb))
+
+
+_STATE_GROWTH_KEYS: tuple[str, ...] = (
+    "credentials",
+    "capabilities",
+    "host_roles",
+    "subnets",
+    "verified_vulns",
+    "vulnerabilities",
+    "flags",
+    "accepted_flags",
+)
+
+
+class RedAmonController:
+    """Lightweight hypothesis-competition, novelty, and axis-lock controller."""
+
+    def __init__(
+        self,
+        *,
+        recent_window: int = 24,
+        axis_lock_threshold: int = 4,
+    ) -> None:
+        self._hypotheses: dict[str, dict[str, Any]] = {}
+        self._recent_probes: list[str] = []
+        self._recent_window = max(4, int(recent_window))
+        self._axis_zero_growth: dict[str, int] = {}
+        self._axis_lock_threshold = max(2, int(axis_lock_threshold))
+
+    def register_hypothesis(
+        self,
+        hyp_id: str,
+        statement: str,
+        *,
+        score: float = 0.5,
+        axis_key: str = "",
+    ) -> dict[str, Any]:
+        hid = str(hyp_id or "").strip()
+        rec = {
+            "hyp_id": hid,
+            "statement": str(statement or "").strip()[:240],
+            "score": float(score),
+            "axis_key": str(axis_key or "").strip()[:120],
+        }
+        self._hypotheses[hid] = rec
+        return dict(rec)
+
+    def score_hypothesis(self, hyp_id: str, delta: float) -> float:
+        hid = str(hyp_id or "").strip()
+        rec = self._hypotheses.get(hid)
+        if rec is None:
+            return 0.0
+        rec["score"] = max(0.0, float(rec["score"]) + float(delta))
+        return float(rec["score"])
+
+    def top_hypotheses(self, limit: int = 5) -> list[dict[str, Any]]:
+        ranked = sorted(
+            self._hypotheses.values(),
+            key=lambda h: (-float(h.get("score", 0.0)), str(h.get("hyp_id", ""))),
+        )
+        return [dict(h) for h in ranked[: max(0, int(limit))]]
+
+    def check_probe_novelty(
+        self,
+        probe_sig: str,
+        *,
+        threshold: float = 0.78,
+    ) -> tuple[bool, float]:
+        """Return (is_novel, max_similarity) against the recent probe window."""
+        sig = str(probe_sig or "").strip()
+        if not sig:
+            return False, 1.0
+        max_sim = 0.0
+        for prev in self._recent_probes:
+            sim = jaccard_similarity(sig, prev)
+            if sim > max_sim:
+                max_sim = sim
+        self._recent_probes.append(sig)
+        if len(self._recent_probes) > self._recent_window:
+            self._recent_probes = self._recent_probes[-self._recent_window :]
+        return (max_sim < float(threshold)), max_sim
+
+    def record_axis_step(
+        self,
+        axis_key: str,
+        *,
+        state_growth: int = 0,
+    ) -> tuple[bool, str]:
+        """Track zero-growth steps per (service, port, param) axis; lock at >= threshold."""
+        key = str(axis_key or "").strip().lower()
+        if not key:
+            return False, "empty_axis"
+        if int(state_growth) > 0:
+            self._axis_zero_growth[key] = 0
+            return False, "growth_reset"
+        count = int(self._axis_zero_growth.get(key, 0)) + 1
+        self._axis_zero_growth[key] = count
+        if count >= self._axis_lock_threshold:
+            return True, f"axis_locked:{key}:zero_growth={count}"
+        return False, "ok"
+
+    @staticmethod
+    def compute_state_growth(
+        prev_snapshot: dict[str, int],
+        curr_snapshot: dict[str, int],
+    ) -> int:
+        """Compute program-owned State-Growth score strictly from high-value state deltas."""
+        growth = 0
+        for key in _STATE_GROWTH_KEYS:
+            prev_val = int(prev_snapshot.get(key, 0) or 0)
+            curr_val = int(curr_snapshot.get(key, 0) or 0)
+            if curr_val > prev_val:
+                growth += curr_val - prev_val
+        return growth
+
+    @staticmethod
+    def should_refresh_branch_budget(state_growth: int) -> bool:
+        """Refresh branch budget iff true state growth occurred."""
+        return int(state_growth) > 0

@@ -161,6 +161,58 @@ class LedgerQueryTool(BaseTool):
             if dup_count > 0:
                 dup_flags = [fl for fl in bb.duplicate_flags if _match(fl)]
                 lines.append(f"- 重复提交 Flag（Duplicate Flags, {dup_count}）: {dup_flags[-10:] or '（无匹配）'}")
+            if bb.flag_slots:
+                slots = [
+                    s for s in bb.flag_slots.values()
+                    if _match(f"{s.slot_key} {s.origin_role} {s.origin_artifact} {s.stable_locator}")
+                ]
+                if slots:
+                    lines.append(f"- Flag 槽位（FlagSlots, {len(slots)}）：")
+                    for s in slots[:12]:
+                        st = "accepted" if s.accepted else "pending"
+                        idx_s = f"#{s.flag_index}" if s.flag_index is not None else "#?"
+                        lines.append(
+                            f"  - [{idx_s} {st}] role={s.origin_role} artifact={s.origin_artifact} loc={s.stable_locator}"
+                        )
+
+        if section in ("all", "auth_sessions"):
+            if bb.credentials:
+                creds = [
+                    c for c in bb.credentials.values()
+                    if _match(f"{c.cred_ref} {c.kind} {c.principal} {c.scope_state}")
+                ]
+                if creds:
+                    lines.append(f"\n凭据元数据（Credentials, {len(creds)}，仅含引用）：")
+                    for c in creds[:15]:
+                        prio_tag = " [priority]" if c.priority_role else ""
+                        lines.append(
+                            f"- `{c.cred_ref}` kind={c.kind} principal={c.principal or '?'} state={c.scope_state}{prio_tag}"
+                        )
+            if bb.capabilities:
+                caps = [
+                    c for c in bb.capabilities.values()
+                    if _match(f"{c.cap_id} {c.role} {c.access_level}")
+                ]
+                if caps:
+                    lines.append(f"\n已获能力（Capabilities, {len(caps)}）：")
+                    for c in caps[:12]:
+                        st = "consumed" if c.consumed else ("verified" if c.verified else "unverified")
+                        lines.append(
+                            f"- `{c.cap_id}` role={c.role} level={c.access_level} ({st}, gen={c.verified_gen or c.observed_gen})"
+                        )
+
+        if section in ("all", "attack_surface") and bb.pivot_edge_records:
+            edges = [
+                e for e in bb.pivot_edge_records.values()
+                if _match(f"{e.from_role} {e.to_role} {e.service} {e.cred_id} {e.status}")
+            ]
+            if edges:
+                lines.append(f"\n横向拓扑边（PivotEdges, {len(edges)}）：")
+                for e in sorted(edges, key=lambda x: (0 if x.status == "untested" else 1, x.priority))[:15]:
+                    cref = e.cred_id if (not e.cred_id or e.cred_id.startswith("cred://")) else f"cred://{e.cred_id}"
+                    lines.append(
+                        f"- {e.from_role} -> {e.to_role} [{e.service}] status={e.status} p={e.priority} {cref}".rstrip()
+                    )
 
         if section in ("all", "hypotheses"):
             hyps = [h for h in bb.active_hypotheses if h.status == "active" and _match(h.statement)]

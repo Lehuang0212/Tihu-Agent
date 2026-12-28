@@ -27,7 +27,9 @@ from tihu_agent.tools.base import (
     _close_subprocess_transport,
     _get_subprocess_semaphore,
     get_active_tool_scope,
+    resolve_tool_scope_challenge_and_gen,
     run_subprocess_safe,
+    scrub_tool_output_with_broker,
     strip_ansi,
     terminate_process_tree,
     truncate_output,
@@ -149,6 +151,19 @@ class BinaryTool(BaseTool):
         "required": ["action", "binary_path"],
         "additionalProperties": False,
     }
+
+    def __init__(self) -> None:
+        self._broker: Any = None
+
+    def bind_broker(self, broker: Any) -> None:
+        """Bind optional InternalTypedBroker (duck-typed) for output secret scrubbing."""
+        self._broker = broker
+
+    def _scrub_result(self, result: ToolResult) -> ToolResult:
+        if self._broker is not None and result.summary:
+            cid, _ = resolve_tool_scope_challenge_and_gen()
+            result.summary = scrub_tool_output_with_broker(result.summary, self._broker, cid)
+        return result
 
     @staticmethod
     def _validate_function_name(raw_fn: Any) -> str | None:
@@ -891,6 +906,10 @@ class BinaryTool(BaseTool):
         )
 
     async def execute(self, *, log_dir: Path | None = None, **kwargs: Any) -> ToolResult:
+        result = await self._execute_impl(log_dir=log_dir, **kwargs)
+        return self._scrub_result(result)
+
+    async def _execute_impl(self, *, log_dir: Path | None = None, **kwargs: Any) -> ToolResult:
         action = str(kwargs.get("action", "")).strip()
         raw_path = str(kwargs.get("binary_path", "")).strip()
         if not raw_path:

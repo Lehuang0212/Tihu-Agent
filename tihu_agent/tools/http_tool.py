@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import math
 from pathlib import Path
 from typing import Any, Callable
@@ -18,6 +19,8 @@ from tihu_agent.tools.base import (
     get_active_tool_scope,
     parent_challenge_scope,
     resolve_scoped_url,
+    resolve_tool_scope_challenge_and_gen,
+    scrub_tool_output_with_broker,
     set_active_tool_scope,
     truncate_output,
 )
@@ -27,6 +30,30 @@ from tihu_agent.tools.bash_tool import (
 )
 
 _LOOPBACK_HOSTS_EXCLUDE = frozenset({"127.0.0.1", "0.0.0.0", "::1", "localhost"})
+
+
+def _substitute_cred_placeholders(obj: Any, user: str, secret: str) -> tuple[Any, bool]:
+    """Recursively substitute {{CRED_USER}} / {{CRED_SECRET}} placeholders inside request fields."""
+    if isinstance(obj, str):
+        updated = obj.replace("{{CRED_USER}}", user).replace("{{CRED_SECRET}}", secret)
+        return updated, (updated != obj)
+    if isinstance(obj, dict):
+        changed = False
+        out: dict[Any, Any] = {}
+        for k, v in obj.items():
+            nv, ch = _substitute_cred_placeholders(v, user, secret)
+            out[k] = nv
+            changed = changed or ch
+        return out, changed
+    if isinstance(obj, list):
+        changed = False
+        out_list: list[Any] = []
+        for item in obj:
+            ni, ch = _substitute_cred_placeholders(item, user, secret)
+            out_list.append(ni)
+            changed = changed or ch
+        return out_list, changed
+    return obj, False
 
 
 class HttpTool(BaseTool):
@@ -74,6 +101,14 @@ class HttpTool(BaseTool):
             "follow_redirects": {"type": "boolean", "description": "Follow 3xx redirects (default false)."},
             "verify_tls": {"type": "boolean", "description": "Verify TLS (default true)."},
             "timeout_sec": {"type": "number", "description": "Timeout sec (0.1-120, default 30)."},
+            "cred_ref": {
+                "type": "string",
+                "description": "Optional Broker cred://<id> reference resolved inside current challenge scope.",
+            },
+            "cred_purpose": {
+                "type": "string",
+                "description": "Optional credential usage context (http_basic, api, bearer, http_form).",
+            },
         },
         "required": ["url"],
         "additionalProperties": False,
@@ -101,6 +136,27 @@ class HttpTool(BaseTool):
         # Optional TargetHealthMonitor binding (duck typing; unset = behaviour unchanged).
         self._target_health: Any = None
         self._peer_blocked_ips_getter: Callable[[], set[str]] | None = None
+        self._broker: Any = None
+        self._challenge_getter: Callable[[], Any] | None = None
+
+    def bind_broker(self, broker: Any) -> None:
+        """Bind optional InternalTypedBroker (duck-typed; never exposes raw adapters/tokens)."""
+        self._broker = broker
+
+    def bind_challenge_getter(self, getter: Callable[[], Any] | None) -> None:
+        """Bind a per-challenge id getter (duck-typed) for Broker cred:// scoping."""
+        self._challenge_getter = getter
+
+    def _resolve_challenge_id(self, scope: str) -> str:
+        if self._challenge_getter is not None:
+            try:
+                val = str(self._challenge_getter() or "").strip()
+                if val:
+                    return val
+            except Exception:
+                pass
+        cid, _ = resolve_tool_scope_challenge_and_gen(scope)
+        return cid
 
     def bind_target_health(self, monitor: Any | None) -> None:
         """Optionally mount a TargetHealthMonitor-like object (hasattr duck typing)."""
@@ -366,13 +422,83 @@ class HttpTool(BaseTool):
                 summary=f"HTTP method '{method}' blocked in read-only subagent HttpTool.",
                 error="http_method_not_allowed_readonly",
             )
-        headers = kwargs.get("headers") or None
+        headers = dict(kwargs.get("headers") or {}) or None
         explicit_cookies = kwargs.get("cookies") or {}
-        params = kwargs.get("params") or None
+        params = dict(kwargs.get("params") or {}) or None
         data = kwargs.get("data")
         json_body = kwargs.get("json_body")
         follow_redirects = bool(kwargs.get("follow_redirects", False))
         verify_tls = bool(kwargs.get("verify_tls", True))
+
+        scope = get_active_tool_scope() or "__default__"
+        cid = self._resolve_challenge_id(scope)
+        _, cur_gen = resolve_tool_scope_challenge_and_gen(scope)
+        cred_ref = str(kwargs.get("cred_ref") or "").strip()
+        cred_purpose = str(kwargs.get("cred_purpose") or "").strip().lower()
+        if cred_ref:
+            if self._broker is None:
+                return ToolResult(
+                    ok=False,
+                    error="cred_ref_unauthorized",
+                    summary="[BLOCKED] cred_ref requires active InternalTypedBroker in current challenge scope.",
+                )
+            cred_env, auth_params, cred_err = self._broker.inject_cred_env(
+                cred_ref,
+                challenge_id=cid,
+                purpose=cred_purpose,
+                current_gen=cur_gen,
+            )
+            if cred_err != "ok":
+                return ToolResult(
+                    ok=False,
+                    error=cred_err,
+                    summary=f"[BLOCKED] Credential reference {cred_ref} rejected ({cred_err}).",
+                )
+            user = str(auth_params.get("username") or cred_env.get("TIHU_CRED_USER") or "")
+            secret = str(auth_params.get("secret") or cred_env.get("TIHU_CRED_SECRET") or "")
+            used_placeholder = False
+            if headers:
+                headers, ch = _substitute_cred_placeholders(headers, user, secret)
+                used_placeholder = used_placeholder or ch
+            if params:
+                params, ch = _substitute_cred_placeholders(params, user, secret)
+                used_placeholder = used_placeholder or ch
+            if data is not None:
+                data, ch = _substitute_cred_placeholders(data, user, secret)
+                used_placeholder = used_placeholder or ch
+            if json_body is not None:
+                json_body, ch = _substitute_cred_placeholders(json_body, user, secret)
+                used_placeholder = used_placeholder or ch
+
+            req_headers = dict(headers or {})
+            if cred_purpose in ("http_basic", "basic"):
+                raw_pair = f"{user}:{secret}".encode("utf-8")
+                req_headers["Authorization"] = f"Basic {base64.b64encode(raw_pair).decode('ascii')}"
+                headers = req_headers
+            elif cred_purpose in ("api", "bearer", "token"):
+                tok = str(auth_params.get("bearer_token") or secret)
+                req_headers["Authorization"] = f"Bearer {tok}"
+                headers = req_headers
+            elif cred_purpose in ("http_form", "form") and method in ("POST", "PUT", "PATCH"):
+                if isinstance(json_body, dict):
+                    json_body = dict(json_body)
+                    json_body.setdefault("username", user)
+                    json_body.setdefault("password", secret)
+                elif isinstance(data, dict):
+                    data = dict(data)
+                    data.setdefault("username", user)
+                    data.setdefault("password", secret)
+                elif data is None:
+                    data = {"username": user, "password": secret}
+            elif (
+                not used_placeholder
+                and user
+                and secret
+                and not any(k.lower() == "authorization" for k in req_headers)
+            ):
+                raw_pair = f"{user}:{secret}".encode("utf-8")
+                req_headers["Authorization"] = f"Basic {base64.b64encode(raw_pair).decode('ascii')}"
+                headers = req_headers
         raw_timeout = kwargs.get("timeout_sec", DEFAULT_TOOL_TIMEOUT_SEC)
         try:
             timeout_val = float(raw_timeout)
@@ -560,6 +686,28 @@ class HttpTool(BaseTool):
             log_dir=log_dir,
             tool_name=self.name,
         )
+        if self._broker is not None:
+            summary = scrub_tool_output_with_broker(summary, self._broker, cid)
+        if cred_ref and 200 <= int(status_code) < 300 and self._broker is not None:
+            try:
+                rec_fn = getattr(self._broker, "record_auth_capability", None)
+                if callable(rec_fn):
+                    rec_fn(
+                        cid,
+                        cred_ref=cred_ref,
+                        role=cred_purpose or "http",
+                        access_level=f"http_{cred_purpose or 'auth'}",
+                        replay_ref=f"http_client:{method} {url}:{cred_ref}",
+                        evidence_ref=(
+                            f"log:{full_log_path}"
+                            if full_log_path
+                            else f"http:{status_code}:{cred_ref}"
+                        ),
+                        verified_gen=cur_gen,
+                        service=cred_purpose or "http",
+                    )
+            except Exception:
+                pass
         return ToolResult(
             ok=True,
             summary=summary,

@@ -44,6 +44,42 @@ def parent_challenge_scope(scope: str) -> str | None:
     return None
 
 
+def resolve_tool_scope_challenge_and_gen(scope: str | None = None) -> tuple[str, int | None]:
+    """Parse `<cid>::gen=<N>...` tool scope into `(challenge_id, generation)`.
+
+    Returns `("", None)` for empty or `"__default__"` scopes.
+    """
+    raw = str(scope if scope is not None else get_active_tool_scope() or "").strip()
+    if not raw or raw == "__default__":
+        return "", None
+    parts = raw.split("::")
+    cid = parts[0].strip()
+    gen: int | None = None
+    for part in parts[1:]:
+        m = re.fullmatch(r"gen=(\d+)", part.strip())
+        if m:
+            gen = int(m.group(1))
+            break
+    return cid, gen
+
+
+def scrub_tool_output_with_broker(
+    text: str,
+    broker: Any,
+    challenge_id: str | None = None,
+) -> str:
+    """Safely scrub registered secrets from tool output using duck-typed Broker."""
+    if not text or broker is None:
+        return text
+    scrubber = getattr(broker, "scrub_secrets", None)
+    if not callable(scrubber):
+        return text
+    try:
+        return str(scrubber(text, challenge_id=challenge_id))
+    except Exception:
+        return text
+
+
 def resolve_scoped_url(raw_url: str, default_base_url: str | None) -> str:
     """Resolve a relative path or schemeless host:port against default_base_url when valid."""
     clean = str(raw_url or "").strip()
@@ -186,6 +222,12 @@ _SENSITIVE_ENV_KEYS = frozenset(
         "BENCHMARK_TOKEN",
         "AWS_SECRET_ACCESS_KEY",
         "AWS_SESSION_TOKEN",
+        "TIHU_CRED_SECRET",
+        "SSHPASS",
+        "FTP_PASS",
+        "MYSQL_PWD",
+        "PGPASSWORD",
+        "TIHU_AUTH_TOKEN",
     }
 )
 _MAX_SUBPROCESS_CAPTURE_BYTES = 4 * 1024 * 1024

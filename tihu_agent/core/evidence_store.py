@@ -125,6 +125,82 @@ class EvidenceStore:
                         payload_json TEXT NOT NULL,
                         created_at TEXT NOT NULL
                     );
+
+                    CREATE TABLE IF NOT EXISTS evidence_items (
+                        scope_key TEXT NOT NULL,
+                        evidence_ref TEXT NOT NULL,
+                        observed_gen INTEGER NOT NULL,
+                        validity_scope TEXT NOT NULL,
+                        verified_gen INTEGER,
+                        source_tool TEXT NOT NULL DEFAULT '',
+                        summary TEXT NOT NULL DEFAULT '',
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY(scope_key, evidence_ref)
+                    );
+
+                    CREATE TABLE IF NOT EXISTS flag_slots (
+                        scope_key TEXT NOT NULL,
+                        slot_key TEXT NOT NULL,
+                        flag_index INTEGER,
+                        origin_role TEXT NOT NULL DEFAULT '',
+                        origin_artifact TEXT NOT NULL DEFAULT '',
+                        stable_locator TEXT NOT NULL DEFAULT '',
+                        accepted INTEGER NOT NULL DEFAULT 0,
+                        evidence_ref TEXT NOT NULL DEFAULT '',
+                        observed_gen INTEGER NOT NULL DEFAULT 1,
+                        accepted_gen INTEGER NOT NULL DEFAULT 0,
+                        last_candidate_sha8 TEXT NOT NULL DEFAULT '',
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY(scope_key, slot_key)
+                    );
+
+                    CREATE TABLE IF NOT EXISTS cred_metadata (
+                        scope_key TEXT NOT NULL,
+                        cred_id TEXT NOT NULL,
+                        kind TEXT NOT NULL,
+                        principal TEXT NOT NULL DEFAULT '',
+                        secret_ref TEXT NOT NULL,
+                        source_evidence TEXT NOT NULL DEFAULT '',
+                        scope_state TEXT NOT NULL DEFAULT 'untested',
+                        observed_gen INTEGER NOT NULL DEFAULT 1,
+                        validity_scope TEXT NOT NULL DEFAULT 'cross_gen_static',
+                        priority_role INTEGER NOT NULL DEFAULT 0,
+                        notes TEXT NOT NULL DEFAULT '',
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY(scope_key, cred_id)
+                    );
+
+                    CREATE TABLE IF NOT EXISTS pivot_edges (
+                        scope_key TEXT NOT NULL,
+                        edge_id TEXT NOT NULL,
+                        from_role TEXT NOT NULL,
+                        to_role TEXT NOT NULL,
+                        service TEXT NOT NULL,
+                        cred_id TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL DEFAULT 'untested',
+                        oracle TEXT NOT NULL DEFAULT '',
+                        last_error TEXT NOT NULL DEFAULT '',
+                        priority INTEGER NOT NULL DEFAULT 5,
+                        observed_gen INTEGER NOT NULL DEFAULT 1,
+                        verified_gen INTEGER NOT NULL DEFAULT 0,
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY(scope_key, edge_id)
+                    );
+
+                    CREATE TABLE IF NOT EXISTS capabilities (
+                        scope_key TEXT NOT NULL,
+                        cap_id TEXT NOT NULL,
+                        role TEXT NOT NULL,
+                        access_level TEXT NOT NULL,
+                        replay_ref TEXT NOT NULL DEFAULT '',
+                        verified INTEGER NOT NULL DEFAULT 0,
+                        consumed INTEGER NOT NULL DEFAULT 0,
+                        observed_gen INTEGER NOT NULL DEFAULT 1,
+                        verified_gen INTEGER NOT NULL DEFAULT 0,
+                        evidence_ref TEXT NOT NULL DEFAULT '',
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY(scope_key, cap_id)
+                    );
                     """
                 )
                 existing_cols = {
@@ -613,5 +689,325 @@ class EvidenceStore:
                         (domain,),
                     ).fetchall()
                 return [str(r["payload_json"]) for r in rows]
+            finally:
+                conn.close()
+
+    def upsert_evidence_item(
+        self,
+        scope_key: str,
+        evidence_ref: str,
+        *,
+        observed_gen: int = 1,
+        validity_scope: str = "current_gen",
+        verified_gen: int | None = None,
+        source_tool: str = "",
+        summary: str = "",
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                conn.execute(
+                    """
+                    INSERT INTO evidence_items (
+                        scope_key, evidence_ref, observed_gen, validity_scope,
+                        verified_gen, source_tool, summary, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(scope_key, evidence_ref) DO UPDATE SET
+                        observed_gen=excluded.observed_gen,
+                        validity_scope=excluded.validity_scope,
+                        verified_gen=excluded.verified_gen,
+                        source_tool=excluded.source_tool,
+                        summary=excluded.summary,
+                        updated_at=excluded.updated_at
+                    """,
+                    (
+                        str(scope_key),
+                        str(evidence_ref),
+                        int(observed_gen),
+                        str(validity_scope),
+                        int(verified_gen) if verified_gen is not None else None,
+                        str(source_tool)[:64],
+                        str(summary)[:240],
+                        now,
+                    ),
+                )
+                conn.execute("COMMIT;")
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+            finally:
+                conn.close()
+
+    def load_evidence_items(self, scope_key: str) -> list[dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM evidence_items WHERE scope_key = ? ORDER BY updated_at ASC",
+                    (str(scope_key),),
+                ).fetchall()
+                return [dict(r) for r in rows]
+            finally:
+                conn.close()
+
+    def upsert_flag_slot(
+        self,
+        scope_key: str,
+        slot_key: str,
+        *,
+        flag_index: int | None = None,
+        origin_role: str = "",
+        origin_artifact: str = "",
+        stable_locator: str = "",
+        accepted: bool = False,
+        evidence_ref: str = "",
+        observed_gen: int = 1,
+        accepted_gen: int = 0,
+        last_candidate_sha8: str = "",
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                conn.execute(
+                    """
+                    INSERT INTO flag_slots (
+                        scope_key, slot_key, flag_index, origin_role, origin_artifact,
+                        stable_locator, accepted, evidence_ref, observed_gen,
+                        accepted_gen, last_candidate_sha8, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(scope_key, slot_key) DO UPDATE SET
+                        flag_index=COALESCE(excluded.flag_index, flag_slots.flag_index),
+                        origin_role=excluded.origin_role,
+                        origin_artifact=excluded.origin_artifact,
+                        stable_locator=excluded.stable_locator,
+                        accepted=MAX(flag_slots.accepted, excluded.accepted),
+                        evidence_ref=CASE WHEN excluded.evidence_ref != '' THEN excluded.evidence_ref ELSE flag_slots.evidence_ref END,
+                        observed_gen=MAX(flag_slots.observed_gen, excluded.observed_gen),
+                        accepted_gen=MAX(flag_slots.accepted_gen, excluded.accepted_gen),
+                        last_candidate_sha8=CASE WHEN excluded.last_candidate_sha8 != '' THEN excluded.last_candidate_sha8 ELSE flag_slots.last_candidate_sha8 END,
+                        updated_at=excluded.updated_at
+                    """,
+                    (
+                        str(scope_key),
+                        str(slot_key),
+                        int(flag_index) if flag_index is not None else None,
+                        str(origin_role)[:64],
+                        str(origin_artifact)[:160],
+                        str(stable_locator)[:160],
+                        1 if accepted else 0,
+                        str(evidence_ref)[:160],
+                        int(observed_gen),
+                        int(accepted_gen),
+                        str(last_candidate_sha8)[:16],
+                        now,
+                    ),
+                )
+                conn.execute("COMMIT;")
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+            finally:
+                conn.close()
+
+    def load_flag_slots(self, scope_key: str) -> list[dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM flag_slots WHERE scope_key = ? ORDER BY updated_at ASC",
+                    (str(scope_key),),
+                ).fetchall()
+                return [
+                    {**dict(r), "accepted": bool(r["accepted"])}
+                    for r in rows
+                ]
+            finally:
+                conn.close()
+
+    def upsert_cred_metadata(
+        self,
+        scope_key: str,
+        cred_id: str,
+        *,
+        kind: str = "password",
+        principal: str = "",
+        secret_ref: str = "",
+        source_evidence: str = "",
+        scope_state: str = "untested",
+        observed_gen: int = 1,
+        validity_scope: str = "cross_gen_static",
+        priority_role: bool = False,
+        notes: str = "",
+    ) -> None:
+        """Persist metadata-only credential entry (NEVER stores plaintext secrets)."""
+        safe_ref = str(secret_ref or "").strip()
+        if not safe_ref.startswith("cred://"):
+            safe_ref = f"cred://{cred_id}"
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                conn.execute(
+                    """
+                    INSERT INTO cred_metadata (
+                        scope_key, cred_id, kind, principal, secret_ref, source_evidence,
+                        scope_state, observed_gen, validity_scope, priority_role, notes, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(scope_key, cred_id) DO UPDATE SET
+                        kind=excluded.kind,
+                        principal=excluded.principal,
+                        secret_ref=excluded.secret_ref,
+                        source_evidence=excluded.source_evidence,
+                        scope_state=excluded.scope_state,
+                        observed_gen=MAX(cred_metadata.observed_gen, excluded.observed_gen),
+                        validity_scope=excluded.validity_scope,
+                        priority_role=MAX(cred_metadata.priority_role, excluded.priority_role),
+                        notes=excluded.notes,
+                        updated_at=excluded.updated_at
+                    """,
+                    (
+                        str(scope_key),
+                        str(cred_id),
+                        str(kind)[:48],
+                        str(principal)[:120],
+                        safe_ref[:120],
+                        str(source_evidence)[:160],
+                        str(scope_state)[:32],
+                        int(observed_gen),
+                        str(validity_scope)[:32],
+                        1 if priority_role else 0,
+                        str(notes)[:200],
+                        now,
+                    ),
+                )
+                conn.execute("COMMIT;")
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+            finally:
+                conn.close()
+
+    def upsert_pivot_edge(
+        self,
+        scope_key: str,
+        edge_id: str,
+        *,
+        from_role: str,
+        to_role: str,
+        service: str,
+        cred_id: str = "",
+        status: str = "untested",
+        oracle: str = "",
+        last_error: str = "",
+        priority: int = 5,
+        observed_gen: int = 1,
+        verified_gen: int = 0,
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                conn.execute(
+                    """
+                    INSERT INTO pivot_edges (
+                        scope_key, edge_id, from_role, to_role, service, cred_id,
+                        status, oracle, last_error, priority, observed_gen, verified_gen, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(scope_key, edge_id) DO UPDATE SET
+                        from_role=excluded.from_role,
+                        to_role=excluded.to_role,
+                        service=excluded.service,
+                        cred_id=excluded.cred_id,
+                        status=excluded.status,
+                        oracle=excluded.oracle,
+                        last_error=excluded.last_error,
+                        priority=MIN(pivot_edges.priority, excluded.priority),
+                        observed_gen=MAX(pivot_edges.observed_gen, excluded.observed_gen),
+                        verified_gen=MAX(pivot_edges.verified_gen, excluded.verified_gen),
+                        updated_at=excluded.updated_at
+                    """,
+                    (
+                        str(scope_key),
+                        str(edge_id),
+                        str(from_role)[:64],
+                        str(to_role)[:64],
+                        str(service)[:64],
+                        str(cred_id)[:120],
+                        str(status)[:32],
+                        str(oracle)[:200],
+                        str(last_error)[:200],
+                        int(priority),
+                        int(observed_gen),
+                        int(verified_gen),
+                        now,
+                    ),
+                )
+                conn.execute("COMMIT;")
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+            finally:
+                conn.close()
+
+    def upsert_capability(
+        self,
+        scope_key: str,
+        cap_id: str,
+        *,
+        role: str,
+        access_level: str,
+        replay_ref: str = "",
+        verified: bool = False,
+        consumed: bool = False,
+        observed_gen: int = 1,
+        verified_gen: int = 0,
+        evidence_ref: str = "",
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                conn.execute(
+                    """
+                    INSERT INTO capabilities (
+                        scope_key, cap_id, role, access_level, replay_ref,
+                        verified, consumed, observed_gen, verified_gen, evidence_ref, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(scope_key, cap_id) DO UPDATE SET
+                        role=excluded.role,
+                        access_level=excluded.access_level,
+                        replay_ref=excluded.replay_ref,
+                        verified=MAX(capabilities.verified, excluded.verified),
+                        consumed=MAX(capabilities.consumed, excluded.consumed),
+                        observed_gen=MAX(capabilities.observed_gen, excluded.observed_gen),
+                        verified_gen=MAX(capabilities.verified_gen, excluded.verified_gen),
+                        evidence_ref=excluded.evidence_ref,
+                        updated_at=excluded.updated_at
+                    """,
+                    (
+                        str(scope_key),
+                        str(cap_id),
+                        str(role)[:64],
+                        str(access_level)[:64],
+                        str(replay_ref)[:160],
+                        1 if verified else 0,
+                        1 if consumed else 0,
+                        int(observed_gen),
+                        int(verified_gen),
+                        str(evidence_ref)[:160],
+                        now,
+                    ),
+                )
+                conn.execute("COMMIT;")
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
             finally:
                 conn.close()

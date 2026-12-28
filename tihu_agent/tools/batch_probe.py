@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import math
 import time
 from datetime import datetime, timezone
@@ -21,8 +22,11 @@ from tihu_agent.tools.base import (
     get_active_tool_scope,
     parent_challenge_scope,
     resolve_scoped_url,
+    resolve_tool_scope_challenge_and_gen,
+    scrub_tool_output_with_broker,
     truncate_output,
 )
+from tihu_agent.tools.http_tool import _substitute_cred_placeholders
 from tihu_agent.tools.bash_tool import (
     CROSS_CHALLENGE_IP_BLOCKED_SUMMARY,
     CROSS_CHALLENGE_IP_ERROR,
@@ -143,6 +147,14 @@ class BatchProbeTool(BaseTool):
             "json_body": {"type": "object", "description": "JSON request body."},
             "follow_redirects": {"type": "boolean", "description": "Follow 3xx redirects (default false)."},
             "timeout_sec": {"type": "number", "description": "Total timeout sec (<=30)."},
+            "cred_ref": {
+                "type": "string",
+                "description": "Optional Broker cred://<id> reference resolved inside current challenge scope.",
+            },
+            "cred_purpose": {
+                "type": "string",
+                "description": "Optional credential usage context (http_basic, api, bearer, http_form).",
+            },
         },
         "required": ["action", "url"],
         "additionalProperties": False,
@@ -160,8 +172,29 @@ class BatchProbeTool(BaseTool):
         # Optional TargetHealthMonitor binding (duck typing; unset = behaviour unchanged).
         self._target_health: Any = None
         self._peer_blocked_ips_getter: Callable[[], set[str]] | None = None
+        self._broker: Any = None
+        self._challenge_getter: Callable[[], Any] | None = None
         self._throttle_until: float = 0.0
         self._next_fuzz_concurrency: int | None = None
+
+    def bind_broker(self, broker: Any) -> None:
+        """Bind optional InternalTypedBroker (duck-typed; never exposes raw adapters/tokens)."""
+        self._broker = broker
+
+    def bind_challenge_getter(self, getter: Callable[[], Any] | None) -> None:
+        """Bind a per-challenge id getter (duck-typed) for Broker cred:// scoping."""
+        self._challenge_getter = getter
+
+    def _resolve_challenge_id(self, scope: str) -> str:
+        if self._challenge_getter is not None:
+            try:
+                val = str(self._challenge_getter() or "").strip()
+                if val:
+                    return val
+            except Exception:
+                pass
+        cid, _ = resolve_tool_scope_challenge_and_gen(scope)
+        return cid
 
     def bind_target_health(self, monitor: Any | None) -> None:
         """Optionally mount a TargetHealthMonitor-like object (hasattr duck typing)."""
@@ -370,6 +403,72 @@ class BatchProbeTool(BaseTool):
         base_data = kwargs.get("data")
         base_json = kwargs.get("json_body")
         follow_redirects = bool(kwargs.get("follow_redirects", False))
+
+        scope = get_active_tool_scope() or "__default__"
+        cid = self._resolve_challenge_id(scope)
+        _, cur_gen = resolve_tool_scope_challenge_and_gen(scope)
+        cred_ref = str(kwargs.get("cred_ref") or "").strip()
+        cred_purpose = str(kwargs.get("cred_purpose") or "").strip().lower()
+        if cred_ref:
+            if self._broker is None:
+                return ToolResult(
+                    ok=False,
+                    error="cred_ref_unauthorized",
+                    summary="[BLOCKED] cred_ref requires active InternalTypedBroker in current challenge scope.",
+                )
+            cred_env, auth_params, cred_err = self._broker.inject_cred_env(
+                cred_ref,
+                challenge_id=cid,
+                purpose=cred_purpose,
+                current_gen=cur_gen,
+            )
+            if cred_err != "ok":
+                return ToolResult(
+                    ok=False,
+                    error=cred_err,
+                    summary=f"[BLOCKED] Credential reference {cred_ref} rejected ({cred_err}).",
+                )
+            user = str(auth_params.get("username") or cred_env.get("TIHU_CRED_USER") or "")
+            secret = str(auth_params.get("secret") or cred_env.get("TIHU_CRED_SECRET") or "")
+            used_placeholder = False
+            if base_headers:
+                base_headers, ch = _substitute_cred_placeholders(base_headers, user, secret)
+                used_placeholder = used_placeholder or ch
+            if base_params:
+                base_params, ch = _substitute_cred_placeholders(base_params, user, secret)
+                used_placeholder = used_placeholder or ch
+            if base_data is not None:
+                base_data, ch = _substitute_cred_placeholders(base_data, user, secret)
+                used_placeholder = used_placeholder or ch
+            if base_json is not None:
+                base_json, ch = _substitute_cred_placeholders(base_json, user, secret)
+                used_placeholder = used_placeholder or ch
+
+            if cred_purpose in ("http_basic", "basic"):
+                raw_pair = f"{user}:{secret}".encode("utf-8")
+                base_headers["Authorization"] = f"Basic {base64.b64encode(raw_pair).decode('ascii')}"
+            elif cred_purpose in ("api", "bearer", "token"):
+                tok = str(auth_params.get("bearer_token") or secret)
+                base_headers["Authorization"] = f"Bearer {tok}"
+            elif cred_purpose in ("http_form", "form") and method in ("POST", "PUT", "PATCH"):
+                if isinstance(base_json, dict):
+                    base_json = dict(base_json)
+                    base_json.setdefault("username", user)
+                    base_json.setdefault("password", secret)
+                elif isinstance(base_data, dict):
+                    base_data = dict(base_data)
+                    base_data.setdefault("username", user)
+                    base_data.setdefault("password", secret)
+                elif base_data is None:
+                    base_data = {"username": user, "password": secret}
+            elif (
+                not used_placeholder
+                and user
+                and secret
+                and not any(k.lower() == "authorization" for k in base_headers)
+            ):
+                raw_pair = f"{user}:{secret}".encode("utf-8")
+                base_headers["Authorization"] = f"Basic {base64.b64encode(raw_pair).decode('ascii')}"
         raw_timeout = kwargs.get("timeout_sec") or _MAX_TOTAL_TIMEOUT_SEC
         try:
             timeout_val = float(raw_timeout)
@@ -394,7 +493,7 @@ class BatchProbeTool(BaseTool):
             param_name = str(kwargs.get("param_name") or "").strip()
             param_in = str(kwargs.get("param_in") or "query").strip()
 
-            return await self._run_fuzz(
+            result = await self._run_fuzz(
                 url=url,
                 method=method,
                 payloads=payloads,
@@ -412,6 +511,9 @@ class BatchProbeTool(BaseTool):
                 total_timeout=total_timeout,
                 log_dir=log_dir,
             )
+            if self._broker is not None:
+                result.summary = scrub_tool_output_with_broker(result.summary, self._broker, cid)
+            return result
 
         raw_burst = kwargs.get("burst") or 15
         try:
@@ -430,7 +532,7 @@ class BatchProbeTool(BaseTool):
                 ),
                 error="target_throttled",
             )
-        return await self._run_race(
+        result = await self._run_race(
             url=url,
             method=method,
             burst=burst,
@@ -445,6 +547,9 @@ class BatchProbeTool(BaseTool):
             total_timeout=total_timeout,
             log_dir=log_dir,
         )
+        if self._broker is not None:
+            result.summary = scrub_tool_output_with_broker(result.summary, self._broker, cid)
+        return result
 
     async def _run_fuzz(
         self,
