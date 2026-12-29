@@ -1396,6 +1396,11 @@ class SolverLoop:
                 wt_obj.bind_peer_blocked_ips_getter(_get_active_peer_blocked_ips)
             if hasattr(wt_obj, "bind_verified_stack_getter") and callable(getattr(wt_obj, "bind_verified_stack_getter")):
                 wt_obj.bind_verified_stack_getter(_get_active_verified_stack)
+        self.broker.set_event_callback(
+            lambda ev_type, cid, data: self.logger.log_event(
+                ev_type, challenge_id=cid, data=data
+            )
+        )
         self.intent_worker.bind_broker(self.broker)
         self.intent_worker.bind_lease_manager(self.lease_manager)
 
@@ -2135,7 +2140,9 @@ class SolverLoop:
 
     @staticmethod
     def _snapshot_growth_counters(bb: Blackboard) -> dict[str, int]:
-        """Program-owned counters for RedAmonController.compute_state_growth."""
+        """Normalized program-owned high-value state counters (v1.3.0-M1 WP-A3)."""
+        if hasattr(bb, "state_growth_snapshot"):
+            return bb.state_growth_snapshot()
         return {
             "credentials": len(getattr(bb, "credentials", {}) or {}),
             "capabilities": len(getattr(bb, "capabilities", {}) or {}),
@@ -2143,6 +2150,14 @@ class SolverLoop:
             "verified_vulns": len(bb.verified_only()),
             "accepted_flags": _bb_effective_correct_flags(bb),
         }
+
+    @staticmethod
+    def _compute_state_growth(
+        prev_snapshot: dict[str, int],
+        curr_snapshot: dict[str, int],
+    ) -> int:
+        """Compute normalized positive delta across services/hosts/creds/caps/dead_ends/flags (WP-A3)."""
+        return Blackboard.compute_state_growth_delta(prev_snapshot, curr_snapshot)
 
     def _evaluate_hot_lease_decision(
         self,
@@ -2285,8 +2300,27 @@ class SolverLoop:
                     accepted_gen=srec.accepted_gen,
                     last_candidate_sha8=srec.last_candidate_sha8,
                 )
-        except Exception:
-            pass
+            if hasattr(self.evidence_store, "upsert_credential_attempt"):
+                for akey, arec in list((getattr(bb, "credential_attempts", None) or {}).items()):
+                    if isinstance(arec, dict):
+                        self.evidence_store.upsert_credential_attempt(
+                            challenge_id,
+                            akey,
+                            cred_id=str(arec.get("cred_id") or ""),
+                            principal=str(arec.get("principal") or ""),
+                            service=str(arec.get("service") or ""),
+                            host_role=str(arec.get("host_role") or ""),
+                            status=str(arec.get("status") or "failed"),
+                            reason=str(arec.get("reason") or ""),
+                            observed_gen=int(arec.get("gen", 1) or 1),
+                            evidence_ref=str(arec.get("evidence_ref") or ""),
+                        )
+        except Exception as exc:
+            self.logger.log_event(
+                "tsg_store_sync_error",
+                challenge_id=challenge_id,
+                data={"error": f"{type(exc).__name__}: {str(exc)[:200]}"},
+            )
 
     @staticmethod
     def _normalize_flag_origin_artifact(tc_name: str, tc_args: dict[str, Any]) -> str:
@@ -2325,6 +2359,157 @@ class SolverLoop:
                 return f"sql:{tbl_m.group(1)}"[:120]
         return str(tc_name or "")[:120]
 
+    def _read_full_log_for_tsg(self, full_log_path: str | None) -> str:
+        """Read bounded full tool log (up to tsg_ingest_max_log_bytes) iff inside allowed workspace/logs dirs (WP-A2)."""
+        raw_p = str(full_log_path or "").strip()
+        if not raw_p:
+            return ""
+        try:
+            resolved = Path(raw_p).resolve()
+            if not resolved.is_file():
+                return ""
+            allowed_roots: list[Path] = []
+            for attr in ("logs_dir", "workspace_dir"):
+                r = getattr(self.settings, attr, None)
+                if r:
+                    try:
+                        allowed_roots.append(Path(r).resolve())
+                    except OSError:
+                        pass
+            in_scope = False
+            for root in allowed_roots:
+                try:
+                    resolved.relative_to(root)
+                    in_scope = True
+                    break
+                except ValueError:
+                    continue
+            if not in_scope:
+                return ""
+            max_bytes = max(4096, int(getattr(self.settings.budget, "tsg_ingest_max_log_bytes", 262144) or 262144))
+            with resolved.open("rb") as fh:
+                raw_bytes = fh.read(max_bytes)
+            return raw_bytes.decode("utf-8", errors="replace")
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _resolve_origin_role(
+        bb: Blackboard,
+        tc_args: dict[str, Any],
+        target_url: str | None = None,
+    ) -> str:
+        """Resolve host role from current-gen host_roles without guessing unknown roles (WP-A2)."""
+        entry_host = ""
+        if target_url:
+            try:
+                entry_host = (urlsplit(target_url if "://" in target_url else f"http://{target_url}").hostname or "").lower()
+            except Exception:
+                entry_host = ""
+        cand_host = ""
+        raw_url = str(tc_args.get("url") or "").strip()
+        if raw_url:
+            try:
+                cand_host = (urlsplit(raw_url if "://" in raw_url else f"http://{raw_url}").hostname or "").lower()
+            except Exception:
+                cand_host = ""
+        if not cand_host:
+            cmd_blob = str(tc_args.get("command") or tc_args.get("code") or "")
+            ip_m = re.search(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", cmd_blob)
+            if ip_m and ip_m.group(1) not in ("127.0.0.1", "0.0.0.0"):
+                cand_host = ip_m.group(1)
+        if not cand_host:
+            return "entry"
+        if hasattr(bb, "resolve_role_for_host"):
+            resolved = bb.resolve_role_for_host(cand_host, default_role="")
+            if resolved:
+                return resolved
+        if entry_host and cand_host == entry_host:
+            return "entry"
+        return "unknown"
+
+    @staticmethod
+    def _build_normalized_axis_key(
+        tc_name: str,
+        tc_args: dict[str, Any] | None,
+        default_target_url: str = "",
+    ) -> str:
+        """Normalize probe axis to (host|service|route|param); never slice code[:48] (WP-A3)."""
+        name = str(tc_name or "").strip().lower()
+        args = tc_args if isinstance(tc_args, dict) else {}
+        def_host = ""
+        if default_target_url:
+            try:
+                def_host = (urlsplit(default_target_url if "://" in default_target_url else f"http://{default_target_url}").hostname or "").lower()
+            except Exception:
+                def_host = ""
+
+        if name in ("http_client", "batch_probe"):
+            raw_url = str(args.get("url") or default_target_url or "").strip()
+            parsed = urlsplit(raw_url if "://" in raw_url else f"http://{raw_url}") if raw_url else None
+            host = (parsed.hostname or def_host or "unknown").lower() if parsed else (def_host or "unknown")
+            service = (parsed.scheme or "http").lower() if parsed else "http"
+            route = (parsed.path or "/") if parsed else "/"
+            param_keys: set[str] = set()
+            if parsed and parsed.query:
+                for seg in parsed.query.split("&"):
+                    if seg.strip():
+                        param_keys.add(seg.split("=", 1)[0].strip().lower())
+            for body_k in ("params", "data", "json", "json_body", "form_data"):
+                bv = args.get(body_k)
+                if isinstance(bv, dict):
+                    param_keys.update(str(k).strip().lower() for k in bv.keys() if str(k).strip())
+            param = ",".join(sorted(param_keys)) or "-"
+            return f"{host}|{service}|{route}|{param}"
+
+        if name in ("bash_exec", "python_exec"):
+            blob = str(args.get("command") or args.get("code") or "")
+            # Extract target URL or IP/host from command/script (skipping boilerplate imports)
+            url_m = re.search(r"https?://[^\s'\"`<>]+", blob)
+            host = def_host or "local"
+            service = name
+            route = "/"
+            param_keys_cmd: set[str] = set()
+            if url_m:
+                parsed = urlsplit(url_m.group(0))
+                host = (parsed.hostname or host).lower()
+                service = (parsed.scheme or "http").lower()
+                route = parsed.path or "/"
+                if parsed.query:
+                    for seg in parsed.query.split("&"):
+                        if seg.strip():
+                            param_keys_cmd.add(seg.split("=", 1)[0].strip().lower())
+            else:
+                ip_m = re.search(r"\b(\d{1,3}(?:\.\d{1,3}){3})(?::(\d{1,5}))?\b", blob)
+                if ip_m and ip_m.group(1) not in ("127.0.0.1", "0.0.0.0"):
+                    host = ip_m.group(1)
+                    if ip_m.group(2):
+                        route = f":{ip_m.group(2)}"
+                svc_m = re.search(r"(?i)\b(ssh|scp|sftp|ftp|mysql|psql|postgres|redis|smb|ldap|curl|wget|nmap|nc|paramiko|ftplib|pymysql)\b", blob)
+                if svc_m:
+                    svc_tok = svc_m.group(1).lower()
+                    service = {
+                        "paramiko": "ssh",
+                        "ftplib": "ftp",
+                        "pymysql": "mysql",
+                        "psql": "postgres",
+                    }.get(svc_tok, svc_tok)
+                path_m = re.search(r"(?<![A-Za-z0-9_.\-])(/(?:[A-Za-z0-9_.\-]+/)*[A-Za-z0-9_.\-]{1,48})", blob)
+                if path_m and route == "/":
+                    route = path_m.group(1)
+            for pm in re.findall(r"(?:--([a-zA-Z0-9_-]{2,24})|\b([a-zA-Z_][a-zA-Z0-9_]{1,20})\s*=\s*['\"]?[^'\"\s,;)]+)", blob):
+                tok = (pm[0] or pm[1] or "").lower()
+                if tok and tok not in ("import", "from", "return", "timeout", "verify", "encoding", "errors", "headers", "url"):
+                    param_keys_cmd.add(tok)
+                    if len(param_keys_cmd) >= 6:
+                        break
+            param = ",".join(sorted(param_keys_cmd)) or "-"
+            return f"{host}|{service}|{route}|{param}"
+
+        tgt = str(args.get("path") or args.get("binary_path") or args.get("session_id") or args.get("query") or args.get("archive_id") or "-")[:64]
+        act = str(args.get("action") or args.get("mode") or "-")[:32]
+        return f"{def_host or 'local'}|{name}|{tgt}|{act}"
+
     def _ingest_and_scrub_tool_output(
         self,
         *,
@@ -2334,30 +2519,43 @@ class SolverLoop:
         tc_args: dict[str, Any],
         result: ToolResult,
     ) -> tuple[str, str]:
-        """Ingest domain tool outputs into TSG, sync metadata to SQLite, scrub secrets, and check brute-force guardrail."""
+        """Ingest domain tool outputs (full log preferred over 3K summary) into TSG, sync SQLite, and scrub secrets."""
         raw_summary = result.summary or ""
         guardrail_note = ""
-        if tc_name in self._TSG_INGEST_TOOLS and raw_summary:
+        if tc_name in self._TSG_INGEST_TOOLS and (raw_summary or result.full_log_path):
             ev_ref = (
                 shorten_evidence_ref(f"log:{result.full_log_path}")
                 if result.full_log_path
                 else f"tool:{tc_name}:s{state.global_step}"
             )
             origin_art = self._normalize_flag_origin_artifact(tc_name, tc_args)
-            if hasattr(state.blackboard, "ingest_tool_output_to_tsg"):
+            origin_role = self._resolve_origin_role(state.blackboard, tc_args, challenge.target_url)
+            full_log_text = self._read_full_log_for_tsg(result.full_log_path)
+            ingest_text = full_log_text if full_log_text else raw_summary
+            if ingest_text and hasattr(state.blackboard, "ingest_tool_output_to_tsg"):
                 try:
                     state.blackboard.ingest_tool_output_to_tsg(
                         tc_name,
-                        raw_summary,
+                        ingest_text,
                         step=state.global_step,
                         evidence_ref=ev_ref,
                         current_gen=max(1, int(state.instance_generation or 1)),
                         broker=self.broker,
-                        origin_role="entry",
+                        origin_role=origin_role,
                         origin_artifact=origin_art,
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logging.getLogger(__name__).warning(
+                        "TSG ingest failed for challenge=%s tool=%s: %s",
+                        challenge.challenge_id,
+                        tc_name,
+                        exc,
+                    )
+                    self.logger.log_event(
+                        "tsg_ingest_error",
+                        challenge_id=challenge.challenge_id,
+                        data={"tool": tc_name, "error": f"{type(exc).__name__}: {str(exc)[:200]}"},
+                    )
             self._sync_tsg_metadata_to_store(challenge.challenge_id, state.blackboard)
         if tc_name in ("bash_exec", "python_exec"):
             cmd_blob = json.dumps(tc_args, ensure_ascii=False)
@@ -2374,8 +2572,18 @@ class SolverLoop:
         if self.broker is not None and scrubbed:
             try:
                 scrubbed = str(self.broker.scrub_secrets(scrubbed, challenge_id=challenge.challenge_id))
-            except Exception:
-                pass
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "Secret scrub failed for challenge=%s tool=%s: %s",
+                    challenge.challenge_id,
+                    tc_name,
+                    exc,
+                )
+                self.logger.log_event(
+                    "secret_scrub_error",
+                    challenge_id=challenge.challenge_id,
+                    data={"tool": tc_name, "error": f"{type(exc).__name__}: {str(exc)[:200]}"},
+                )
         return scrubbed, guardrail_note
 
     async def dispatch_foothold_parallel_branches(
@@ -5332,8 +5540,27 @@ class SolverLoop:
         has_uncovered_coverage: Callable[[], bool] | None = None,
         has_progress: bool = False,
         container_started_mono: float | None = None,
+        state_growth_since_last_ext: int | None = None,
+        zero_growth_extensions_used: int = 0,
     ) -> tuple[bool, float | None]:
-        """Extend container slice in-place when safe (no competitor OR active progress) within container TTL guard."""
+        """Extend container slice in-place when safe within TTL guard and bounded zero-growth gate (WP-B)."""
+        max_zg_ext = max(0, int(getattr(self.settings.budget, "max_zero_growth_slice_extensions", 1) or 0))
+        no_external_growth = (
+            (state_growth_since_last_ext is not None and int(state_growth_since_last_ext) <= 0)
+            and not has_progress
+        )
+        if no_external_growth and int(zero_growth_extensions_used) >= max_zg_ext:
+            self.logger.log_event(
+                "in_place_slice_extend_blocked_zero_growth",
+                challenge_id=challenge.challenge_id,
+                data={
+                    "reason": reason,
+                    "zero_growth_extensions_used": int(zero_growth_extensions_used),
+                    "max_zero_growth_slice_extensions": max_zg_ext,
+                },
+            )
+            return False, None
+
         ttl_guard = float(self.settings.budget.container_ttl_guard_sec or 0.0)
         start_mono = container_started_mono if container_started_mono is not None else state.container_started_mono
         remaining_ttl: float | None = None
@@ -5908,6 +6135,8 @@ class SolverLoop:
         last_continue_nudge_progress: tuple[int, int, int] | None = None
         last_continue_nudge_tool_calls: int | None = None
         sole_task_soft_continues = 0
+        zero_growth_extensions_used = 0
+        slice_state_growth_since_ext = 0
         supervisor_grace_steps = max(
             1, int(getattr(self.settings.budget, "continuous_supervisor_grace_steps", 5) or 5)
         )
@@ -6077,17 +6306,16 @@ class SolverLoop:
             return None, tk_progressed
 
         def _try_sole_task_inplace_continue(yield_reason: str) -> bool:
-            """Bounded in-place continuation when no idle competitor exists and container TTL allows."""
-            nonlocal sole_task_soft_continues, round_deadline
-            nonlocal no_tool_nudge_count, early_stop_nudge_count
-            nonlocal consecutive_zero_progress_reviews, pending_supervisor_eval
-            nonlocal pending_supervisor_grace_steps, stagnant_steps_in_slice
+            """Bounded in-place continuation when no idle competitor exists; NEVER resets stagnation counters (WP-B)."""
+            nonlocal sole_task_soft_continues, zero_growth_extensions_used, slice_state_growth_since_ext
+            nonlocal round_deadline, no_tool_nudge_count, early_stop_nudge_count
             if (
                 has_idle_competitor is None
                 or has_idle_competitor()
                 or sole_task_soft_continues >= 2
             ):
                 return False
+            had_growth = slice_state_growth_since_ext > 0
             ext_ok, ext_dl = self._try_extend_slice_in_place(
                 challenge=challenge,
                 state=state,
@@ -6095,27 +6323,43 @@ class SolverLoop:
                 global_step_limit=global_step_limit,
                 has_idle_competitor=has_idle_competitor,
                 has_uncovered_coverage=has_uncovered_coverage,
-                has_progress=progress_seen_in_slice or state.multi_flag_detected,
+                has_progress=had_growth,
                 container_started_mono=state.container_started_mono,
+                state_growth_since_last_ext=slice_state_growth_since_ext,
+                zero_growth_extensions_used=zero_growth_extensions_used,
             )
             if not ext_ok:
                 return False
             sole_task_soft_continues += 1
+            if not had_growth:
+                zero_growth_extensions_used += 1
+            slice_state_growth_since_ext = 0
             if ext_dl is not None:
                 round_deadline = ext_dl
             no_tool_nudge_count = 0
             early_stop_nudge_count = 0
-            consecutive_zero_progress_reviews = 0
-            pending_supervisor_eval = False
-            pending_supervisor_grace_steps = 0
-            stagnant_steps_in_slice = 0
+            # WP-B invariant: NEVER clear consecutive_zero_progress_reviews or stagnant_steps_in_slice!
             recent_tool_calls.clear()
+            active_lids = {
+                getattr(ls, "direction_key", "")
+                for ls in self.lease_manager.active_leases(challenge.challenge_id)
+            } | {
+                getattr(ls, "lease_id", "")
+                for ls in self.lease_manager.active_leases(challenge.challenge_id)
+            }
+            alt_f = state.blackboard.next_executable_frontiers(top_k=2, active_lease_ids=active_lids)
+            alt_hint = ""
+            if alt_f:
+                alt_hint = "\n推荐替代 Frontier:\n" + "\n".join(
+                    f"- [{f.frontier_id}] ({f.kind}) {f.target} | {f.action_hint}" for f in alt_f
+                )
             state.messages.append(
                 {
                     "role": "user",
                     "content": (
                         f"[原地续跑 #{sole_task_soft_continues}] 当前无其他待切入竞争题目且容器 TTL 充足，"
-                        "避免无意义销毁重建容器。请切换全新切入视角、复用 solve_scripts 或尝试未覆盖工具继续推进。"
+                        "避免无意义销毁重建容器。请切换全新 Frontier/视角继续推进。"
+                        + alt_hint
                     ),
                 }
             )
@@ -6182,6 +6426,7 @@ class SolverLoop:
                     )
 
             if round_deadline is not None and (round_deadline - time.monotonic()) <= 2.0:
+                had_growth_dl = slice_state_growth_since_ext > 0
                 extended, next_dl = self._try_extend_slice_in_place(
                     challenge=challenge,
                     state=state,
@@ -6189,16 +6434,22 @@ class SolverLoop:
                     global_step_limit=global_step_limit,
                     has_idle_competitor=has_idle_competitor,
                     has_uncovered_coverage=has_uncovered_coverage,
-                    has_progress=progress_seen_in_slice or state.multi_flag_detected,
+                    has_progress=had_growth_dl,
                     container_started_mono=state.container_started_mono,
+                    state_growth_since_last_ext=slice_state_growth_since_ext,
+                    zero_growth_extensions_used=zero_growth_extensions_used,
                 )
                 if extended:
+                    if not had_growth_dl:
+                        zero_growth_extensions_used += 1
+                    slice_state_growth_since_ext = 0
                     round_deadline = next_dl
                 else:
                     return await _finish_unsolved("step_slice_done", "round_time_budget_reached")
 
             # 2. Slice step limit check (with TTL-safe in-place extension if no competitor or active progress)
             if slice_step_cap is not None and steps_executed >= slice_step_cap:
+                had_growth_sl = slice_state_growth_since_ext > 0
                 extended, next_dl = self._try_extend_slice_in_place(
                     challenge=challenge,
                     state=state,
@@ -6206,10 +6457,15 @@ class SolverLoop:
                     global_step_limit=global_step_limit,
                     has_idle_competitor=has_idle_competitor,
                     has_uncovered_coverage=has_uncovered_coverage,
-                    has_progress=progress_seen_in_slice or state.multi_flag_detected,
+                    has_progress=had_growth_sl,
                     container_started_mono=state.container_started_mono,
+                    state_growth_since_last_ext=slice_state_growth_since_ext,
+                    zero_growth_extensions_used=zero_growth_extensions_used,
                 )
                 if extended:
+                    if not had_growth_sl:
+                        zero_growth_extensions_used += 1
+                    slice_state_growth_since_ext = 0
                     slice_step_cap = steps_executed + max(10, int(self.settings.budget.continuous_max_steps_per_slice // 2))
                     if next_dl is not None:
                         round_deadline = next_dl
@@ -6698,31 +6954,58 @@ class SolverLoop:
             sessions_grew = len(state.blackboard.auth_sessions) > sessions_before
             flags_grew = _bb_effective_correct_flags(state.blackboard) > flags_before
             curr_growth_snap = self._snapshot_growth_counters(state.blackboard)
-            step_state_growth = redamon_ctrl.compute_state_growth(prev_growth_snap, curr_growth_snap)
+            step_state_growth = self._compute_state_growth(prev_growth_snap, curr_growth_snap)
             prev_growth_snap = curr_growth_snap
+            if step_state_growth > 0:
+                slice_state_growth_since_ext += step_state_growth
+                zero_growth_extensions_used = 0
             if step_sigs:
                 probe_sig_str = " ".join(f"{t}:{s}" for t, s in step_sigs)
                 is_novel_p, max_sim_p = redamon_ctrl.check_probe_novelty(probe_sig_str)
-                axis_key_p = f"{step_sigs[0][0]}:{step_sigs[0][1][:48]}"
+                first_tc = resp.tool_calls[0]
+                axis_key_p = self._build_normalized_axis_key(
+                    first_tc.name,
+                    first_tc.arguments,
+                    default_target_url=challenge.target_url or "",
+                )
                 axis_locked, axis_reason = redamon_ctrl.record_axis_step(
                     axis_key_p, state_growth=step_state_growth
                 )
                 if (not is_novel_p) or axis_locked:
+                    active_lids_r = {
+                        getattr(ls, "direction_key", "")
+                        for ls in self.lease_manager.active_leases(challenge.challenge_id)
+                    } | {
+                        getattr(ls, "lease_id", "")
+                        for ls in self.lease_manager.active_leases(challenge.challenge_id)
+                    }
+                    alt_frontiers = state.blackboard.next_executable_frontiers(
+                        top_k=2, active_lease_ids=active_lids_r
+                    )
                     self.logger.log_event(
                         "redamon_anti_anchoring_triggered",
                         challenge_id=challenge.challenge_id,
                         data={
                             "novel": is_novel_p,
                             "max_jaccard": round(max_sim_p, 3),
+                            "axis_key": axis_key_p,
                             "axis_locked": axis_locked,
                             "axis_reason": axis_reason,
                             "state_growth": step_state_growth,
+                            "alt_frontiers": [f.frontier_id for f in alt_frontiers],
                         },
                     )
+                    alt_block = ""
+                    if alt_frontiers:
+                        alt_block = "\n可执行替代 Frontier:\n" + "\n".join(
+                            f"- [{f.frontier_id}] ({f.kind}, score={f.score:.2f}) target={f.target} | action={f.action_hint} | oracle={f.oracle}"
+                            for f in alt_frontiers
+                        )
                     _append_user_message_folding(
                         state.messages,
                         f"[RedAmon 反锚定纠偏] 检测到重复探测或轴锁定({axis_reason}, jaccard={max_sim_p:.2f})，"
-                        "请立即切换到尚未探索的攻击面/凭证/端口/参数轴，严禁在零增长方向原地重复！",
+                        "请立即切换到尚未探索的攻击面/凭证/端口/参数轴，严禁在零增长方向原地重复！"
+                        + alt_block,
                     )
 
             # P0-2: Activate promising_bonus_granted on continuous verified_only() / auth_sessions breakthrough
@@ -8435,18 +8718,39 @@ class SolverLoop:
                         }
                     )
                 for cred in obs.discovered_credentials:
-                    c_stmt = f"发现凭证 ({obs.intent_id}): {cred}"
+                    raw_cred_s = str(cred or "").strip()
+                    if not raw_cred_s:
+                        continue
+                    c_stmt = f"发现凭证 ({obs.intent_id}): {raw_cred_s}"
                     has_ref = bool(obs.evidence_refs)
                     c_state: Literal["verified", "candidate"] = "verified" if has_ref else "candidate"
                     short_cred_ref = [shorten_evidence_ref(obs.evidence_refs[-1])] if has_ref else []
-                    self.broker.register_cred(
-                        challenge.challenge_id,
-                        username=cred[:120],
-                        secret_ref=short_cred_ref[0] if short_cred_ref else "",
-                        service="worker_discovered",
-                        host_role="entry",
-                        evidence_ref=short_cred_ref[0] if short_cred_ref else "",
-                    )
+                    # WP-A1 anti-self-poisoning: NEVER pass cred:// or [REDACTED] as username,
+                    # and NEVER call register_cred without a genuine non-placeholder secret_value!
+                    from tihu_agent.core.broker import is_self_ref_or_placeholder as _is_bad_cred_val
+
+                    if (
+                        not _is_bad_cred_val(raw_cred_s)
+                        and ":" in raw_cred_s
+                        and not raw_cred_s.lower().startswith(("http://", "https://", "cred://"))
+                    ):
+                        u_part, _, s_part = raw_cred_s.partition(":")
+                        u_clean = u_part.strip()[:120]
+                        s_clean = s_part.strip()
+                        if (
+                            u_clean
+                            and not _is_bad_cred_val(u_clean)
+                            and s_clean
+                            and not _is_bad_cred_val(s_clean)
+                        ):
+                            self.broker.register_cred(
+                                challenge.challenge_id,
+                                username=u_clean,
+                                secret_value=s_clean,
+                                service="worker_discovered",
+                                host_role="entry",
+                                evidence_ref=short_cred_ref[0] if short_cred_ref else "",
+                            )
                     state.blackboard.add_fact(
                         c_stmt,
                         evidence=f"worker={obs.intent_id}",

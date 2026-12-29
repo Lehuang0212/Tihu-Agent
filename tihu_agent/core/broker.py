@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import logging
 import re
 import time
 from typing import Any, Awaitable, Callable, Sequence
@@ -12,10 +13,216 @@ from typing import Any, Awaitable, Callable, Sequence
 from tihu_agent.core.blackboard import Blackboard
 from tihu_agent.core.intent_lease import IntentLease, IntentLeaseManager, LeaseState
 
+_BROKER_LOGGER = logging.getLogger(__name__)
+
 CRED_REF_UNAUTHORIZED_ERROR = "cred_ref_unauthorized"
 CRED_REF_EXPIRED_ERROR = "cred_ref_expired"
 CRED_REF_NOT_FOUND_ERROR = "cred_ref_not_found"
 FLAG_SLOT_ALREADY_ACCEPTED_ERROR = "flag_slot_already_accepted"
+
+_COMMON_LOW_ENTROPY_SECRETS: frozenset[str] = frozenset(
+    {
+        "user",
+        "users",
+        "root",
+        "admin",
+        "test",
+        "pass",
+        "password",
+        "passwd",
+        "ftp",
+        "ssh",
+        "http",
+        "https",
+        "true",
+        "false",
+        "null",
+        "none",
+        "host",
+        "name",
+        "code",
+        "data",
+        "login",
+        "auth",
+        "flag",
+        "guest",
+        "demo",
+        "info",
+        "file",
+        "path",
+        "port",
+        "home",
+        "work",
+        "text",
+        "list",
+        "json",
+        "html",
+        "body",
+        "head",
+        "get",
+        "post",
+        "put",
+        "delete",
+        "mysql",
+        "redis",
+        "token",
+        "secret",
+        "key",
+        "value",
+        "default",
+        "public",
+        "local",
+        "server",
+        "client",
+        "status",
+    }
+)
+_SELF_REF_PLACEHOLDER_VALUES: frozenset[str] = frozenset(
+    {
+        "none",
+        "null",
+        "true",
+        "false",
+        "changeme",
+        "xxx",
+        "xxxx",
+        "placeholder",
+        "example",
+        "dummy",
+        "sample",
+        "redacted",
+        "<redacted>",
+        "<secret>",
+        "<password>",
+        "<token>",
+        "<api_key>",
+        "your_password",
+        "your_token",
+        "your_secret",
+        "tihu_cred_secret",
+        "$tihu_cred_secret",
+        "${tihu_cred_secret}",
+        "$sshpass",
+        "${sshpass}",
+        "$ftp_pass",
+        "${ftp_pass}",
+        "$mysql_pwd",
+        "${mysql_pwd}",
+        "$pgpassword",
+        "${pgpassword}",
+    }
+)
+
+
+def is_self_ref_or_placeholder(value: str | None) -> bool:
+    """Return True iff `value` is empty, a cred:// self-ref, a redaction marker, or a placeholder."""
+    if value is None:
+        return True
+    raw = str(value).strip().strip("'\"`")
+    if not raw:
+        return True
+    low = raw.lower()
+    if low.startswith(("cred://", "[redacted", "<redacted", "tihu_cred_")):
+        return True
+    if low in _SELF_REF_PLACEHOLDER_VALUES:
+        return True
+    if raw.startswith("${") and raw.endswith("}"):
+        return True
+    return False
+
+
+def _is_weak_or_common_secret(secret: str) -> bool:
+    """Return True for short (<4), common English/tech words, or pure-alpha short (<8) secrets."""
+    s = str(secret or "")
+    if len(s) < 4:
+        return True
+    if s.lower() in _COMMON_LOW_ENTROPY_SECRETS:
+        return True
+    if len(s) < 8 and s.isalpha():
+        return True
+    return False
+
+
+def _scrub_secret_in_credential_context(
+    text: str,
+    *,
+    secret: str,
+    user: str,
+    replacement: str,
+) -> str:
+    """Redact a weak/short/common secret ONLY in explicit credential contexts (never in prose/identifiers)."""
+    esc_s = re.escape(secret)
+    out = text
+    # 1. Explicit credential key=value / env / JSON / YAML contexts
+    out = re.sub(
+        rf"(?i)(\b[A-Za-z0-9_.\-]*(?:password|passwd|pass|pwd|secret|token|auth|key|"
+        rf"sshpass|ftp_pass|mysql_pwd|pgpassword|tihu_cred_secret)[A-Za-z0-9_.\-]*\s*[:=]\s*['\"]?)"
+        rf"{esc_s}(?=['\"\s,;\)\]\}}\r\n]|$)",
+        lambda m: f"{m.group(1)}{replacement}",
+        out,
+    )
+    # 2. CLI password flags: -p secret / -p=secret / --password secret / --password=secret / -p'secret'
+    out = re.sub(
+        rf"(?i)((?:^|[\s;|&])(?:--password(?:=|\s+)|-p(?:\s+|=))['\"]?){esc_s}(?=['\"\s,;\)\]\}}\r\n]|$)",
+        lambda m: f"{m.group(1)}{replacement}",
+        out,
+    )
+    # 3. login/auth call or parameter context (e.g. login("u", "secret"), auth=("u", "secret"))
+    out = re.sub(
+        rf"(?i)(\b(?:login|auth)\b[^\r\n;]{{0,32}}?[:=,\(]\s*['\"]?){esc_s}(?=['\"\s,;\)\]\}}\r\n]|$)",
+        lambda m: f"{m.group(1)}{replacement}",
+        out,
+    )
+    # 4. URI userinfo scheme://user:secret@host
+    out = re.sub(
+        rf"(://[^:\s/@\"']+:){esc_s}(?=@)",
+        lambda m: f"{m.group(1)}{replacement}",
+        out,
+    )
+    # 5. Explicit user:secret pair when username is known
+    if user:
+        out = re.sub(
+            rf"(?<![A-Za-z0-9_])({re.escape(user)}:){esc_s}(?=[@\s'\",;\)\]\}}\r\n]|$)",
+            lambda m: f"{m.group(1)}{replacement}",
+            out,
+        )
+    # 6. Authorization / Proxy-Authorization header values
+    out = re.sub(
+        rf"(?i)(\b(?:proxy-)?authorization\s*[:=]\s*(?:[A-Za-z0-9_.\-]+\s+)?){esc_s}(?=['\"\s,;\r\n]|$)",
+        lambda m: f"{m.group(1)}{replacement}",
+        out,
+    )
+    return out
+
+
+def _is_high_entropy_secret(secret: str) -> bool:
+    """Return True for strong/high-entropy secrets (len >= 12, or len >= 8 with >=2 char classes)."""
+    s = str(secret or "")
+    if len(s) >= 12:
+        return True
+    if len(s) >= 8:
+        classes = sum(
+            (
+                any(ch.islower() for ch in s),
+                any(ch.isupper() for ch in s),
+                any(ch.isdigit() for ch in s),
+                any(not ch.isalnum() for ch in s),
+            )
+        )
+        if classes >= 2:
+            return True
+    return False
+
+
+def _scrub_strong_secret_boundary_aware(text: str, secret: str, replacement: str) -> str:
+    """Replace high-entropy secrets unconditionally and medium secrets with identifier boundaries."""
+    if secret not in text:
+        return text
+    if _is_high_entropy_secret(secret):
+        return text.replace(secret, replacement)
+    left = r"(?<![A-Za-z0-9_])" if re.match(r"^[A-Za-z0-9_]", secret) else ""
+    right = r"(?![A-Za-z0-9_])" if re.search(r"[A-Za-z0-9_]$", secret) else ""
+    return re.sub(f"{left}{re.escape(secret)}{right}", lambda _m: replacement, text)
 
 _BASIC_AUTH_HEADER_RE = re.compile(
     r"(?i)\b(?:proxy-)?authorization\s*[:=]\s*basic\s+[A-Za-z0-9+/=_\-]{4,}"
@@ -258,6 +465,7 @@ class InternalTypedBroker:
         clock_fn: Callable[[], float] | None = None,
         backoff_base_sec: float = 0.5,
         backoff_cap_sec: float = 8.0,
+        on_event: Callable[[str, str, dict[str, Any]], None] | None = None,
     ) -> None:
         self._adapter = adapter
         self._blackboards: dict[str, Blackboard] = {}
@@ -270,6 +478,20 @@ class InternalTypedBroker:
         self._clock_fn = clock_fn or time.monotonic
         self._backoff_base_sec = max(0.0, float(backoff_base_sec))
         self._backoff_cap_sec = max(0.0, float(backoff_cap_sec))
+        self._on_event = on_event
+
+    def set_event_callback(
+        self, on_event: Callable[[str, str, dict[str, Any]], None] | None
+    ) -> None:
+        self._on_event = on_event
+
+    def _emit_event(self, event_type: str, challenge_id: str, data: dict[str, Any]) -> None:
+        _BROKER_LOGGER.warning("[%s] challenge=%s %s", event_type, challenge_id, data)
+        if self._on_event is not None:
+            try:
+                self._on_event(event_type, challenge_id, data)
+            except Exception:
+                pass
 
     def __repr__(self) -> str:
         return f"<InternalTypedBroker challenges={len(self._blackboards)} vault_entries={len(self._cred_vault)}>"
@@ -394,6 +616,36 @@ class InternalTypedBroker:
         clean_kind = str(kind or clean_svc or "password").strip().lower()
         clean_ev = str(source_evidence or evidence_ref or "").strip()
         clean_scope_type = "current_gen" if validity_scope == "current_gen" else "cross_gen_static"
+
+        # WP-A1 fail-closed anti-self-poisoning gate: reject self-refs, redaction markers, or placeholders
+        raw_secret = "" if secret_value is None else str(secret_value).strip()
+        if is_self_ref_or_placeholder(raw_secret):
+            self._emit_event(
+                "cred_register_rejected_self_ref",
+                cid,
+                {
+                    "reason": "invalid_or_self_ref_secret",
+                    "kind": clean_kind,
+                    "service": clean_svc,
+                    "host_role": str(host_role or "entry").strip(),
+                    "evidence_ref": clean_ev[:120],
+                },
+            )
+            return ""
+        if clean_user and is_self_ref_or_placeholder(clean_user):
+            self._emit_event(
+                "cred_register_rejected_self_ref",
+                cid,
+                {
+                    "reason": "invalid_or_self_ref_username",
+                    "kind": clean_kind,
+                    "service": clean_svc,
+                    "host_role": str(host_role or "entry").strip(),
+                    "evidence_ref": clean_ev[:120],
+                },
+            )
+            return ""
+
         bb = self._blackboards.get(cid)
         eff_gen = (
             max(1, int(observed_gen))
@@ -406,7 +658,7 @@ class InternalTypedBroker:
             cred_ref = raw_ref
             cred_id = raw_ref[len("cred://"):].strip()
         else:
-            digest_src = f"{cid}|{clean_kind}|{clean_user}|{secret_value or raw_ref}|{clean_svc}"
+            digest_src = f"{cid}|{clean_kind}|{clean_user}|{raw_secret}|{clean_svc}"
             cred_id = f"cred_{hashlib.sha256(digest_src.encode('utf-8')).hexdigest()[:10]}"
             cred_ref = f"cred://{cred_id}"
 
@@ -416,7 +668,7 @@ class InternalTypedBroker:
             "challenge_id": cid,
             "scope_key": str(scope_key or "").strip(),
             "username": clean_user,
-            "secret": str(secret_value) if secret_value is not None else "",
+            "secret": raw_secret,
             "kind": clean_kind,
             "service": clean_svc,
             "host_role": str(host_role or "entry").strip(),
@@ -612,43 +864,76 @@ class InternalTypedBroker:
             if tok in out:
                 out = out.replace(tok, f"[REDACTED_CRED_B64:{cred_id}]")
 
-        # 3. Redact plaintext secrets (>=4 globally, 1..3 in safe contextual patterns for F-05)
+        # 3. Redact plaintext secrets longest-first:
+        #    - Strong/high-entropy secrets: boundary-aware replacement
+        #    - Short (<4), common words (user/root/admin/ftp/...), or pure-alpha (<8):
+        #      credential-context-only redaction (preserves mysql.user, current_user(), ftpuser, prose)
         for cred_ref, entry in matching_items:
             secret = str(entry.get("secret") or "")
             if not secret:
                 continue
-            if len(secret) >= 4:
-                if secret in out:
-                    out = out.replace(secret, cred_ref)
-                continue
-            # Contextual redaction for short secrets (1 <= len(secret) < 4) without corrupting prose
-            esc_s = re.escape(secret)
             user = str(entry.get("username") or "")
-            out = re.sub(
-                rf"(?i)(\b[A-Za-z0-9_.\-]*(?:password|passwd|pass|pwd|secret|token|auth|key|"
-                rf"sshpass|ftp_pass|mysql_pwd|pgpassword|tihu_cred_secret)[A-Za-z0-9_.\-]*\s*[:=]\s*['\"]?)"
-                rf"{esc_s}(?=['\"\s,;\)\]\}}\r\n]|$)",
-                r"\1[REDACTED_SHORT_SECRET]",
-                out,
-            )
-            out = re.sub(
-                rf"(://[^:\s/@\"']+:){esc_s}(?=@)",
-                r"\1[REDACTED_SHORT_SECRET]",
-                out,
-            )
-            if user:
-                out = re.sub(
-                    rf"({re.escape(user)}:){esc_s}(?=[@\s'\",;\)\]\}}\r\n]|$)",
-                    r"\1[REDACTED_SHORT_SECRET]",
+            if not _is_weak_or_common_secret(secret):
+                out = _scrub_strong_secret_boundary_aware(out, secret, cred_ref)
+            else:
+                repl = "[REDACTED_SHORT_SECRET]" if len(secret) < 4 else cred_ref
+                out = _scrub_secret_in_credential_context(
                     out,
+                    secret=secret,
+                    user=user,
+                    replacement=repl,
                 )
-            out = re.sub(
-                rf"(?i)(\b(?:proxy-)?authorization\s*[:=]\s*(?:[A-Za-z0-9_.\-]+\s+)?){esc_s}(?=['\"\s,;\r\n]|$)",
-                r"\1[REDACTED_SHORT_SECRET]",
-                out,
-            )
 
         return _SECRET_LEAK_RE.sub("[REDACTED]", out)
+
+    def record_auth_attempt_outcome(
+        self,
+        challenge_id: str,
+        *,
+        cred_ref: str,
+        service: str,
+        host_role: str = "entry",
+        status: str = "failed",
+        reason: str = "",
+        current_gen: int | None = None,
+        evidence_ref: str = "",
+    ) -> dict[str, Any] | None:
+        """Record per-(cred_id, principal, service, host_role) verification outcome to prevent blind retries."""
+        cid = str(challenge_id or "").strip()
+        ref = str(cred_ref or "").strip()
+        bb = self._blackboards.get(cid)
+        if bb is None or not ref:
+            return None
+        entry = self._cred_vault.get(ref)
+        cred_id = (
+            str(entry.get("cred_id") or "")
+            if entry is not None
+            else (ref[len("cred://"):] if ref.startswith("cred://") else ref)
+        )
+        principal = str(entry.get("username") or "") if entry is not None else ""
+        rec = bb.record_credential_attempt(
+            cred_id,
+            principal=principal,
+            service=service,
+            host_role=host_role,
+            status=status,
+            reason=reason,
+            gen=current_gen,
+            evidence_ref=evidence_ref,
+        )
+        norm_role = str(host_role or "").strip().lower()
+        norm_svc = str(service or "").strip().lower()
+        if status in ("failed", "blocked", "not_applicable"):
+            for edge in bb.pivot_edge_records.values():
+                if (
+                    (not edge.cred_id or edge.cred_id in (ref, cred_id))
+                    and (not norm_svc or edge.service.lower() == norm_svc)
+                    and (not norm_role or edge.to_role.lower() == norm_role)
+                    and edge.status != "verified"
+                ):
+                    edge.status = "failed"
+                    edge.last_error = str(reason or status)[:200]
+        return rec
 
     def record_auth_capability(
         self,

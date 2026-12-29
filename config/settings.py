@@ -191,6 +191,10 @@ class BudgetConfig(BaseModel):
     hot_instance_lease_max_duration_sec: float = 1800.0
     hot_instance_lease_min_flags: int = 2
 
+    # v1.3.0 M1 full-log TSG ingestion cap & zero-growth slice extension hard gate
+    tsg_ingest_max_log_bytes: int = 262144
+    max_zero_growth_slice_extensions: int = 1
+
     def local_session_timeout_enabled(self) -> bool:
         """Gate local SESSION_HOURS timeout: False by default in single_challenge_stream, True in multi_slot_coverage."""
         if self.enforce_local_session_timeout is not None:

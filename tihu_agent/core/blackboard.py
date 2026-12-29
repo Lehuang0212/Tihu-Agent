@@ -19,8 +19,122 @@ TargetStatus = Literal["untested", "probing", "exploited", "dead"]
 HypothesisStatus = Literal["active", "confirmed", "rejected", "stale"]
 ClaimState = Literal["candidate", "verified", "disputed"]
 EvidenceValidityScope = Literal["current_gen", "cross_gen_static"]
-CredentialScopeState = Literal["untested", "active", "expired", "invalid", "cross_gen_static"]
+CredentialScopeState = Literal[
+    "untested",
+    "active",
+    "verified",
+    "failed",
+    "blocked",
+    "not_applicable",
+    "expired",
+    "invalid",
+    "cross_gen_static",
+]
 PivotEdgeStatus = Literal["untested", "probing", "verified", "failed", "stale"]
+FrontierKind = Literal["loot", "credential", "service", "route", "pivot", "privilege", "flag"]
+FrontierStatus = Literal["ready", "leased", "done", "blocked", "dead", "stale"]
+
+_COMMON_PORT_SERVICES: dict[int, str] = {
+    21: "ftp",
+    22: "ssh",
+    23: "telnet",
+    25: "smtp",
+    53: "dns",
+    80: "http",
+    88: "kerberos",
+    110: "pop3",
+    111: "rpcbind",
+    135: "msrpc",
+    139: "netbios-ssn",
+    143: "imap",
+    389: "ldap",
+    443: "https",
+    445: "smb",
+    636: "ldaps",
+    1433: "mssql",
+    1521: "oracle",
+    2049: "nfs",
+    3306: "mysql",
+    3389: "rdp",
+    5000: "http",
+    5432: "postgres",
+    5900: "vnc",
+    5985: "winrm",
+    6379: "redis",
+    8000: "http",
+    8080: "http",
+    8443: "https",
+    8888: "http",
+    9000: "http",
+    9200: "elasticsearch",
+    27017: "mongodb",
+}
+
+_BB_SELF_REF_PLACEHOLDERS: frozenset[str] = frozenset(
+    {
+        "none",
+        "null",
+        "true",
+        "false",
+        "changeme",
+        "xxx",
+        "xxxx",
+        "placeholder",
+        "example",
+        "dummy",
+        "sample",
+        "redacted",
+        "<redacted>",
+        "<secret>",
+        "<password>",
+        "<token>",
+        "<api_key>",
+        "your_password",
+        "your_token",
+        "your_secret",
+        "tihu_cred_secret",
+        "$tihu_cred_secret",
+        "${tihu_cred_secret}",
+        "$sshpass",
+        "${sshpass}",
+        "$ftp_pass",
+        "${ftp_pass}",
+        "$mysql_pwd",
+        "${mysql_pwd}",
+        "$pgpassword",
+        "${pgpassword}",
+    }
+)
+
+
+def _is_self_ref_or_placeholder(val: str | None) -> bool:
+    """Return True if value is empty, cred:// self-ref, [REDACTED marker, or placeholder."""
+    if val is None:
+        return True
+    raw = str(val).strip().strip("'\"`")
+    if not raw:
+        return True
+    low = raw.lower()
+    if low.startswith(("cred://", "[redacted", "<redacted", "tihu_cred_")):
+        return True
+    if low in _BB_SELF_REF_PLACEHOLDERS:
+        return True
+    if raw.startswith("${") and raw.endswith("}"):
+        return True
+    return False
+
+
+_IP_PORT_OPEN_RE = re.compile(
+    r"(?im)\b(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})\s+(?:open|listening|up)\b"
+    r"(?:\s*[\(\[]?([A-Za-z][A-Za-z0-9_.\-/]{1,23})[\)\]]?)?"
+)
+_NMAP_HOST_RE = re.compile(
+    r"(?im)^Nmap scan report for\s+(?:[^\r\n(]+\()?(\d{1,3}(?:\.\d{1,3}){3})\)?"
+)
+_HTTP_TITLE_RE = re.compile(r"(?is)<title[^>]*>\s*([^<\r\n]{2,120}?)\s*</title>")
+_ENV_USER_RE = re.compile(
+    r"(?im)^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.\-]*(?:user|username|login|account)[A-Za-z0-9_.\-]*)\s*[:=]\s*[\"']?([^\s\"';,#]{1,80})[\"']?"
+)
 
 _PRIORITY_ROLE_RE = re.compile(
     r"(?i)(?:^|[^a-z0-9])(?:it|ops|devops|admin|root|svc|sysadmin|infra|sre|backup|deploy|dba|operator)(?:$|[^a-z0-9])"
@@ -328,6 +442,30 @@ class FlagSlotRecord(BaseModel):
     accepted_gen: int = 0
     last_candidate_sha8: str = ""
 
+
+class FrontierItem(BaseModel):
+    """Deterministic executable exploration frontier item (v1.3.0-M1 WP-B)."""
+
+    frontier_id: str
+    kind: FrontierKind
+    target: str
+    from_role: str = "entry"
+    to_role: str = ""
+    requires: list[str] = Field(default_factory=list)
+    evidence_refs: list[str] = Field(default_factory=list)
+    observed_gen: int = 1
+    validity_scope: EvidenceValidityScope = "current_gen"
+    action_hint: str = ""
+    oracle: str = ""
+    stop_condition: str = ""
+    expected_gain: float = 1.0
+    confidence: float = 0.7
+    estimated_cost: float = 1.0
+    status: FrontierStatus = "ready"
+    novelty: float = 1.0
+    unlocks: float = 1.0
+    score: float = 0.0
+
 _STATUS_PRIORITY: dict[TargetStatus, int] = {
     "dead": 0,
     "untested": 1,
@@ -502,6 +640,8 @@ class Blackboard(BaseModel):
     pivot_edge_records: dict[str, PivotEdgeRecord] = Field(default_factory=dict)
     flag_slots: dict[str, FlagSlotRecord] = Field(default_factory=dict)
     candidate_provenance: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    credential_attempts: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    frontiers: dict[str, FrontierItem] = Field(default_factory=dict)
 
     @property
     def effective_total_flags(self) -> int:
@@ -1073,12 +1213,15 @@ class Blackboard(BaseModel):
             kind: str,
             service: str = "",
             notes: str = "",
+            target_host: str = "",
         ) -> None:
             nonlocal creds_added
             sec = str(secret_value or "").strip()
-            if len(sec) < 2:
+            if len(sec) < 2 or _is_self_ref_or_placeholder(sec):
                 return
             clean_user = str(principal or "").strip()[:120]
+            if clean_user and _is_self_ref_or_placeholder(clean_user):
+                return
             clean_kind = str(kind or "password").strip().lower()[:48]
             prev_cred_keys = set(self.credentials.keys())
             cred_ref = ""
@@ -1097,8 +1240,11 @@ class Blackboard(BaseModel):
                     )
                     if isinstance(res_ref, str) and res_ref.startswith("cred://"):
                         cred_ref = res_ref
+                    else:
+                        # WP-A1 fail-closed: broker rejected self-ref/placeholder -> zero Credential/PivotEdge!
+                        return
                 except Exception:
-                    cred_ref = ""
+                    return
             if not cred_ref:
                 cid_hash = hashlib.sha256(
                     f"{self.challenge_id}|{clean_kind}|{clean_user}|{sec}".encode("utf-8")
@@ -1122,7 +1268,7 @@ class Blackboard(BaseModel):
             if not existed:
                 creds_added += 1
             is_high = bool(rec.priority_role or clean_kind in ("password", "md5_plaintext", "ssh_key", "token", "api_key"))
-            new_cred_ids.append((rec.cred_id, is_high, service or "ssh"))
+            new_cred_ids.append((rec.cred_id, is_high, service or "ssh", target_host))
 
         # 1. HTTP routes (method + path or standalone /api/ /admin/ /v1/ paths)
         static_exts = (".png", ".jpg", ".jpeg", ".gif", ".css", ".svg", ".ico", ".woff", ".woff2")
@@ -1143,19 +1289,101 @@ class Blackboard(BaseModel):
             if self.add_unexplored_surface(route):
                 unexplored_added += 1
 
-        # 2. Open ports / services (e.g. "22/tcp open ssh")
-        for m in re.finditer(r"\b(\d{1,5})/(tcp|udp)\s+open\s+([A-Za-z0-9_.\-/]+)", text, re.IGNORECASE):
-            port_s, proto, svc = m.group(1), m.group(2).lower(), m.group(3).lower()
-            val = f"{port_s}/{proto}:{svc}"
-            discovered_services.append(svc)
-            if self.add_asset("port_service", val, role=origin_role, gen=eff_gen, evidence_ref=ev_ref):
+        # 2. Open ports / services (nmap "22/tcp open ssh" AND "IP:PORT OPEN" scanner outputs)
+        discovered_host_ports: list[tuple[str, int, str]] = []
+        current_nmap_ip = ""
+        for raw_ln in text.splitlines():
+            nh_m = _NMAP_HOST_RE.match(raw_ln)
+            if nh_m:
+                current_nmap_ip = nh_m.group(1)
+                if self.add_asset("host", current_nmap_ip, role=self.resolve_role_for_host(current_nmap_ip, default_role="unknown"), gen=eff_gen, evidence_ref=ev_ref):
+                    assets_added += 1
+                continue
+            for m in re.finditer(r"\b(\d{1,5})/(tcp|udp)\s+open\s+([A-Za-z0-9_.\-/]+)", raw_ln, re.IGNORECASE):
+                port_i = int(m.group(1))
+                proto, svc = m.group(2).lower(), m.group(3).lower()
+                if not (1 <= port_i <= 65535):
+                    continue
+                val = f"{current_nmap_ip}:{port_i}/{proto}:{svc}" if current_nmap_ip else f"{port_i}/{proto}:{svc}"
+                svc_role = self.resolve_role_for_host(current_nmap_ip, default_role=origin_role) if current_nmap_ip else origin_role
+                discovered_services.append(svc)
+                discovered_host_ports.append((current_nmap_ip, port_i, svc))
+                if self.add_asset("port_service", val, role=svc_role, gen=eff_gen, evidence_ref=ev_ref):
+                    assets_added += 1
+                nid = f"port:{current_nmap_ip}:{port_i}/{proto}" if current_nmap_ip else f"port:{port_i}/{proto}"
+                if nid not in self.attack_surface:
+                    if self.upsert_target(nid, surface_type="port", target=val, status="untested", step=step):
+                        surfaces_added += 1
+                if self.add_unexplored_surface(val):
+                    unexplored_added += 1
+
+        # 2b. Compact scanner lines: e.g. "10.0.0.10:22 OPEN" or "10.0.0.20:21 open (ftp)"
+        for ip_m in _IP_PORT_OPEN_RE.finditer(text):
+            host_ip = ip_m.group(1)
+            port_i = int(ip_m.group(2))
+            if not (1 <= port_i <= 65535):
+                continue
+            explicit_svc = (ip_m.group(3) or "").strip().lower()
+            svc = explicit_svc if explicit_svc and explicit_svc not in ("tcp", "udp", "port", "host") else _COMMON_PORT_SERVICES.get(port_i, f"port{port_i}")
+            host_role_resolved = self.resolve_role_for_host(host_ip, default_role="unknown")
+            if self.add_asset("host", host_ip, role=host_role_resolved, gen=eff_gen, evidence_ref=ev_ref):
                 assets_added += 1
-            nid = f"port:{port_s}/{proto}"
+            val = f"{host_ip}:{port_i}/tcp:{svc}"
+            discovered_services.append(svc)
+            discovered_host_ports.append((host_ip, port_i, svc))
+            if self.add_asset("port_service", val, role=host_role_resolved, gen=eff_gen, evidence_ref=ev_ref):
+                assets_added += 1
+            nid = f"port:{host_ip}:{port_i}/tcp"
             if nid not in self.attack_surface:
                 if self.upsert_target(nid, surface_type="port", target=val, status="untested", step=step):
                     surfaces_added += 1
             if self.add_unexplored_surface(val):
                 unexplored_added += 1
+
+        # 2c. HTTP <title> extraction
+        for title_m in _HTTP_TITLE_RE.finditer(text):
+            title_txt = " ".join(title_m.group(1).split())[:100]
+            if title_txt:
+                if self.add_asset("http_title", title_txt, role=origin_role, gen=eff_gen, evidence_ref=ev_ref):
+                    assets_added += 1
+
+        # 2d. JSON health / service info & Loot JSONL extraction
+        for raw_ln in text.splitlines():
+            s_ln = raw_ln.strip()
+            if not (s_ln.startswith("{") and s_ln.endswith("}")):
+                continue
+            try:
+                obj = json.loads(s_ln)
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            svc_val = str(obj.get("service") or obj.get("app") or obj.get("component") or "").strip()
+            ver_val = str(obj.get("version") or "").strip()
+            status_val = str(obj.get("status") or obj.get("health") or "").strip()
+            if svc_val and (status_val or ver_val):
+                info_str = f"{svc_val}" + (f"@{ver_val}" if ver_val else "") + (f" ({status_val})" if status_val else "")
+                if self.add_asset("service_info", info_str[:120], role=origin_role, gen=eff_gen, evidence_ref=ev_ref):
+                    assets_added += 1
+            # Loot JSONL credential object
+            l_pw = obj.get("password") or obj.get("passwd") or obj.get("secret") or obj.get("token")
+            if isinstance(l_pw, str) and l_pw.strip() and not _is_self_ref_or_placeholder(l_pw):
+                l_user = str(obj.get("username") or obj.get("user") or obj.get("principal") or "").strip()
+                l_host = str(obj.get("host") or obj.get("ip") or "").strip()
+                l_svc = str(obj.get("service") or obj.get("protocol") or "ssh").strip().lower()
+                _register_extracted_cred(
+                    principal=l_user,
+                    secret_value=l_pw.strip(),
+                    kind="token" if "token" in obj else "password",
+                    service=l_svc,
+                    notes=f"jsonl:{origin_artifact or tool_name}" + (f" host={l_host}" if l_host else ""),
+                    target_host=l_host,
+                )
+            l_file = obj.get("file") or obj.get("loot_file") or obj.get("path")
+            if isinstance(l_file, str) and l_file.strip() and obj.get("type") in ("loot", "file", "artifact"):
+                if self.add_asset("loot_file", l_file.strip()[:120], role=origin_role, gen=eff_gen, evidence_ref=ev_ref):
+                    loot_files_added += 1
+                    assets_added += 1
 
         # 3. File paths (common server roots or source/config extensions)
         file_matches: list[str] = []
@@ -1169,8 +1397,10 @@ class Blackboard(BaseModel):
             if self.add_unexplored_surface(fpath):
                 unexplored_added += 1
 
-        # 4. SQL INSERT INTO ... VALUES (...) & MD5('<plaintext>')
+        # 4. SQL INSERT INTO ... VALUES (...) & MD5('<plaintext>') with span deduplication
+        sql_insert_spans: list[tuple[int, int]] = []
         for ins_m in _SQL_INSERT_RE.finditer(text):
+            sql_insert_spans.append((ins_m.start(), ins_m.end()))
             tbl = ins_m.group(1)
             vals_chunk = ins_m.group(2)
             for md5_m in _SQL_MD5_RE.finditer(vals_chunk):
@@ -1185,8 +1415,10 @@ class Blackboard(BaseModel):
                     service="ssh",
                     notes=f"sql:{tbl}",
                 )
-        # Standalone MD5('<plaintext>') outside INSERT
+        # Standalone MD5('<plaintext>') strictly outside SQL INSERT spans (prevents duplicate cred extraction)
         for md5_m in _SQL_MD5_RE.finditer(text):
+            if any(s <= md5_m.start() < e for s, e in sql_insert_spans):
+                continue
             plain_pw = md5_m.group(1)
             prefix = text[max(0, md5_m.start() - 80):md5_m.start()]
             user_candidates = re.findall(r"['\"]([A-Za-z0-9._\-]{2,48})['\"]", prefix)
@@ -1199,37 +1431,59 @@ class Blackboard(BaseModel):
                 notes="md5_literal",
             )
 
-        # 5. .env / config / JSON / YAML credential lines
+        # 5. .env / config / JSON / YAML credential lines (WP-A1: skip TIHU_CRED_*, cred://, [REDACTED; never fake principal from key name)
+        nearby_users: list[tuple[int, str, str]] = []
+        for um in _ENV_USER_RE.finditer(text):
+            u_key, u_val = um.group(1), um.group(2)
+            if u_key.upper().startswith("TIHU_CRED_") or _is_self_ref_or_placeholder(u_val):
+                continue
+            nearby_users.append((um.start(), u_key.lower(), u_val))
+
         for m in _ENV_CRED_RE.finditer(text):
             key_name, val = m.group(1), m.group(2)
+            key_up = key_name.upper()
             key_low = key_name.lower()
-            if val.lower() in ("none", "null", "true", "false", "changeme", "xxx", "redacted", "[redacted]"):
+            if key_up.startswith("TIHU_CRED_"):
+                continue
+            if _is_self_ref_or_placeholder(val):
                 continue
             if "api_key" in key_low:
                 kind = "api_key"
             elif "token" in key_low:
                 kind = "token"
-            elif "db" in key_low:
+            elif "db" in key_low or "mysql" in key_low or "pg" in key_low:
                 kind = "db"
             else:
                 kind = "password"
+            # Pair with nearby *_USER/*_USERNAME only if sharing prefix or immediately adjacent (within 160 chars)
+            inferred_principal = ""
+            key_prefix = re.split(r"[_.\-]", key_low, maxsplit=1)[0]
+            for u_pos, u_key, u_val in nearby_users:
+                if abs(u_pos - m.start()) <= 160:
+                    u_prefix = re.split(r"[_.\-]", u_key, maxsplit=1)[0]
+                    if u_prefix == key_prefix or u_key in ("user", "username", "login"):
+                        inferred_principal = u_val
+                        break
             _register_extracted_cred(
-                principal=key_name,
+                principal=inferred_principal,
                 secret_value=val,
                 kind=kind,
                 service="db" if kind == "db" else "api" if kind in ("token", "api_key") else "http",
-                notes=f"config:{origin_artifact or tool_name}",
+                notes=f"key={key_name}, config:{origin_artifact or tool_name}",
             )
 
-        # 6. URL credentials scheme://user:pass@host
+        # 6. URL credentials scheme://user:pass@host (WP-A1: reject cred:// / [REDACTED / placeholders)
         for m in _URL_CRED_RE.finditer(text):
             scheme, user, pw, host = m.group(1).lower(), m.group(2), m.group(3), m.group(4)
+            if _is_self_ref_or_placeholder(pw) or _is_self_ref_or_placeholder(user):
+                continue
             _register_extracted_cred(
                 principal=user,
                 secret_value=pw,
                 kind="db" if scheme in ("mysql", "postgres", "postgresql", "redis", "mongodb") else "password",
                 service=scheme,
                 notes=f"url:{scheme}://{host}",
+                target_host=host.split(":", 1)[0],
             )
 
         # 7. SSH private key blocks
@@ -1264,18 +1518,47 @@ class Blackboard(BaseModel):
             if self.add_unexplored_surface(loot_path):
                 unexplored_added += 1
 
-        # 10. Auto-derive Credential x Service PivotEdgeRecords
+        # 10. Auto-derive Credential x Service PivotEdgeRecords (deduplicated & respecting explicit target_host)
         target_svcs = list(dict.fromkeys(discovered_services)) or ["ssh"]
-        for cred_id, is_high, default_svc in new_cred_ids:
+        for cred_id, is_high, default_svc, tgt_host in new_cred_ids:
             prio = 1 if is_high else 3
             edge_svcs = list(dict.fromkeys([default_svc, *target_svcs]))[:3]
-            if history_targets:
+            if tgt_host:
+                dst_role = self.resolve_role_for_host(tgt_host, default_role=tgt_host)
+                prev_count = len(self.pivot_edge_records)
+                self.add_pivot_edge(
+                    origin_role,
+                    dst_role,
+                    default_svc,
+                    cred_id=f"cred://{cred_id}",
+                    status="untested",
+                    priority=prio,
+                    observed_gen=eff_gen,
+                )
+                if len(self.pivot_edge_records) > prev_count:
+                    pivot_edges_added += 1
+            elif history_targets:
                 for _u, host, cmd in history_targets[:3]:
                     prev_count = len(self.pivot_edge_records)
                     self.add_pivot_edge(
                         origin_role,
                         host,
                         cmd if cmd in ("ssh", "scp") else "ssh",
+                        cred_id=f"cred://{cred_id}",
+                        status="untested",
+                        priority=prio,
+                        observed_gen=eff_gen,
+                    )
+                    if len(self.pivot_edge_records) > prev_count:
+                        pivot_edges_added += 1
+            elif discovered_host_ports:
+                for h_ip, _hp, h_svc in discovered_host_ports[:3]:
+                    dst_role = self.resolve_role_for_host(h_ip, default_role=h_ip or "internal") if h_ip else "internal"
+                    prev_count = len(self.pivot_edge_records)
+                    self.add_pivot_edge(
+                        origin_role,
+                        dst_role,
+                        h_svc,
                         cred_id=f"cred://{cred_id}",
                         status="untested",
                         priority=prio,
@@ -1330,6 +1613,18 @@ class Blackboard(BaseModel):
         max_chars = eff_max_tokens * 3
 
         header = f"### TSG ({self.challenge_id} | {self.category} | gen={self.instance_generation})"
+
+        # WP-B: Priority-locked 0: Next Executable Frontiers (Top-5 deterministic)
+        frontiers_block = ""
+        top_frontiers = self.next_executable_frontiers(top_k=5)
+        if top_frontiers:
+            f_lines = ["**Next Executable Frontiers**"]
+            for fr in top_frontiers:
+                hint_s = f" | act={fr.action_hint[:70]}" if fr.action_hint else ""
+                f_lines.append(
+                    f"- [{fr.frontier_id}] ({fr.kind}, score={fr.score:.2f}) {fr.target[:72]}{hint_s}"
+                )
+            frontiers_block = "\n".join(f_lines)
 
         # Priority-locked 1: FlagSlots (accepted + missing count)
         flag_slots_lines: list[str] = []
@@ -1465,6 +1760,7 @@ class Blackboard(BaseModel):
             rendered = _join(
                 [
                     header,
+                    frontiers_block,
                     flags_block,
                     caps_block,
                     _render_pivots_and_creds(pe_lim, cr_lim),
@@ -1479,8 +1775,8 @@ class Blackboard(BaseModel):
             if len(rendered) <= max_chars:
                 return rendered
 
-        # Hard cap guard preserving header + flags + caps + missing + truncated deadends/unexplored
-        minimal = _join([header, flags_block, caps_block, missing_slots_block, _render_deadends(1, 24), _render_unexplored(3)])
+        # Hard cap guard preserving header + frontiers + flags + caps + missing + truncated deadends/unexplored
+        minimal = _join([header, frontiers_block, flags_block, caps_block, missing_slots_block, _render_deadends(1, 24), _render_unexplored(3)])
         if len(minimal) <= max_chars:
             return minimal
         return minimal[:max_chars]
@@ -1815,6 +2111,451 @@ class Blackboard(BaseModel):
             if edge.status == "untested" and int(edge.priority) <= 2:
                 return True
         return False
+
+    def resolve_role_for_host(self, host_or_url: str, *, default_role: str = "entry") -> str:
+        """Resolve canonical host role from current-gen host_roles without guessing unknown roles (WP-A2)."""
+        raw = str(host_or_url or "").strip()
+        if not raw:
+            return default_role
+        parsed = urlsplit(raw if "://" in raw else f"http://{raw}")
+        host_norm = (parsed.hostname or raw.split(":", 1)[0]).strip().lower()
+        if not host_norm:
+            return default_role
+        eff_gen = int(self.instance_generation or 0)
+        for role_name, info in self.host_roles.items():
+            if not isinstance(info, dict) or bool(info.get("stale", False)):
+                continue
+            info_gen = int(info.get("gen", 0) or 0)
+            if eff_gen > 0 and info_gen > 0 and info_gen < eff_gen:
+                continue
+            ep = str(info.get("endpoint") or info.get("url") or info.get("ip") or "").strip()
+            if not ep:
+                continue
+            ep_host = (urlsplit(ep if "://" in ep else f"http://{ep}").hostname or ep.split(":", 1)[0]).strip().lower()
+            if ep_host == host_norm:
+                return str(role_name).strip().lower() or default_role
+        return default_role
+
+    @staticmethod
+    def _make_cred_attempt_key(cred_id: str, principal: str, service: str, host_role: str) -> str:
+        c = str(cred_id or "").strip().lower().removeprefix("cred://")
+        p = str(principal or "").strip().lower()
+        s = str(service or "").strip().lower()
+        r = str(host_role or "").strip().lower()
+        return f"{c}|{p}|{s}|{r}"
+
+    def record_credential_attempt(
+        self,
+        cred_id: str,
+        *,
+        principal: str = "",
+        service: str = "",
+        host_role: str = "",
+        status: str = "failed",
+        reason: str = "",
+        gen: int | None = None,
+        evidence_ref: str = "",
+    ) -> dict[str, Any]:
+        """Record verification attempt outcome per (cred_id, principal, service, host_role) (WP-A1)."""
+        norm_cid = str(cred_id or "").strip().removeprefix("cred://")
+        eff_gen = (
+            max(1, int(gen))
+            if (gen is not None and int(gen) > 0)
+            else max(1, int(self.instance_generation or 1))
+        )
+        key = self._make_cred_attempt_key(norm_cid, principal, service, host_role)
+        rec = {
+            "attempt_key": key,
+            "cred_id": norm_cid,
+            "principal": str(principal or "").strip()[:120],
+            "service": str(service or "").strip().lower()[:64],
+            "host_role": str(host_role or "").strip().lower()[:64],
+            "status": str(status or "failed").strip().lower()[:32],
+            "reason": str(reason or "").strip()[:200],
+            "gen": eff_gen,
+            "evidence_ref": str(evidence_ref or "").strip()[:160],
+        }
+        self.credential_attempts[key] = rec
+        cred_obj = self.credentials.get(norm_cid)
+        if cred_obj is not None:
+            st = rec["status"]
+            if st in ("verified", "active"):
+                cred_obj.scope_state = "verified"
+            elif st in ("expired", "blocked", "not_applicable") and cred_obj.scope_state not in ("verified", "active"):
+                cred_obj.scope_state = st  # type: ignore[assignment]
+            elif st == "failed" and cred_obj.scope_state == "untested":
+                cred_obj.scope_state = "failed"
+        return rec
+
+    def is_credential_attempt_ruled_out(
+        self,
+        cred_id: str,
+        *,
+        principal: str = "",
+        service: str = "",
+        host_role: str = "",
+        current_gen: int | None = None,
+    ) -> tuple[bool, str]:
+        """Return (True, status) if this (cred_id, principal, service, host_role) already failed/blocked."""
+        key = self._make_cred_attempt_key(cred_id, principal, service, host_role)
+        rec = self.credential_attempts.get(key)
+        if rec is None:
+            return False, ""
+        st = str(rec.get("status") or "").lower()
+        if st not in ("failed", "blocked", "not_applicable", "expired"):
+            return False, st
+        eff_gen = (
+            int(current_gen)
+            if (current_gen is not None and int(current_gen) > 0)
+            else max(1, int(self.instance_generation or 1))
+        )
+        rec_gen = int(rec.get("gen", 0) or 0)
+        if rec_gen > 0 and eff_gen > 0 and rec_gen < eff_gen and st != "not_applicable":
+            return False, "prior_gen_retry_allowed"
+        return True, st
+
+    def state_growth_snapshot(self) -> dict[str, int]:
+        """Normalized program-owned high-value state counters (WP-A3).
+
+        Excludes raw HTTP route/path spam, HTTP 200 counts, and generic exit_code=0 commands.
+        """
+        unique_services: set[str] = set()
+        unique_hosts: set[str] = set()
+        for a in self.assets:
+            kind = str(a.get("kind") or "").strip().lower()
+            val = str(a.get("value") or "").strip().lower()
+            if not val:
+                continue
+            if kind == "port_service":
+                unique_services.add(val)
+                if ":" in val and "/" in val:
+                    host_cand = val.split(":", 1)[0]
+                    if "." in host_cand:
+                        unique_hosts.add(host_cand)
+            elif kind == "host":
+                unique_hosts.add(val)
+        for role_name, info in self.host_roles.items():
+            if isinstance(info, dict) and not bool(info.get("stale", False)):
+                ep = str(info.get("endpoint") or info.get("url") or role_name).strip().lower()
+                if ep:
+                    unique_hosts.add(ep)
+        unique_dead_ends = {
+            str(d.item or d.tried or "").strip().lower()
+            for d in self.ruled_out
+            if str(d.item or d.tried or "").strip()
+        }
+        return {
+            "services": len(unique_services),
+            "hosts": len(unique_hosts),
+            "host_roles": len(self.host_roles),
+            "credentials": len(self.credentials),
+            "capabilities": sum(1 for c in self.capabilities.values() if c.verified),
+            "dead_ends": len(unique_dead_ends),
+            "verified_vulns": len(self.verified_only()),
+            "accepted_flags": self.effective_correct_flags,
+        }
+
+    @staticmethod
+    def compute_state_growth_delta(
+        prev_snapshot: dict[str, int],
+        curr_snapshot: dict[str, int],
+    ) -> int:
+        """Compute normalized positive state delta across high-value dimensions only (WP-A3)."""
+        keys = (
+            "services",
+            "hosts",
+            "host_roles",
+            "credentials",
+            "capabilities",
+            "dead_ends",
+            "verified_vulns",
+            "accepted_flags",
+        )
+        delta = 0
+        for k in keys:
+            pv = int(prev_snapshot.get(k, 0) or 0)
+            cv = int(curr_snapshot.get(k, 0) or 0)
+            if cv > pv:
+                delta += cv - pv
+        return delta
+
+    def add_frontier_item(self, item: FrontierItem) -> FrontierItem:
+        """Register or update an explicit FrontierItem on the Blackboard."""
+        self.frontiers[item.frontier_id] = item
+        return item
+
+    def _is_frontier_req_satisfied(self, req: str, eff_gen: int) -> bool:
+        tok = str(req or "").strip()
+        if not tok:
+            return True
+        if tok.startswith("cred://"):
+            cid = tok[len("cred://"):]
+            cred = self.credentials.get(cid)
+            if cred is None:
+                return False
+            if cred.scope_state in ("expired", "invalid", "blocked", "not_applicable"):
+                return False
+            if cred.validity_scope == "current_gen" and int(cred.observed_gen) < eff_gen:
+                return False
+            return True
+        if tok.startswith("role:"):
+            want_role = tok[len("role:"):].strip().lower()
+            return any(
+                c.verified and c.role.lower() == want_role and (c.verified_gen == 0 or c.verified_gen >= eff_gen)
+                for c in self.capabilities.values()
+            )
+        if tok.startswith("cap:"):
+            cap_id = tok[len("cap:"):].strip()
+            cap = self.capabilities.get(cap_id)
+            return bool(cap is not None and cap.verified)
+        if tok.startswith("ev:"):
+            ev_ref = tok[len("ev:"):].strip()
+            ok_ev, _ = self.validate_evidence_ref_for_gen(ev_ref, current_gen=eff_gen, require_registered=True)
+            return ok_ev
+        return True
+
+    def next_executable_frontiers(
+        self,
+        top_k: int = 5,
+        *,
+        active_lease_ids: set[str] | list[str] | tuple[str, ...] | None = None,
+    ) -> list[FrontierItem]:
+        """Deterministically rank top-K executable frontiers without reverse-depending on LeaseManager (WP-B)."""
+        limit = max(0, int(top_k))
+        if limit == 0:
+            return []
+        eff_gen = max(1, int(self.instance_generation or 1))
+        leased = {str(x).strip() for x in (active_lease_ids or ()) if str(x).strip()}
+        ruled_out_low = {
+            str(d.item or d.tried or "").strip().lower()
+            for d in self.ruled_out
+            if str(d.item or d.tried or "").strip()
+        }
+        stale_hosts: set[str] = set()
+        for rname, info in self.host_roles.items():
+            if isinstance(info, dict) and bool(info.get("stale", False)):
+                stale_hosts.add(str(rname).strip().lower())
+                ep = str(info.get("endpoint") or info.get("url") or "").strip().lower()
+                if ep:
+                    stale_hosts.add(ep)
+                    ep_h = (urlsplit(ep if "://" in ep else f"http://{ep}").hostname or "").lower()
+                    if ep_h:
+                        stale_hosts.add(ep_h)
+
+        accepted_slot_keys = {k for k, s in self.flag_slots.items() if s.accepted}
+        candidates: dict[str, FrontierItem] = {}
+
+        # 1. Explicit frontiers registered on Blackboard
+        for fid, item in self.frontiers.items():
+            candidates[fid] = item.model_copy(deep=True)
+
+        # 2. Synthesize from pending (unaccepted) FlagSlots
+        for skey, slot in self.flag_slots.items():
+            if slot.accepted:
+                continue
+            fid = f"flag:{skey}"
+            if fid not in candidates:
+                candidates[fid] = FrontierItem(
+                    frontier_id=fid,
+                    kind="flag",
+                    target=skey,
+                    from_role=slot.origin_role or "entry",
+                    to_role=slot.origin_role or "entry",
+                    evidence_refs=[slot.evidence_ref] if slot.evidence_ref else [],
+                    observed_gen=slot.observed_gen,
+                    validity_scope="current_gen",
+                    action_hint=f"Verify and submit pending flag slot {slot.origin_artifact} ({slot.stable_locator})",
+                    oracle="platform_submit accepted=True",
+                    stop_condition="flag_slot_already_accepted or rejected",
+                    expected_gain=3.0,
+                    confidence=0.9,
+                    estimated_cost=0.5,
+                    novelty=1.0,
+                    unlocks=1.5,
+                )
+
+        # 3. Synthesize from untested/probing PivotEdgeRecords
+        for edge in self.pivot_edge_records.values():
+            if edge.status in ("verified", "failed", "stale"):
+                continue
+            fid = f"pivot:{edge.edge_id}"
+            if fid not in candidates:
+                reqs = [edge.cred_id] if edge.cred_id.startswith("cred://") else []
+                gain = 2.2 if int(edge.priority) <= 2 else 1.4
+                candidates[fid] = FrontierItem(
+                    frontier_id=fid,
+                    kind="pivot",
+                    target=f"{edge.from_role}->{edge.to_role}:{edge.service}",
+                    from_role=edge.from_role,
+                    to_role=edge.to_role,
+                    requires=reqs,
+                    evidence_refs=list(edge.evidence_refs),
+                    observed_gen=edge.observed_gen,
+                    validity_scope="cross_gen_static" if edge.cred_id else "current_gen",
+                    action_hint=f"Test {edge.service} pivot to {edge.to_role} using {edge.cred_id or 'discovered access'}",
+                    oracle=edge.oracle or f"{edge.service} authenticated command/read succeeds",
+                    stop_condition="auth rejected or service unreachable",
+                    expected_gain=gain,
+                    confidence=0.8 if edge.cred_id else 0.55,
+                    estimated_cost=1.0,
+                    novelty=1.0,
+                    unlocks=1.6,
+                )
+
+        # 4. Synthesize from untested source credentials
+        for cred in self.credentials.values():
+            if cred.scope_state not in ("untested", "cross_gen_static"):
+                continue
+            fid = f"cred:{cred.cred_id}"
+            if fid not in candidates:
+                candidates[fid] = FrontierItem(
+                    frontier_id=fid,
+                    kind="credential",
+                    target=f"{cred.cred_ref}({cred.principal or '?'}|{cred.kind})",
+                    from_role="entry",
+                    to_role="",
+                    requires=[cred.cred_ref],
+                    evidence_refs=[cred.source_evidence] if cred.source_evidence else [],
+                    observed_gen=cred.observed_gen,
+                    validity_scope=cred.validity_scope,
+                    action_hint=f"Verify {cred.cred_ref} against discovered services",
+                    oracle="authenticated response or shell/file access",
+                    stop_condition="all target services return auth failure",
+                    expected_gain=2.0 if cred.priority_role else 1.3,
+                    confidence=0.8 if cred.priority_role else 0.65,
+                    estimated_cost=0.8,
+                    novelty=1.0,
+                    unlocks=1.5,
+                )
+
+        # 5. Synthesize from unconsumed verified capabilities (privilege/loot follow-up)
+        for cap in self.capabilities.values():
+            if not cap.verified or cap.consumed:
+                continue
+            fid = f"priv:{cap.cap_id}"
+            if fid not in candidates:
+                candidates[fid] = FrontierItem(
+                    frontier_id=fid,
+                    kind="privilege",
+                    target=f"{cap.role}:{cap.access_level}",
+                    from_role=cap.role,
+                    to_role=cap.role,
+                    evidence_refs=[cap.evidence_ref] if cap.evidence_ref else [],
+                    observed_gen=cap.verified_gen or cap.observed_gen,
+                    validity_scope="current_gen",
+                    action_hint=f"Harvest flags/loot/privesc via {cap.cap_id} on {cap.role}",
+                    oracle="new flag, root/admin escalation, or internal loot",
+                    stop_condition="host enumerated with zero new assets",
+                    expected_gain=2.4,
+                    confidence=0.85,
+                    estimated_cost=0.9,
+                    novelty=1.0,
+                    unlocks=1.4,
+                )
+
+        # 6. Synthesize from open port_service & loot_file assets
+        for a in self.assets:
+            akind = str(a.get("kind") or "").strip().lower()
+            aval = str(a.get("value") or "").strip()
+            agen = int(a.get("gen", eff_gen) or eff_gen)
+            arole = str(a.get("role") or "entry").strip()
+            aev = str(a.get("evidence_ref") or "").strip()
+            if not aval:
+                continue
+            if akind == "port_service":
+                fid = f"svc:{aval.lower()}"
+                if fid not in candidates:
+                    candidates[fid] = FrontierItem(
+                        frontier_id=fid,
+                        kind="service",
+                        target=aval,
+                        from_role=arole,
+                        to_role=arole,
+                        evidence_refs=[aev] if aev else [],
+                        observed_gen=agen,
+                        validity_scope="current_gen",
+                        action_hint=f"Enumerate/authenticate service {aval}",
+                        oracle="service banner, accessible data, or auth response",
+                        stop_condition="service closed or fully enumerated",
+                        expected_gain=1.5,
+                        confidence=0.75,
+                        estimated_cost=1.0,
+                        novelty=1.0,
+                        unlocks=1.2,
+                    )
+            elif akind == "loot_file":
+                fid = f"loot:{aval.lower()}"
+                if fid not in candidates:
+                    candidates[fid] = FrontierItem(
+                        frontier_id=fid,
+                        kind="loot",
+                        target=aval,
+                        from_role=arole,
+                        to_role=arole,
+                        evidence_refs=[aev] if aev else [],
+                        observed_gen=agen,
+                        validity_scope="current_gen",
+                        action_hint=f"Inspect/extract loot artifact {aval}",
+                        oracle="extracted credentials, keys, or flag",
+                        stop_condition="artifact inspected with no credentials/flags",
+                        expected_gain=1.8,
+                        confidence=0.8,
+                        estimated_cost=0.7,
+                        novelty=1.0,
+                        unlocks=1.4,
+                    )
+
+        # Filter & score deterministically
+        executable: list[FrontierItem] = []
+        for fid, item in candidates.items():
+            if item.status in ("done", "dead", "stale", "blocked"):
+                continue
+            if fid in leased or item.target in leased:
+                continue
+            if item.kind == "flag" and item.target in accepted_slot_keys:
+                continue
+            if item.validity_scope == "current_gen" and int(item.observed_gen) < eff_gen:
+                continue
+            tgt_low = item.target.strip().lower()
+            if tgt_low in ruled_out_low or fid.lower() in ruled_out_low:
+                continue
+            # Check stale host targets
+            if stale_hosts:
+                to_low = item.to_role.strip().lower()
+                if (to_low and to_low in stale_hosts) or any(sh in tgt_low for sh in stale_hosts):
+                    continue
+            # Check ruled-out credential attempts for pivot/cred items
+            if item.kind == "pivot" and item.requires:
+                cred_req = next((r for r in item.requires if r.startswith("cred://")), "")
+                if cred_req:
+                    svc_part = item.target.rsplit(":", 1)[-1] if ":" in item.target else ""
+                    cobj = self.credentials.get(cred_req[len("cred://"):])
+                    princ = cobj.principal if cobj is not None else ""
+                    ruled, _ = self.is_credential_attempt_ruled_out(
+                        cred_req, principal=princ, service=svc_part, host_role=item.to_role, current_gen=eff_gen
+                    )
+                    if ruled:
+                        continue
+            # Check all prerequisites satisfied
+            if any(not self._is_frontier_req_satisfied(r, eff_gen) for r in item.requires):
+                continue
+
+            item.score = round(
+                (float(item.expected_gain) * float(item.confidence) * float(item.novelty) * float(item.unlocks))
+                / max(0.2, float(item.estimated_cost)),
+                6,
+            )
+            executable.append(item)
+
+        missing_flags_active = self.remaining_flags > 0
+        executable.sort(
+            key=lambda it: (
+                0 if (missing_flags_active and it.kind == "flag") else 1,
+                -float(it.score),
+                str(it.frontier_id),
+            )
+        )
+        return executable[:limit]
 
     @staticmethod
     def make_flag_slot_key(

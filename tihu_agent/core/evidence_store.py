@@ -202,6 +202,21 @@ class EvidenceStore:
                         updated_at TEXT NOT NULL,
                         PRIMARY KEY(scope_key, cap_id)
                     );
+
+                    CREATE TABLE IF NOT EXISTS credential_attempts (
+                        scope_key TEXT NOT NULL,
+                        attempt_key TEXT NOT NULL,
+                        cred_id TEXT NOT NULL,
+                        principal TEXT NOT NULL DEFAULT '',
+                        service TEXT NOT NULL DEFAULT '',
+                        host_role TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL DEFAULT 'failed',
+                        reason TEXT NOT NULL DEFAULT '',
+                        observed_gen INTEGER NOT NULL DEFAULT 1,
+                        evidence_ref TEXT NOT NULL DEFAULT '',
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY(scope_key, attempt_key)
+                    );
                     """
                 )
                 existing_cols = {
@@ -829,6 +844,71 @@ class EvidenceStore:
                     {**dict(r), "accepted": bool(r["accepted"])}
                     for r in rows
                 ]
+            finally:
+                conn.close()
+
+    def upsert_credential_attempt(
+        self,
+        scope_key: str,
+        attempt_key: str,
+        *,
+        cred_id: str,
+        principal: str = "",
+        service: str = "",
+        host_role: str = "",
+        status: str = "failed",
+        reason: str = "",
+        observed_gen: int = 1,
+        evidence_ref: str = "",
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                conn.execute(
+                    """
+                    INSERT INTO credential_attempts (
+                        scope_key, attempt_key, cred_id, principal, service, host_role,
+                        status, reason, observed_gen, evidence_ref, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(scope_key, attempt_key) DO UPDATE SET
+                        status=excluded.status,
+                        reason=excluded.reason,
+                        observed_gen=MAX(credential_attempts.observed_gen, excluded.observed_gen),
+                        evidence_ref=CASE WHEN excluded.evidence_ref != '' THEN excluded.evidence_ref ELSE credential_attempts.evidence_ref END,
+                        updated_at=excluded.updated_at
+                    """,
+                    (
+                        str(scope_key),
+                        str(attempt_key)[:200],
+                        str(cred_id)[:64],
+                        str(principal)[:120],
+                        str(service)[:64],
+                        str(host_role)[:64],
+                        str(status)[:32],
+                        str(reason)[:200],
+                        int(observed_gen),
+                        str(evidence_ref)[:160],
+                        now,
+                    ),
+                )
+                conn.execute("COMMIT;")
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+            finally:
+                conn.close()
+
+    def load_credential_attempts(self, scope_key: str) -> list[dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM credential_attempts WHERE scope_key = ? ORDER BY updated_at ASC",
+                    (str(scope_key),),
+                ).fetchall()
+                return [dict(r) for r in rows]
             finally:
                 conn.close()
 
