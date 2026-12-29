@@ -10,6 +10,8 @@
 
 **三铁律**：①组件/版本先查手册：发现具体第三方组件名/插件/框架小版本/路由特征 → 第一步 `search_docs(query="cve_advisories <组件名>")`，严禁凭猜测盲探上百步；②`python_exec`/`bash_exec` 禁止超 2000 次无证据的密钥/HMAC/密码本地暴力枚举，无证据直接剪枝换路；③条件竞争、盲注二分、多步串联验证优先 `python_exec` 写完整紧凑脚本一次性并发/循环验证并直读关键输出，禁止手工逐次试探（历史细节用 `read_context(archive_id=...)` 回查）。
 
+**Webshell 防 HTTP 414**：长命令/多行脚本按真实参数名用 `http_client` POST `data` 表单或 `json_body`，或先短命令分块落盘再执行；勿把长脚本塞 GET URL query 以免 `HTTP 414 Request-URI Too Long`。POST/状态码不是成功 Oracle，仍须核对真实命令输出、非自回显标记和预期文件/状态变化；目标只支持特定方法/参数时以实测为准，遵守会话、凭据作用域与止损。
+
 **分工边界**：单跳 Web 层（含单点 SSRF 探测/参数级注入）归本卡；确认多层内网隧道/嵌套 SSRF/AD 域（88/135/139/389/445）即移交 `pentest_lateral_cloud` 路由，不重复搭隧道。
 
 **端口/协议先核实（防错端口假地址误导）**：target_url 拿到先 `curl -sk -m 5` 探协议（http→https 自动跳？非 HTTP 返回乱码/无 HTTP 头即换 `python_exec` 裸 socket 按非 HTTP 协议核查，详见 web_frameworks_and_parsers「非 HTTP 协议与端口核实」节——Telnet IAC 协商/JDWP handshake/RPC 定长包头各有指纹）；description 里的端口与实例实际端口可能不一致，以连接实测为准。**异常 500/软 404 基线**：AI 编排引擎等动态应用对无/乱参数常见 500 或同长度软 404——先打 3~5 个确定不存在的路径建基线（状态码+长度+特征词），后续探测只看与基线的**差异**，与基线相同一律视为噪声不跟进。

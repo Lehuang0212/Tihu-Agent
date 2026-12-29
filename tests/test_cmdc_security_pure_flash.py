@@ -112,7 +112,7 @@ def test_pure_flash_and_hot_boost_contract() -> None:
         'run_subagent(tier="fast")',
         "同上下文 Hot Boost",
         "当前消息尾部追加短破局指令",
-        "1–3 步",
+        "默认窗口上限为 5 步",
     ):
         assert marker in system
     assert "`deepseek-flash`、`high` 档" in reasoner

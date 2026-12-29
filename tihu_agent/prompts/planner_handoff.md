@@ -10,7 +10,7 @@
 - **`next_priorities`（≤5 条，每条 <300 字符，无则 `[]`）**：按收益写真实公共工具、当前代目标/参数、显式超时与可证伪 Oracle；多 Flag 注明已收/剩余。优先 `unexplored_surfaces` 扣除 Deadends 与已测面后的差集及新证据解锁的 revive 分支；Observer 假设只作待验证线索，时间门与冷却以运行时配置为准。
 - **证据与恢复生命周期**：IP/路由/隧道/Cookie/当前代 Flag 证据按 `current_gen`；源码静态凭据可按 `cross_gen_static` 保存，但当前代须重新认证。内部 `observed_gen/validity_scope/verified_gen` 不写成公共参数。交接 PivotEdge 可用公共 `entry_type="pivot_edge"`，必填 `content`，保留真实 `evidence_refs/from_role/to_role/service/cred_id/oracle/priority`。`flag_slot_already_accepted` 的来源阶段不重复利用。
 - **脚本 DAG 元数据**：保留 `@stage/@role/@requires/@produces/@last_verified_gen`、脚本名与 produces token；已知阶段为 recon/foothold/loot/pivot/privesc/flag/custom。新代先重绑角色再执行必要恢复阶段；不生成复制旧地址的 genN 脚本。`dag_valid=false`、缺失或环依赖必须作为待修问题交接，注释不授权无差别执行历史脚本。
-- **Hot Boost/Lease 信号**：交接纯 Flash 同上下文 Hot Boost 的触发依据与新探针；其以 `high` 档执行 1–3 步，不重建冷前缀或独立会话。切片让渡不必关闭容器。HotInstanceLease/RedAmonController 为内部实现，不能写成公共工具。
+- **Hot Boost/Lease 信号**：交接纯 Flash 同上下文 Hot Boost 的触发依据与新探针；其以 `high` 档运行，默认窗口上限为 5 步，完成后回到正常角色档位，不重建冷前缀或独立会话。切片让渡不必关闭容器。HotInstanceLease/RedAmonController 为内部实现，不能写成公共工具。
 
 ## 2. 输出
 仅输出单个 JSON 对象（首字符 `{` 末字符 `}`，禁围栏/多余文字/空对象），严格四键，键名不得增删；列表无内容用 `[]`：
