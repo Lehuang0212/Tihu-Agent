@@ -1364,6 +1364,7 @@ _READONLY_ALWAYS_SAFE_TOOLS = frozenset({"search_docs", "read_context"})
 _READONLY_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _HTTP_STATEFUL_OR_MUTATING_KEYS = frozenset(
     {
+        "headers",
         "session_name",
         "cred_ref",
         "cookies",
@@ -1460,7 +1461,15 @@ async def execute_tool_calls_two_phase(
                 res = await execute_one(pos, tool_calls[pos])
                 return pos, res
 
-        pairs = await asyncio.gather(*(_run_bounded(i) for i in indices))
+        tasks = [asyncio.create_task(_run_bounded(i)) for i in indices]
+        try:
+            pairs = await asyncio.gather(*tasks)
+        except BaseException:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
         for pos, res in pairs:
             results[pos] = res
 

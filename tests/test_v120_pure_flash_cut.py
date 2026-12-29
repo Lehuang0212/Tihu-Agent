@@ -38,7 +38,7 @@ from tihu_agent.adapters.base import ChallengeSpec
 from tihu_agent.core.blackboard import Blackboard
 from tihu_agent.core.budget import BudgetTracker
 from tihu_agent.core.evolution import EvolutionMemory
-from tihu_agent.core.llm_router import LLMRouter, LLMResponse, LLMUsage, build_usage_log_payload
+from tihu_agent.core.llm_router import LLMRouter, LLMRouterError, LLMResponse, LLMUsage, build_usage_log_payload
 from tihu_agent.core.receipts import UsageReceipt
 from tihu_agent.core.solver_loop import ChallengeCheckpoint, SolverLoop
 from tihu_agent.tools.base import (
@@ -477,7 +477,7 @@ def test_group2_lossless_observation_masking_and_restore(tmp_path: Path) -> None
         sys_msg = {"role": "system", "content": "STATIC_SYSTEM_PREFIX"}
         usr_msg = {"role": "user", "content": "STATIC_USER_PREFIX"}
         big_payload = "SECRET_OBS_LINE_" + ("X" * 2400) + "_END_TOKEN"
-        expected_sha8 = hashlib.sha256(big_payload.encode("utf-8")).hexdigest()[:8]
+        expected_sha256 = hashlib.sha256(big_payload.encode("utf-8")).hexdigest()
 
         messages: list[dict[str, Any]] = [sys_msg, usr_msg]
         # Build 8 turns: turn 0 has a large tool output + reasoning_content; turns 2..7 are recent (W=6)
@@ -527,12 +527,12 @@ def test_group2_lossless_observation_masking_and_restore(tmp_path: Path) -> None
         assert masked[2]["tool_calls"][0]["id"] == "call_0"
         assert masked[3]["role"] == "tool"
         assert masked[3]["tool_call_id"] == "call_0"
-        # Stub format matches [已落盘: <log_path> | bytes=<N> | sha256=<8位>]
+        # Stub format matches [已落盘: <log_path> | bytes=<N> | sha256=<64位>]
         stub = masked[3]["content"]
-        m = re.match(r"^\[已落盘: (.+?) \| bytes=(\d+) \| sha256=([0-9a-f]{8})\]$", stub)
+        m = re.match(r"^\[已落盘: (.+?) \| bytes=(\d+) \| sha256=([0-9a-f]{64})\]$", stub)
         assert m is not None, f"Unexpected stub format: {stub!r}"
-        log_path, n_bytes, sha8 = m.group(1), int(m.group(2)), m.group(3)
-        assert sha8 == expected_sha8
+        log_path, n_bytes, sha_hex = m.group(1), int(m.group(2)), m.group(3)
+        assert sha_hex == expected_sha256
         assert n_bytes == len(big_payload.encode("utf-8"))
         # Recent 6 turns untouched
         assert masked[-1]["content"].startswith("recent_out_7_")
@@ -548,13 +548,21 @@ def test_group2_lossless_observation_masking_and_restore(tmp_path: Path) -> None
         assert count2 == 0
         assert masked2[3]["content"] == stub
 
-        # Recoverable via ReadContextTool BEFORE and AFTER checkpoint restore
+        # Recoverable via ReadContextTool BEFORE and AFTER checkpoint restore (full pagination)
         reader = ReadContextTool(logs_dir=logs_dir)
         with scoped_tool_context(scope_key):
-            res_before = await reader.execute(log_path=log_path)
-            assert res_before.ok, res_before.error
-            assert "SECRET_OBS_LINE_" in res_before.summary
-            assert "_END_TOKEN" in res_before.summary
+            pages_before: list[str] = []
+            off = 0
+            while True:
+                res_p = await reader.execute(log_path=log_path, offset=off, limit=20)
+                assert res_p.ok, res_p.error
+                pages_before.append(res_p.summary)
+                if "has_more=False" in res_p.summary:
+                    break
+                off += 20
+            combined_before = "\n".join(pages_before)
+            assert "SECRET_OBS_LINE_" in combined_before
+            assert "_END_TOKEN" in combined_before
 
         # Cross-challenge scope isolation MUST block read
         with scoped_tool_context("r1::other-challenge::g1::main"):
@@ -769,3 +777,313 @@ def test_group3_wrapup_loops_remain_serial() -> None:
     wrap_idx = iw_src.find("intent_worker_wrapup_call")
     assert wrap_idx != -1
     assert "execute_tool_calls_two_phase" not in iw_src[wrap_idx:]
+
+
+# ---------------------------------------------------------------------------
+# (f) Pure Flash Audit Hotfix Regression Tests (F-14 ~ F-18)
+# ---------------------------------------------------------------------------
+
+
+def test_f14_readonly_whitelist_blocks_nonempty_headers() -> None:
+    # Any non-empty headers MUST be forced serial (blocks Cookie/Authorization/Proxy-Authorization/Method-Override)
+    for hdrs in (
+        {"Cookie": "session=s1"},
+        {"Authorization": "Bearer cred_synth_123"},
+        {"Proxy-Authorization": "Basic ZGVtbzpwYXNz"},
+        {"X-HTTP-Method-Override": "DELETE"},
+        {"X-Custom": "1"},
+    ):
+        assert (
+            is_readonly_parallel_safe("http_client", {"url": "http://127.0.0.1/", "method": "GET", "headers": hdrs})
+            is False
+        ), f"GET with headers={hdrs} must NOT be parallel-safe"
+
+    # Empty/None/omitted headers on stateless GET/HEAD/OPTIONS remain parallel-safe
+    for m in ("GET", "HEAD", "OPTIONS"):
+        assert is_readonly_parallel_safe("http_client", {"url": "http://127.0.0.1/", "method": m}) is True
+        assert is_readonly_parallel_safe("http_client", {"url": "http://127.0.0.1/", "method": m, "headers": {}}) is True
+        assert is_readonly_parallel_safe("http_client", {"url": "http://127.0.0.1/", "method": m, "headers": None}) is True
+
+
+def test_f15_parallel_batch_cancels_and_reaps_siblings_on_exception_and_cancel() -> None:
+    class _TC:
+        def __init__(self, idx: int, name: str, args: dict[str, Any]) -> None:
+            self.id = f"tc_{idx}"
+            self.name = name
+            self.arguments = args
+
+    async def _case(exc_cls: type[BaseException]) -> None:
+        tcs = [
+            _TC(0, "search_docs", {"query": "q0"}),
+            _TC(1, "search_docs", {"query": "q1"}),
+        ]
+        sibling_completed = False
+        sibling_cancelled = False
+
+        async def exec_one(pos: int, _tc: _TC) -> ToolResult:
+            nonlocal sibling_completed, sibling_cancelled
+            if pos == 0:
+                await asyncio.sleep(0.02)
+                raise exc_cls("boom_pos0")
+            try:
+                await asyncio.sleep(0.30)
+                sibling_completed = True
+                return ToolResult(ok=True, summary="late_done")
+            except asyncio.CancelledError:
+                sibling_cancelled = True
+                raise
+
+        cur_task = asyncio.current_task()
+        raised = False
+        try:
+            await execute_tool_calls_two_phase(tcs, exec_one, max_parallel=4)
+        except exc_cls:
+            raised = True
+            # At the exact instant of raise, NO sibling task may still be running!
+            other_tasks = [t for t in asyncio.all_tasks() if t is not cur_task and not t.done()]
+            assert other_tasks == [], f"Orphan sibling tasks still running: {other_tasks}"
+        assert raised is True
+        assert sibling_cancelled is True
+        assert sibling_completed is False
+        # Wait past original 0.30s sleep to prove sibling never completes in background
+        await asyncio.sleep(0.35)
+        assert sibling_completed is False
+
+    asyncio.run(_case(RuntimeError))
+    asyncio.run(_case(asyncio.CancelledError))
+
+
+def _reconstruct_obs_pages(pages: list[str]) -> str:
+    """Reconstruct exact disk text from paginated ReadContextTool observation outputs."""
+    out_parts: list[str] = []
+    trailing_nl = False
+    for page in pages:
+        lines = page.splitlines()
+        assert lines, "Empty ReadContextTool page"
+        hdr = lines[0]
+        m_wrap = re.search(r"wrapped=([^\s|]+)", hdr)
+        m_tnl = re.search(r"trailing_nl=(True|False)", hdr)
+        if m_tnl:
+            trailing_nl = m_tnl.group(1) == "True"
+        wrapped_set: set[int] = set()
+        if m_wrap and m_wrap.group(1) != "none":
+            for seg in m_wrap.group(1).split(","):
+                if "-" in seg:
+                    a_s, b_s = seg.split("-", 1)
+                    wrapped_set.update(range(int(a_s), int(b_s) + 1))
+                else:
+                    wrapped_set.add(int(seg))
+        for raw_ln in lines[1:]:
+            m_ln = re.match(r"^\[(\d+)\] (.*)$", raw_ln)
+            assert m_ln is not None, f"Unexpected line format: {raw_ln!r}"
+            idx = int(m_ln.group(1))
+            chunk = m_ln.group(2)
+            out_parts.append(chunk if idx in wrapped_set else chunk + "\n")
+    joined = "".join(out_parts)
+    if not trailing_nl and joined.endswith("\n"):
+        joined = joined[:-1]
+    return joined
+
+
+def test_f16_obs_file_pagination_lossless_long_single_line_and_mixed(tmp_path: Path) -> None:
+    async def _run() -> None:
+        logs_dir = tmp_path / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        cid = "chal-f16"
+        scope_key = f"r1::{cid}::g1::main"
+        reader = ReadContextTool(logs_dir=logs_dir)
+
+        # Case 1: 10,018-char single line with NO newlines and unique mid marker
+        single_line = ("A" * 5000) + "SECRET_MID_MARKER_" + ("B" * 5000)
+        assert len(single_line) == 10018
+
+        # Case 2: Mixed short, empty, and super-long lines (with trailing newline)
+        mixed_text = (
+            "HEADER_SHORT\n"
+            "\n"
+            + ("C" * 1850)
+            + "MIXED_MID_TOKEN_99"
+            + ("D" * 1850)
+            + "\nSHORT_AFTER_LONG\n"
+            + ("E" * 950)
+            + "\n"
+        )
+
+        for idx_case, payload in enumerate((single_line, mixed_text)):
+            msgs: list[dict[str, Any]] = [
+                {"role": "system", "content": "SYS"},
+                {"role": "user", "content": "USR"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"id": f"c_{idx_case}", "type": "function", "function": {"name": "http_client", "arguments": "{}"}}],
+                },
+                {"role": "tool", "tool_call_id": f"c_{idx_case}", "name": "http_client", "content": payload},
+            ]
+            for i in range(6):
+                msgs.append({"role": "user", "content": f"recent_{i}"})
+
+            masked, cnt = mask_old_tool_observations(
+                msgs,
+                logs_dir=logs_dir,
+                scope_key=scope_key,
+                challenge_id=cid,
+                min_chars=1500,
+                keep_recent_turns=6,
+            )
+            assert cnt == 1
+            m_stub = re.match(r"^\[已落盘: (.+?) \| bytes=(\d+) \| sha256=([0-9a-f]{64})\]$", masked[3]["content"])
+            assert m_stub is not None
+            obs_path = m_stub.group(1)
+
+            pages: list[str] = []
+            offset = 0
+            with scoped_tool_context(scope_key):
+                while True:
+                    res = await reader.execute(log_path=obs_path, offset=offset, limit=20)
+                    assert res.ok, res.error
+                    assert res.truncated is False
+                    pages.append(res.summary)
+                    if "has_more=False" in res.summary:
+                        break
+                    assert "has_more=True" in res.summary
+                    offset += 20
+
+            assert len(pages) >= 2
+            reconstructed = _reconstruct_obs_pages(pages)
+            assert reconstructed == payload, f"Mismatch on case {idx_case}: len {len(reconstructed)} vs {len(payload)}"
+
+    asyncio.run(_run())
+
+
+def test_f17_invalid_parameter_value_400_not_silently_downgraded(tmp_path: Path) -> None:
+    async def _run() -> None:
+        settings = _make_settings(tmp_path)
+
+        # 1) Value/range 'invalid parameter' 400s MUST raise without stripping/downgrading
+        for err_body in (
+            '{"error": {"message": "invalid parameter: reasoning_effort must be one of [low, high, max]"}}',
+            '{"error": {"message": "invalid parameter: thinking budget out of range"}}',
+        ):
+            seen: list[dict[str, Any]] = []
+
+            async def _handler_fail(request: httpx.Request, _body: str = err_body) -> httpx.Response:
+                seen.append(json.loads(request.content.decode("utf-8")))
+                return httpx.Response(400, text=_body)
+
+            router = LLMRouter(settings, transport=httpx.MockTransport(_handler_fail))
+            try:
+                with pytest.raises(LLMRouterError):
+                    await router.chat(
+                        tier="fast",
+                        messages=[{"role": "system", "content": "s"}, {"role": "user", "content": "u"}],
+                        reasoning_effort="max",
+                    )
+                assert len(seen) == 1, f"Must NOT retry value-error 400: {err_body}"
+            finally:
+                await router.aclose()
+
+        # 2) Narrow unsupported/unknown/extra parameter 400s STILL strip & retry exactly once
+        for err_body in (
+            '{"error": {"message": "Unsupported parameter: reasoning_effort"}}',
+            '{"error": {"message": "Unknown parameter: thinking"}}',
+            '{"error": {"message": "Extra inputs are not permitted for reasoning_effort"}}',
+        ):
+            seen_ok: list[dict[str, Any]] = []
+
+            async def _handler_ok(request: httpx.Request, _body: str = err_body) -> httpx.Response:
+                seen_ok.append(json.loads(request.content.decode("utf-8")))
+                if len(seen_ok) == 1:
+                    return httpx.Response(400, text=_body)
+                return httpx.Response(200, json=_ok_completion(content="ok_after_strip"))
+
+            router = LLMRouter(settings, transport=httpx.MockTransport(_handler_ok))
+            try:
+                resp = await router.chat(
+                    tier="fast",
+                    messages=[{"role": "system", "content": "s"}, {"role": "user", "content": "u"}],
+                    reasoning_effort="high",
+                )
+                assert resp.content == "ok_after_strip"
+                assert len(seen_ok) == 2
+                assert "reasoning_effort" not in seen_ok[1]
+                assert "thinking" not in seen_ok[1]
+            finally:
+                await router.aclose()
+
+    asyncio.run(_run())
+
+
+def test_f18_obs_placeholder_bytes_and_full_sha256_match_disk_exact(tmp_path: Path) -> None:
+    logs_dir = tmp_path / "logs"
+    cid = "chal-f18"
+    scope_key = f"r1::{cid}::g1::main"
+    obs_dir = logs_dir / "context_archives" / cid
+    obs_dir.mkdir(parents=True, exist_ok=True)
+
+    # Scenario 1: Multiline LF content on Windows (must write raw UTF-8 bytes without CRLF conversion)
+    lf_payload = "line1\nline2\nline3\n" + ("M" * 1600) + "\nline_end"
+    msgs1: list[dict[str, Any]] = [
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": "USR"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash_exec", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "name": "bash_exec", "content": lf_payload},
+        *[{"role": "user", "content": f"u{i}"} for i in range(6)],
+    ]
+    masked1, cnt1 = mask_old_tool_observations(
+        msgs1, logs_dir=logs_dir, scope_key=scope_key, challenge_id=cid, min_chars=1500, keep_recent_turns=6
+    )
+    assert cnt1 == 1
+    m1 = re.match(r"^\[已落盘: (.+?) \| bytes=(\d+) \| sha256=([0-9a-f]{64})\]$", masked1[3]["content"])
+    assert m1 is not None, masked1[3]["content"]
+    p1, b1, h1 = Path(m1.group(1)), int(m1.group(2)), m1.group(3)
+    disk1 = p1.read_bytes()
+    assert len(disk1) == b1 == len(lf_payload.encode("utf-8"))
+    assert hashlib.sha256(disk1).hexdigest() == h1
+    assert b"\r\n" not in disk1
+
+    # Scenario 2: Pre-existing full_log_path with DIFFERENT content MUST NOT be reused blindly
+    preexisting = obs_dir / "existing_6000.log"
+    preexisting.write_bytes(b"Z" * 6000)
+    summary_with_ref = f"[full_log_path={preexisting}]\n" + ("Q" * 1800)
+    msgs2: list[dict[str, Any]] = [
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": "USR"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "http_client", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c2", "name": "http_client", "content": summary_with_ref},
+        *[{"role": "user", "content": f"u{i}"} for i in range(6)],
+    ]
+    masked2, cnt2 = mask_old_tool_observations(
+        msgs2, logs_dir=logs_dir, scope_key=scope_key, challenge_id=cid, min_chars=1500, keep_recent_turns=6
+    )
+    assert cnt2 == 1
+    m2 = re.match(r"^\[已落盘: (.+?) \| bytes=(\d+) \| sha256=([0-9a-f]{64})\]$", masked2[3]["content"])
+    assert m2 is not None, masked2[3]["content"]
+    p2, b2, h2 = Path(m2.group(1)), int(m2.group(2)), m2.group(3)
+    assert p2.resolve() != preexisting.resolve()
+    disk2 = p2.read_bytes()
+    assert len(disk2) == b2 == len(summary_with_ref.encode("utf-8"))
+    assert hashlib.sha256(disk2).hexdigest() == h2
+
+    # Scenario 3: Pre-existing full_log_path with IDENTICAL bytes IS cleanly reused
+    identical_content = ("R" * 1600) + "\n[full_log_path="
+    ident_file = obs_dir / "identical_obs.log"
+    identical_payload = f"{identical_content}{ident_file}]"
+    ident_file.write_bytes(identical_payload.encode("utf-8"))
+    msgs3: list[dict[str, Any]] = [
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": "USR"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c3", "type": "function", "function": {"name": "http_client", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c3", "name": "http_client", "content": identical_payload},
+        *[{"role": "user", "content": f"u{i}"} for i in range(6)],
+    ]
+    masked3, cnt3 = mask_old_tool_observations(
+        msgs3, logs_dir=logs_dir, scope_key=scope_key, challenge_id=cid, min_chars=1500, keep_recent_turns=6
+    )
+    assert cnt3 == 1
+    m3 = re.match(r"^\[已落盘: (.+?) \| bytes=(\d+) \| sha256=([0-9a-f]{64})\]$", masked3[3]["content"])
+    assert m3 is not None
+    p3, b3, h3 = Path(m3.group(1)), int(m3.group(2)), m3.group(3)
+    assert p3.resolve() == ident_file.resolve()
+    disk3 = p3.read_bytes()
+    assert len(disk3) == b3 and hashlib.sha256(disk3).hexdigest() == h3

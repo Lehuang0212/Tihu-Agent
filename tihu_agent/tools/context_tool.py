@@ -390,7 +390,8 @@ def mask_old_tool_observations(
                 continue
 
             raw_bytes = content.encode("utf-8", errors="replace")
-            sha8 = hashlib.sha256(raw_bytes).hexdigest()[:8]
+            sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+            sha8 = sha256_hex[:8]
             chosen_path: Path | None = None
 
             m_log = _FULL_LOG_PATH_RE.search(content)
@@ -400,20 +401,25 @@ def mask_old_tool_observations(
                     cand_path = Path(cand_str)
                     try:
                         if cand_path.is_file() and _is_within_dir(cand_path, obs_dir):
-                            chosen_path = cand_path.resolve()
+                            cand_bytes = cand_path.read_bytes()
+                            if (
+                                len(cand_bytes) == len(raw_bytes)
+                                and hashlib.sha256(cand_bytes).hexdigest() == sha256_hex
+                            ):
+                                chosen_path = cand_path.resolve()
                     except OSError:
                         chosen_path = None
 
             if chosen_path is None:
                 obs_dir.mkdir(parents=True, exist_ok=True)
                 target_path = obs_dir / f"obs_{sha8}_{obs_idx}.log"
-                if not target_path.exists():
-                    target_path.write_text(content, encoding="utf-8")
+                if not target_path.exists() or target_path.read_bytes() != raw_bytes:
+                    target_path.write_bytes(raw_bytes)
                 chosen_path = target_path.resolve()
 
             replacement_msg = dict(msg)
             replacement_msg["content"] = (
-                f"{_MASKED_OBS_PREFIX} {chosen_path} | bytes={len(raw_bytes)} | sha256={sha8}]"
+                f"{_MASKED_OBS_PREFIX} {chosen_path} | bytes={len(raw_bytes)} | sha256={sha256_hex}]"
             )
             new_group.append(replacement_msg)
             masked_count += 1
@@ -551,15 +557,56 @@ class ReadContextTool(BaseTool):
                 error="archive_not_found",
             )
 
-        with resolved.open("r", encoding="utf-8", errors="replace") as fh:
-            sliced = [ln.rstrip("\r\n") for ln in itertools.islice(fh, offset, offset + limit)]
-            has_more = bool(fh.readline())
+        raw_text = resolved.read_bytes().decode("utf-8", errors="replace")
+        # F-16: Split physical lines wider than _OBS_LOGICAL_LINE_WIDTH (120 <= 800 chars) into
+        # deterministic fixed-width logical chunks so even max limit=20 stays strictly under
+        # MAX_TOOL_SUMMARY_CHARS (3000) with zero mid-page truncation and lossless reconstruction.
+        obs_line_width = 120
+        logical_chunks: list[tuple[str, bool]] = []  # (chunk_text, wraps_to_next)
+        if raw_text:
+            phys_lines = raw_text.split("\n")
+            for p_idx, phys in enumerate(phys_lines):
+                is_last_phys = p_idx == len(phys_lines) - 1
+                if not phys:
+                    # Preserve empty line (except a trailing sentinel empty string after final '\n')
+                    if not is_last_phys:
+                        logical_chunks.append(("", False))
+                    continue
+                if len(phys) <= obs_line_width:
+                    logical_chunks.append((phys, False))
+                else:
+                    for pos in range(0, len(phys), obs_line_width):
+                        part = phys[pos : pos + obs_line_width]
+                        is_wrapped = (pos + obs_line_width) < len(phys)
+                        logical_chunks.append((part, is_wrapped))
 
+        total_lines = len(logical_chunks)
+        sliced_pairs = logical_chunks[offset : offset + limit]
+        has_more = (offset + len(sliced_pairs)) < total_lines
+
+        # Compact range notation for wrapped continuation indices on this page
+        wrapped_indices = [offset + i for i, (_, is_w) in enumerate(sliced_pairs) if is_w]
+        if wrapped_indices:
+            ranges: list[str] = []
+            r_start = r_prev = wrapped_indices[0]
+            for idx_w in wrapped_indices[1:]:
+                if idx_w == r_prev + 1:
+                    r_prev = idx_w
+                else:
+                    ranges.append(f"{r_start}-{r_prev}" if r_start != r_prev else str(r_start))
+                    r_start = r_prev = idx_w
+            ranges.append(f"{r_start}-{r_prev}" if r_start != r_prev else str(r_start))
+            wrapped_tag = ",".join(ranges)
+        else:
+            wrapped_tag = "none"
+
+        trailing_nl = raw_text.endswith("\n")
         header = (
-            f"ObservationLog={resolved.name} | limit={limit} | has_more={has_more} | "
-            f"showing={offset}..{offset + len(sliced) - 1 if sliced else offset}"
+            f"ObservationLog={resolved.name} | total_lines={total_lines} | limit={limit} | "
+            f"has_more={has_more} | showing={offset}..{offset + len(sliced_pairs) - 1 if sliced_pairs else offset} | "
+            f"wrapped={wrapped_tag} | trailing_nl={trailing_nl}"
         )
-        body = "\n".join(f"[{offset + i}] {line}" for i, line in enumerate(sliced))
+        body = "\n".join(f"[{offset + i}] {chunk}" for i, (chunk, _) in enumerate(sliced_pairs))
         text = f"{header}\n{body}" if body else header
         summary, truncated, full_log = truncate_output(
             text,

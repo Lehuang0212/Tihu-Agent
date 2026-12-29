@@ -633,7 +633,6 @@ class LLMRouter:
             "extra",
             "not allowed",
             "not permitted",
-            "invalid parameter",
             "unexpected",
             "does not support",
             "not support",
