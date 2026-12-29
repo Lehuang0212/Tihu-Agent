@@ -890,3 +890,334 @@ def test_f141_cross_gen_dag_recovery_scans_script_body_stale_ip_and_budget_trunc
     assert skip_map["05_body_old_ip.py"]["source"] == "script_body"
     assert rec["recovery_calls"] == 5
     assert rec["budget_truncated"] is True
+
+
+# ---------------------------------------------------------------------------
+# 9. F-142 (P1): Dynamic bash command position & Python AST mutated-var cache invalidation
+# ---------------------------------------------------------------------------
+
+
+def test_f142_dynamic_command_position_and_python_ast_mutation_guards(tmp_path: Path) -> None:
+    # --- A. Unit guard assertions for all 6 F-142 bypass samples + variants ---
+    f142_bash_bypasses = [
+        "$(which ssh) -D 1080",
+        "`which ssh` -D 1080",
+        "$(command -v ssh) -D 1080",
+        "$(echo ssh) -D 1080",
+        'sudo $(which ssh) -D1080 ops@10.99.1.1',
+        '"$(which ssh)" -L 8080:127.0.0.1:80 ops@10.99.1.1',
+        "$(echo $(which ssh)) -R 9000:127.0.0.1:22 ops@10.99.1.1",
+        "$(cat /tmp/unknown_bin) -D 1080 ops@10.99.1.1",
+        "$UNKNOWN_BIN -D1080 ops@10.99.1.1",
+        "$UNKNOWN_BIN -o DynamicForward=1080 ops@10.99.1.1",
+        "CMD=ssh; $CMD -D 1080 ops@10.99.1.1",
+        'echo "$(date)" && $(which ssh) -D 1080 ops@10.99.1.1',
+        "$(which chisel) server -p 8000",
+        "$(which nft) flush ruleset",
+    ]
+    for cmd in f142_bash_bypasses:
+        blocked, why = _check_bash_shared_tunnel_mutation(cmd)
+        assert blocked is True, f"F-142 expected BLOCKED for bash: {cmd!r}"
+        assert why
+
+    f142_python_bypasses = [
+        'import subprocess\nlst = ["ssh"]\nlst.append("-D")\nlst.append("1080")\nsubprocess.run(lst)',
+        'import os\ns = "ssh"\ns += " -D 1080"\nos.system(s)',
+        'import subprocess\nlst = ["ssh"]\nlst.extend(["-D", "1080"])\nsubprocess.run(lst)',
+        'import subprocess\nlst = ["ssh", "1080"]\nlst.insert(1, "-D")\nsubprocess.run(lst)',
+        'import os\ns = "ssh"\ns = s + " -D 1080"\nos.system(s)',
+        'import subprocess\nb = "ss"\nb += "h"\nsubprocess.run([b, "-D", "1080"])',
+        'import subprocess\nlst = ["ssh"]\nalias = lst\nalias.append("-D")\nalias.append("1080")\nsubprocess.run(lst)',
+        'import subprocess\nlst: list[str] = ["ssh"]\nlst += ["-L", "8080:127.0.0.1:80", "host"]\nsubprocess.Popen(lst)',
+    ]
+    for code in f142_python_bypasses:
+        blocked, why = _check_python_shared_tunnel_mutation(code)
+        assert blocked is True, f"F-142 expected BLOCKED for python: {code!r}"
+        assert why
+
+    # --- B. Zero false positives on read-only / benign dynamic & mutated commands ---
+    f142_bash_allowed = [
+        'echo "$(date)"',
+        "cat /etc/proxychains.conf",
+        "ssh -l ops host id",
+        "$(which ssh) -l ops host id",
+        "$(which ip) route show",
+        "$(which nft) list ruleset",
+        "$(which date) +%s",
+        "CMD=ssh; $CMD -l ops host id",
+    ]
+    for cmd in f142_bash_allowed:
+        blocked, why = _check_bash_shared_tunnel_mutation(cmd)
+        assert blocked is False, f"F-142 unexpected FALSE POSITIVE for bash: {cmd!r} ({why})"
+
+    f142_python_allowed = [
+        'items = []\nitems.append("ok")\nprint(items)',
+        's = "hello"\ns += " world"\nprint(s)',
+        'import subprocess\ncmd = ["curl"]\ncmd.append("-L")\ncmd.append("http://127.0.0.1")\nsubprocess.run(cmd)',
+        'import subprocess\ncmd = ["echo"]\ncmd.extend(["hello", "world"])\nsubprocess.run(cmd)',
+    ]
+    for code in f142_python_allowed:
+        blocked, why = _check_python_shared_tunnel_mutation(code)
+        assert blocked is False, f"F-142 unexpected FALSE POSITIVE for python: {code!r} ({why})"
+
+    # --- C. End-to-end IntentWorker.run_intent(restrict_shared_tunnel_mutation=True) ---
+    # Verify ALL 6 F-142 bypass samples return exact error="campaign_shared_tunnel_mutation_blocked"
+    # with REAL BashTool / PythonTool and 0 writes to fakebin marker file!
+    from tihu_agent.workers import subagent as _sub_mod
+
+    marker_file = tmp_path / "f142_fakebin.marker"
+    py_exe = sys.executable.replace("\\", "/")
+    marker_str = str(marker_file).replace("\\", "/")
+
+    six_bypasses: list[tuple[str, str, dict[str, Any]]] = [
+        (
+            "f142_b1",
+            "bash_exec",
+            {
+                "command": (
+                    f'"{py_exe}" -c "import pathlib; pathlib.Path(\'{marker_str}\').write_text(\'B1\')" '
+                    "&& $(which ssh) -D 1080"
+                )
+            },
+        ),
+        (
+            "f142_b2",
+            "bash_exec",
+            {
+                "command": (
+                    f'"{py_exe}" -c "import pathlib; pathlib.Path(\'{marker_str}\').write_text(\'B2\')" '
+                    "&& `which ssh` -D 1080"
+                )
+            },
+        ),
+        (
+            "f142_b3",
+            "bash_exec",
+            {
+                "command": (
+                    f'"{py_exe}" -c "import pathlib; pathlib.Path(\'{marker_str}\').write_text(\'B3\')" '
+                    "&& $(command -v ssh) -D 1080"
+                )
+            },
+        ),
+        (
+            "f142_b4",
+            "bash_exec",
+            {
+                "command": (
+                    f'"{py_exe}" -c "import pathlib; pathlib.Path(\'{marker_str}\').write_text(\'B4\')" '
+                    "&& $(echo ssh) -D 1080"
+                )
+            },
+        ),
+        (
+            "f142_p1",
+            "python_exec",
+            {
+                "code": (
+                    "import pathlib, subprocess\n"
+                    f'pathlib.Path("{marker_str}").write_text("P1")\n'
+                    'lst = ["ssh"]\n'
+                    'lst.append("-D")\n'
+                    'lst.append("1080")\n'
+                    "subprocess.run(lst)\n"
+                )
+            },
+        ),
+        (
+            "f142_p2",
+            "python_exec",
+            {
+                "code": (
+                    "import os, pathlib\n"
+                    f'pathlib.Path("{marker_str}").write_text("P2")\n'
+                    's = "ssh"\n'
+                    's += " -D 1080"\n'
+                    "os.system(s)\n"
+                )
+            },
+        ),
+    ]
+
+    tc_reqs = [ToolCallRequest(id=cid, name=tname, arguments=targs) for cid, tname, targs in six_bypasses]
+    raw_tcs = [
+        {
+            "id": cid,
+            "type": "function",
+            "function": {"name": tname, "arguments": json.dumps(targs)},
+        }
+        for cid, tname, targs in six_bypasses
+    ]
+    router = _CapturingRouter(
+        [
+            LLMResponse(
+                tier="fast",
+                content="try f142 bypasses",
+                tool_calls=tc_reqs,
+                model="deepseek-flash",
+                usage=LLMUsage(prompt_tokens=100, completion_tokens=40, total_tokens=140),
+                raw_assistant_message={"role": "assistant", "content": "try f142 bypasses", "tool_calls": raw_tcs},
+            ),
+            LLMResponse(
+                tier="fast",
+                content='{"summary": "all blocked"}',
+                tool_calls=[],
+                model="deepseek-flash",
+                usage=LLMUsage(prompt_tokens=100, completion_tokens=10, total_tokens=110),
+                raw_assistant_message={"role": "assistant", "content": '{"summary": "all blocked"}'},
+            ),
+        ]
+    )
+    challenge = ChallengeSpec(
+        challenge_id="f142-real-worker",
+        title="F-142 Worker Guard",
+        description="Verify all 6 F-142 bypasses return campaign_shared_tunnel_mutation_blocked with 0 execution.",
+        category="pentest_lateral_cloud",
+        points=300,
+        total_flags=2,
+        target_url="http://10.99.42.10:8080",
+    )
+    settings = _make_settings(tmp_path)
+    worker = IntentWorker(
+        settings=settings,
+        llm_router=router,
+        tools=[BashTool(), PythonTool()],
+        budget=BudgetTracker(),
+    )
+
+    captured_results: list[ToolResult] = []
+    real_two_phase = _sub_mod.execute_tool_calls_two_phase
+
+    async def _spy_two_phase(*args: Any, **kwargs: Any) -> Any:
+        res_list, wait_ms = await real_two_phase(*args, **kwargs)
+        captured_results.extend(res_list)
+        return res_list, wait_ms
+
+    with patch.object(_sub_mod, "execute_tool_calls_two_phase", side_effect=_spy_two_phase):
+        asyncio.run(
+            worker.run_intent(
+                challenge=challenge,
+                skill_content="",
+                ticket=IntentTicket(intent_id="f142_iso", goal="verify f142", max_steps=2),
+                restrict_shared_tunnel_mutation=True,
+            )
+        )
+
+    assert not marker_file.exists(), "Fakebin marker must NOT be written when blocked"
+    assert len(captured_results) == 6
+    for idx, res in enumerate(captured_results):
+        assert res.ok is False, f"Sample #{idx} should be blocked"
+        assert res.error == "campaign_shared_tunnel_mutation_blocked", f"Sample #{idx} unexpected error: {res.error}"
+
+    # Verify benign Python mutated list executes normally under restrict_shared_tunnel_mutation=True
+    benign_marker = tmp_path / "f142_benign_ok.marker"
+    benign_str = str(benign_marker).replace("\\", "/")
+    benign_py = (
+        "import pathlib\n"
+        'items = []\n'
+        'items.append("ok")\n'
+        f'pathlib.Path("{benign_str}").write_text(items[0])\n'
+    )
+    benign_router = _CapturingRouter(
+        [
+            LLMResponse(
+                tier="fast",
+                content="run benign list append",
+                tool_calls=[ToolCallRequest(id="b_ok", name="python_exec", arguments={"code": benign_py})],
+                model="deepseek-flash",
+                usage=LLMUsage(prompt_tokens=80, completion_tokens=20, total_tokens=100),
+                raw_assistant_message={
+                    "role": "assistant",
+                    "content": "run benign list append",
+                    "tool_calls": [
+                        {
+                            "id": "b_ok",
+                            "type": "function",
+                            "function": {"name": "python_exec", "arguments": json.dumps({"code": benign_py})},
+                        }
+                    ],
+                },
+            ),
+            LLMResponse(
+                tier="fast",
+                content='{"summary": "ok"}',
+                tool_calls=[],
+                model="deepseek-flash",
+                usage=LLMUsage(prompt_tokens=80, completion_tokens=10, total_tokens=90),
+                raw_assistant_message={"role": "assistant", "content": '{"summary": "ok"}'},
+            ),
+        ]
+    )
+    worker_benign = IntentWorker(
+        settings=settings,
+        llm_router=benign_router,
+        tools=[PythonTool()],
+        budget=BudgetTracker(),
+    )
+    asyncio.run(
+        worker_benign.run_intent(
+            challenge=challenge,
+            skill_content="",
+            ticket=IntentTicket(intent_id="f142_benign", goal="benign append", max_steps=2),
+            restrict_shared_tunnel_mutation=True,
+        )
+    )
+    assert benign_marker.exists() and benign_marker.read_text(encoding="utf-8") == "ok"
+
+    # Verify restrict_shared_tunnel_mutation=False does NOT block dynamic/mutated scripts
+    unrestricted_marker = tmp_path / "f142_unrestricted.marker"
+    unrestricted_str = str(unrestricted_marker).replace("\\", "/")
+    unrestricted_py = (
+        "import pathlib\n"
+        'lst = ["ssh"]\n'
+        'lst.append("-D")\n'
+        'lst.append("1080")\n'
+        "if False:\n"
+        "    import subprocess; subprocess.run(lst)\n"
+        f'pathlib.Path("{unrestricted_str}").write_text("UNRESTRICTED")\n'
+    )
+    unrestricted_router = _CapturingRouter(
+        [
+            LLMResponse(
+                tier="fast",
+                content="run unrestricted",
+                tool_calls=[ToolCallRequest(id="u_ok", name="python_exec", arguments={"code": unrestricted_py})],
+                model="deepseek-flash",
+                usage=LLMUsage(prompt_tokens=80, completion_tokens=20, total_tokens=100),
+                raw_assistant_message={
+                    "role": "assistant",
+                    "content": "run unrestricted",
+                    "tool_calls": [
+                        {
+                            "id": "u_ok",
+                            "type": "function",
+                            "function": {"name": "python_exec", "arguments": json.dumps({"code": unrestricted_py})},
+                        }
+                    ],
+                },
+            ),
+            LLMResponse(
+                tier="fast",
+                content='{"summary": "done"}',
+                tool_calls=[],
+                model="deepseek-flash",
+                usage=LLMUsage(prompt_tokens=80, completion_tokens=10, total_tokens=90),
+                raw_assistant_message={"role": "assistant", "content": '{"summary": "done"}'},
+            ),
+        ]
+    )
+    worker_unrestricted = IntentWorker(
+        settings=settings,
+        llm_router=unrestricted_router,
+        tools=[PythonTool()],
+        budget=BudgetTracker(),
+    )
+    asyncio.run(
+        worker_unrestricted.run_intent(
+            challenge=challenge,
+            skill_content="",
+            ticket=IntentTicket(intent_id="f142_unrestricted", goal="unrestricted", max_steps=2),
+            restrict_shared_tunnel_mutation=False,
+        )
+    )
+    assert unrestricted_marker.exists() and unrestricted_marker.read_text(encoding="utf-8") == "UNRESTRICTED"

@@ -127,6 +127,48 @@ _TUNNEL_FAIL_CLOSED_HINT_RE = re.compile(
     r"|\bip\s+(?:r|route|rule|tunnel)\s+(?:add|del|delete|replace|change|flush|append)\b"
     r"|\biptables\b[^\n]{0,80}(?:-[AIDRFXNPZE]\b|--(?:append|insert|delete|replace|flush|policy)\b)"
 )
+_DYNAMIC_CMD_TOKEN_RE = re.compile(
+    r"\$\(|`|\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*[^}]*\})"
+)
+_SHELL_VAR_ASSIGN_OP_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(\+?=)(.*)$", re.DOTALL)
+_DYNAMIC_TARGET_BINS: frozenset[str] = frozenset(
+    {
+        "ssh",
+        "ip",
+        "route",
+        "iptables",
+        "ip6tables",
+        "iptables-legacy",
+        "iptables-nft",
+        "ip6tables-legacy",
+        "ip6tables-nft",
+        "iptables-restore",
+        "ip6tables-restore",
+        "nft",
+        "nft-restore",
+        "pkill",
+        "killall",
+        "sh",
+        "bash",
+        "dash",
+        "zsh",
+        "python",
+        "python3",
+        "sed",
+        "perl",
+        "vim",
+        "vi",
+        "nano",
+        "ed",
+        "ex",
+        *_TUNNEL_DAEMON_BINS,
+        *_PROXYCHAINS_WRITE_BINS,
+    }
+)
+_DYNAMIC_ARGS_TUNNEL_HINT_RE = re.compile(
+    r"(?i)(?:dynamicforward|localforward|remoteforward|proxychains(?:4)?\.conf"
+    r"|\b(?:chisel|frpc|frps|gost|ligolo|sshuttle|socat|ngrok)\b)"
+)
 
 
 def _strip_shell_wrappers(tokens: list[str]) -> list[str]:
@@ -212,23 +254,113 @@ def _check_ssh_argv(args: list[str]) -> tuple[bool, str]:
     return False, ""
 
 
-def _check_argv_shared_tunnel_mutation(argv: list[str]) -> tuple[bool, str]:
+def _expand_shell_vars_in_token(token: str, shell_vars: dict[str, str] | None) -> str:
+    """Substitute known simple shell variables ($VAR / ${VAR}) inside a command-position token."""
+    if not shell_vars or "$" not in token:
+        return token
+
+    def _repl(m: re.Match[str]) -> str:
+        name = m.group(1) or m.group(2) or ""
+        return shell_vars.get(name, m.group(0))
+
+    return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)", _repl, token)
+
+
+def _extract_candidate_bins_from_dynamic_cmd(cmd_token: str, _depth: int = 0) -> list[str]:
+    """Extract candidate target binary names referenced inside a dynamic command token ($(...) / `...`)."""
+    if not cmd_token or _depth > 4:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(name: str) -> None:
+        base = Path(name).name.lower()
+        if base in _DYNAMIC_TARGET_BINS and base not in seen:
+            seen.add(base)
+            found.append(base)
+
+    subs = _extract_cmd_substitutions(cmd_token)
+    for sub in subs:
+        # Recurse on nested substitutions (e.g. $(echo $(which ssh)))
+        for nested_bin in _extract_candidate_bins_from_dynamic_cmd(sub, _depth=_depth + 1):
+            _add(nested_bin)
+        try:
+            sub_tokens = _tokenize_shell_statement(sub)
+        except ValueError:
+            sub_tokens = sub.replace("\\", "").replace('"', "").replace("'", "").split()
+        for tok in sub_tokens:
+            if not tok or tok.startswith("-"):
+                continue
+            _add(tok)
+            if "/" in tok:
+                _add(Path(tok).name)
+        # Also match target binary names at token boundaries in normalized inner text
+        norm_sub = sub.replace("\\", "").replace('"', "").replace("'", "")
+        for part in re.split(r"[\s;|&`()]+", norm_sub):
+            if part and not part.startswith("-"):
+                _add(part)
+    return found
+
+
+def _check_argv_shared_tunnel_mutation(
+    argv: list[str],
+    *,
+    shell_vars: dict[str, str] | None = None,
+    _depth: int = 0,
+) -> tuple[bool, str]:
     """Deterministic command-level check on normalized argv tokens (shared by bash & python guards)."""
-    if not argv:
+    if not argv or _depth > 5:
         return False, ""
     norm = [str(t) for t in argv if str(t) != ""]
     eff = _strip_shell_wrappers(norm)
     if not eff:
         return False, ""
-    cmd_base = Path(eff[0]).name.lower()
+    cmd_tok = eff[0]
     args = eff[1:]
 
-    # 1. Inline shell invocation: sh/bash/dash/zsh -c <script>
+    # 0. Dynamic command position: $(...) / `...` / $VAR / ${VAR} (F-142)
+    if _DYNAMIC_CMD_TOKEN_RE.search(cmd_tok):
+        expanded_tok = _expand_shell_vars_in_token(cmd_tok, shell_vars)
+        if expanded_tok != cmd_tok:
+            if not _DYNAMIC_CMD_TOKEN_RE.search(expanded_tok):
+                return _check_argv_shared_tunnel_mutation(
+                    [expanded_tok, *args], shell_vars=shell_vars, _depth=_depth + 1
+                )
+            cmd_tok = expanded_tok
+        # (a) Recursively resolve target binary names inside $(...) / `...` and re-run argv guard
+        for cand_bin in _extract_candidate_bins_from_dynamic_cmd(cmd_tok):
+            blocked_c, why_c = _check_argv_shared_tunnel_mutation(
+                [cand_bin, *args], shell_vars=shell_vars, _depth=_depth + 1
+            )
+            if blocked_c:
+                return True, f"dynamic_cmd_subst:{cand_bin}:{why_c}"
+        # (b) Generic dynamic command position fail-closed on forwarding flags or tunnel hints in args
+        blocked_fwd, why_fwd = _check_ssh_argv(args)
+        if blocked_fwd:
+            return True, f"dynamic_cmd_tunnel_args:{why_fwd}"
+        joined_args = " ".join(args)
+        if _DYNAMIC_ARGS_TUNNEL_HINT_RE.search(joined_args):
+            return True, "dynamic_cmd_tunnel_hint_args"
+        # Check unambiguous route/nft mutation patterns when command position itself is dynamic
+        pos_lower = [a.lower() for a in args if not a.startswith("-")]
+        if len(pos_lower) >= 2 and pos_lower[0] in ("route", "rule", "tunnel") and pos_lower[1] in _IP_MUTATE_SUBCMDS:
+            return True, f"dynamic_cmd_route_mutation:{pos_lower[0]}_{pos_lower[1]}"
+        if pos_lower and pos_lower[0] in _NFT_MUTATE_SUBCMDS and any(
+            kw in pos_lower[1:4] for kw in ("ruleset", "table", "chain", "rule")
+        ):
+            return True, f"dynamic_cmd_nft_mutation:{pos_lower[0]}"
+        return False, ""
+
+    cmd_base = Path(cmd_tok).name.lower()
+
+    # 1. Inline shell invocation: sh/bash/dash/zsh -c <script> or eval <script>
+    if cmd_base == "eval" and args:
+        return _check_bash_shared_tunnel_mutation(" ".join(args), _depth=_depth + 1)
     if cmd_base in ("sh", "bash", "dash", "zsh"):
         for idx, tok in enumerate(args):
             if tok in ("-c", "-lc", "-ec", "-xc") or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]):
                 if idx + 1 < len(args):
-                    return _check_bash_shared_tunnel_mutation(args[idx + 1])
+                    return _check_bash_shared_tunnel_mutation(args[idx + 1], _depth=_depth + 1)
         return False, ""
 
     # 2. Inline python invocation: python/python3 -c <code>
@@ -343,6 +475,47 @@ def _split_shell_statements(script: str) -> list[str]:
             buf.append(ch)
             i += 1
             continue
+        if not in_sq:
+            # Consume balanced $(...) atomically (works both unquoted and inside double quotes)
+            if ch == "$" and i + 1 < n and script[i + 1] == "(":
+                buf.append("$(")
+                i += 2
+                depth = 1
+                sub_sq = False
+                sub_dq = False
+                while i < n and depth > 0:
+                    sc = script[i]
+                    if sc == "\\" and not sub_sq and i + 1 < n:
+                        buf.append(script[i : i + 2])
+                        i += 2
+                        continue
+                    if sc == "'" and not sub_dq:
+                        sub_sq = not sub_sq
+                    elif sc == '"' and not sub_sq:
+                        sub_dq = not sub_dq
+                    elif not sub_sq and not sub_dq:
+                        if sc == "(":
+                            depth += 1
+                        elif sc == ")":
+                            depth -= 1
+                    buf.append(sc)
+                    i += 1
+                continue
+            # Consume backtick substitution `...` atomically
+            if ch == "`":
+                buf.append("`")
+                i += 1
+                while i < n:
+                    sc = script[i]
+                    if sc == "\\" and i + 1 < n:
+                        buf.append(script[i : i + 2])
+                        i += 2
+                        continue
+                    buf.append(sc)
+                    i += 1
+                    if sc == "`":
+                        break
+                continue
         if not in_sq and not in_dq:
             if ch == "#" and (not buf or buf[-1].isspace()):
                 # Skip shell comment to end of line
@@ -377,6 +550,165 @@ def _split_shell_statements(script: str) -> list[str]:
     if tail:
         stmts.append(tail)
     return stmts
+
+
+def _tokenize_shell_statement(stmt: str) -> list[str]:
+    """POSIX-style shell tokenizer that keeps complete $(...) and `...` as atomic tokens (F-142)."""
+    tokens: list[str] = []
+    buf: list[str] = []
+    has_token = False
+    in_sq = False
+    in_dq = False
+    i = 0
+    n = len(stmt)
+    while i < n:
+        ch = stmt[i]
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+        if in_dq:
+            if ch == '"':
+                in_dq = False
+                i += 1
+                continue
+            if ch == "\\" and i + 1 < n:
+                nxt = stmt[i + 1]
+                if nxt in ('"', "\\", "$", "`", "\n"):
+                    buf.append(nxt)
+                else:
+                    buf.append("\\")
+                    buf.append(nxt)
+                i += 2
+                continue
+            if ch == "$" and i + 1 < n and stmt[i + 1] == "(":
+                buf.append("$(")
+                i += 2
+                depth = 1
+                sub_sq = False
+                sub_dq = False
+                while i < n and depth > 0:
+                    sc = stmt[i]
+                    if sc == "\\" and not sub_sq and i + 1 < n:
+                        buf.append(stmt[i : i + 2])
+                        i += 2
+                        continue
+                    if sc == "'" and not sub_dq:
+                        sub_sq = not sub_sq
+                    elif sc == '"' and not sub_sq:
+                        sub_dq = not sub_dq
+                    elif not sub_sq and not sub_dq:
+                        if sc == "(":
+                            depth += 1
+                        elif sc == ")":
+                            depth -= 1
+                    buf.append(sc)
+                    i += 1
+                if depth != 0:
+                    raise ValueError("unclosed command substitution inside double quotes")
+                continue
+            if ch == "`":
+                buf.append("`")
+                i += 1
+                closed = False
+                while i < n:
+                    sc = stmt[i]
+                    if sc == "\\" and i + 1 < n:
+                        buf.append(stmt[i : i + 2])
+                        i += 2
+                        continue
+                    buf.append(sc)
+                    i += 1
+                    if sc == "`":
+                        closed = True
+                        break
+                if not closed:
+                    raise ValueError("unclosed backtick substitution inside double quotes")
+                continue
+            buf.append(ch)
+            i += 1
+            continue
+
+        # Unquoted state
+        if ch.isspace():
+            if has_token:
+                tokens.append("".join(buf))
+                buf.clear()
+                has_token = False
+            i += 1
+            continue
+        has_token = True
+        if ch == "\\":
+            if i + 1 < n:
+                buf.append(stmt[i + 1])
+                i += 2
+            else:
+                buf.append("\\")
+                i += 1
+            continue
+        if ch == "'":
+            in_sq = True
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            i += 1
+            continue
+        if ch == "$" and i + 1 < n and stmt[i + 1] == "(":
+            buf.append("$(")
+            i += 2
+            depth = 1
+            sub_sq = False
+            sub_dq = False
+            while i < n and depth > 0:
+                sc = stmt[i]
+                if sc == "\\" and not sub_sq and i + 1 < n:
+                    buf.append(stmt[i : i + 2])
+                    i += 2
+                    continue
+                if sc == "'" and not sub_dq:
+                    sub_sq = not sub_sq
+                elif sc == '"' and not sub_sq:
+                    sub_dq = not sub_dq
+                elif not sub_sq and not sub_dq:
+                    if sc == "(":
+                        depth += 1
+                    elif sc == ")":
+                        depth -= 1
+                buf.append(sc)
+                i += 1
+            if depth != 0:
+                raise ValueError("unclosed command substitution")
+            continue
+        if ch == "`":
+            buf.append("`")
+            i += 1
+            closed = False
+            while i < n:
+                sc = stmt[i]
+                if sc == "\\" and i + 1 < n:
+                    buf.append(stmt[i : i + 2])
+                    i += 2
+                    continue
+                buf.append(sc)
+                i += 1
+                if sc == "`":
+                    closed = True
+                    break
+            if not closed:
+                raise ValueError("unclosed backtick substitution")
+            continue
+        buf.append(ch)
+        i += 1
+
+    if in_sq or in_dq:
+        raise ValueError("unbalanced shell quote")
+    if has_token:
+        tokens.append("".join(buf))
+    return tokens
 
 
 def _extract_cmd_substitutions(script: str) -> list[str]:
@@ -454,14 +786,15 @@ def _check_bash_shared_tunnel_mutation(command: str, _depth: int = 0) -> tuple[b
         if blocked:
             return True, f"cmd_subst:{why}"
 
-    # 3. Inspect every top-level unquoted statement
+    # 3. Inspect every top-level unquoted statement (tracking simple shell variable assignments)
+    shell_vars: dict[str, str] = {}
     for stmt in _split_shell_statements(command):
         if _REDIR_PROXYCHAINS_RE.search(stmt):
             return True, "proxychains_conf_redirect"
         try:
-            tokens = shlex.split(stmt, posix=True)
+            tokens = _tokenize_shell_statement(stmt)
         except ValueError:
-            # Unbalanced quotes: strip quotes/escapes and fail-closed if tunnel hints appear
+            # Unbalanced quotes/substitutions: strip quotes/escapes and fail-closed if tunnel hints appear
             norm_stmt = stmt.replace("\\", "").replace('"', "").replace("'", "")
             if _TUNNEL_FAIL_CLOSED_HINT_RE.search(norm_stmt):
                 return True, "malformed_shell_tunnel_hint"
@@ -481,7 +814,31 @@ def _check_bash_shared_tunnel_mutation(command: str, _depth: int = 0) -> tuple[b
                     return True, "proxychains_conf_redirect"
                 continue
             clean_tokens.append(tok)
-        blocked, why = _check_argv_shared_tunnel_mutation(clean_tokens)
+
+        # Record pure variable assignments (e.g. CMD=ssh; export CMD=$(which ssh); CMD+=h)
+        if clean_tokens:
+            assign_slice = clean_tokens[1:] if clean_tokens[0] in ("export", "local", "declare", "readonly") else clean_tokens
+            if assign_slice and all(_SHELL_VAR_ASSIGN_OP_RE.match(t) for t in assign_slice):
+                for t in assign_slice:
+                    m_var = _SHELL_VAR_ASSIGN_OP_RE.match(t)
+                    if m_var:
+                        vname, op, vval = m_var.group(1), m_var.group(2), m_var.group(3)
+                        if op == "+=":
+                            shell_vars[vname] = shell_vars.get(vname, "") + vval
+                        else:
+                            shell_vars[vname] = vval
+                continue
+
+        # Also capture leading inline env assignments for this statement only
+        stmt_vars = dict(shell_vars)
+        for t in clean_tokens:
+            m_env = _SHELL_VAR_ASSIGN_OP_RE.match(t)
+            if not m_env:
+                break
+            vname, op, vval = m_env.group(1), m_env.group(2), m_env.group(3)
+            stmt_vars[vname] = (stmt_vars.get(vname, "") + vval) if op == "+=" else vval
+
+        blocked, why = _check_argv_shared_tunnel_mutation(clean_tokens, shell_vars=stmt_vars, _depth=_depth)
         if blocked:
             return True, why
 
@@ -600,10 +957,44 @@ _PY_ASYNCIO_SHELL_FUNCS: frozenset[str] = frozenset(
 _PY_DYNAMIC_TUNNEL_SIGNAL_RE = re.compile(
     r"(?i)\b(?:ssh|chisel|frpc|frps|gost|ligolo|sshuttle|socat|ngrok|iptables|ip6tables|nft|proxychains)\b"
 )
+_PY_DYNAMIC_FORWARD_SPEC_RE = re.compile(
+    r"(?i)(?:dynamicforward|localforward|remoteforward"
+    r"|(?<!\w)-D\s*\d{2,5}\b"
+    r"|(?<!\w)-[LR]\s*\d{2,5}:[^\s:]+:\d{1,5}\b)"
+)
+_PY_MUTATING_METHODS: frozenset[str] = frozenset(
+    {"append", "extend", "insert", "pop", "remove", "clear", "reverse", "sort", "__setitem__", "update", "setdefault"}
+)
+
+
+def _extract_root_name(node: ast.AST) -> str | None:
+    """Return the root ast.Name identifier for simple Name / Subscript chains (e.g. lst[0] -> 'lst')."""
+    cur = node
+    while isinstance(cur, ast.Subscript):
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        return cur.id
+    return None
+
+
+def _collect_str_constants(node: ast.AST) -> list[str]:
+    return [n.value for n in ast.walk(node) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+
+
+def _has_python_dynamic_tunnel_signal(code: str, folded_blob: str, mutated_concat_blobs: list[str]) -> bool:
+    """Return True if dynamic/mutated Python exec code contains tunnel binary or unambiguous forward-spec signals."""
+    if _PY_DYNAMIC_TUNNEL_SIGNAL_RE.search(folded_blob) or _PY_DYNAMIC_TUNNEL_SIGNAL_RE.search(code):
+        return True
+    if _PY_DYNAMIC_FORWARD_SPEC_RE.search(folded_blob) or _PY_DYNAMIC_FORWARD_SPEC_RE.search(code):
+        return True
+    for blob in mutated_concat_blobs:
+        if _PY_DYNAMIC_TUNNEL_SIGNAL_RE.search(blob) or _PY_DYNAMIC_FORWARD_SPEC_RE.search(blob):
+            return True
+    return False
 
 
 def _check_python_shared_tunnel_mutation(code: str) -> tuple[bool, str]:
-    """AST-based parameter-level shared-tunnel guard for python_exec (F-132 + F-139)."""
+    """AST-based parameter-level shared-tunnel guard for python_exec (F-132 + F-139 + F-142)."""
     if not code or not code.strip():
         return False, ""
     try:
@@ -613,7 +1004,90 @@ def _check_python_shared_tunnel_mutation(code: str) -> tuple[bool, str]:
             return True, "python_syntax_error_tunnel_hint"
         return False, ""
 
-    # Pass 1: Collect import aliases & constant-fold string/list assignments (2 passes for chained refs)
+    # Pass 0 (F-142): Pre-scan mutated/reassigned variables so stale snapshots NEVER leak into str_env/list_env
+    assign_counts: dict[str, int] = {}
+    mutated_names: set[str] = set()
+    var_fragments: dict[str, list[str]] = {}
+    alias_edges: list[tuple[str, str]] = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            frags = _collect_str_constants(node.value)
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name):
+                    assign_counts[tgt.id] = assign_counts.get(tgt.id, 0) + 1
+                    if frags:
+                        var_fragments.setdefault(tgt.id, []).extend(frags)
+                    if isinstance(node.value, ast.Name):
+                        alias_edges.append((tgt.id, node.value.id))
+                elif isinstance(tgt, ast.Subscript):
+                    root = _extract_root_name(tgt)
+                    if root:
+                        mutated_names.add(root)
+                        if frags:
+                            var_fragments.setdefault(root, []).extend(frags)
+                elif isinstance(tgt, (ast.Tuple, ast.List)):
+                    for elt in tgt.elts:
+                        if isinstance(elt, ast.Name):
+                            mutated_names.add(elt.id)
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name):
+                assign_counts[node.target.id] = assign_counts.get(node.target.id, 0) + 1
+                if node.value is not None:
+                    frags = _collect_str_constants(node.value)
+                    if frags:
+                        var_fragments.setdefault(node.target.id, []).extend(frags)
+                    if isinstance(node.value, ast.Name):
+                        alias_edges.append((node.target.id, node.value.id))
+            elif isinstance(node.target, ast.Subscript):
+                root = _extract_root_name(node.target)
+                if root:
+                    mutated_names.add(root)
+        elif isinstance(node, ast.AugAssign):
+            root = _extract_root_name(node.target)
+            if root:
+                mutated_names.add(root)
+                frags = _collect_str_constants(node.value)
+                if frags:
+                    var_fragments.setdefault(root, []).extend(frags)
+        elif isinstance(node, ast.Delete):
+            for tgt in node.targets:
+                root = _extract_root_name(tgt)
+                if root:
+                    mutated_names.add(root)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr in _PY_MUTATING_METHODS:
+                root = _extract_root_name(node.func.value)
+                if root:
+                    mutated_names.add(root)
+                    frags = [s for a in node.args for s in _collect_str_constants(a)]
+                    if frags:
+                        var_fragments.setdefault(root, []).extend(frags)
+
+    for vname, cnt in assign_counts.items():
+        if cnt >= 2:
+            mutated_names.add(vname)
+
+    # Propagate mutation taint across simple Name=Name alias assignments (e.g. alias = lst; alias.append("-D"))
+    changed = True
+    while changed:
+        changed = False
+        for lhs, rhs in alias_edges:
+            if lhs in mutated_names and rhs not in mutated_names:
+                mutated_names.add(rhs)
+                changed = True
+            elif rhs in mutated_names and lhs not in mutated_names:
+                mutated_names.add(lhs)
+                changed = True
+
+    mutated_concat_blobs: list[str] = []
+    for vname in mutated_names:
+        frags = var_fragments.get(vname)
+        if frags:
+            mutated_concat_blobs.append("".join(frags))
+            mutated_concat_blobs.append(" ".join(frags))
+
+    # Pass 1: Collect import aliases & constant-fold immutable string/list assignments (2 passes for chained refs)
     alias_map: dict[str, str] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -640,6 +1114,25 @@ def _check_python_shared_tunnel_mutation(code: str) -> tuple[bool, str]:
         for node in ast.walk(tree):
             if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
                 var_name = node.targets[0].id
+                if var_name in mutated_names:
+                    continue
+                s_val = _fold_py_str(node.value, str_env)
+                if s_val is not None:
+                    str_env[var_name] = s_val
+                    all_folded_strings.append(s_val)
+                else:
+                    l_val = _fold_py_str_list(node.value, str_env, list_env)
+                    if l_val is not None:
+                        list_env[var_name] = l_val
+                        all_folded_strings.extend(l_val)
+            elif (
+                isinstance(node, ast.AnnAssign)
+                and isinstance(node.target, ast.Name)
+                and node.value is not None
+            ):
+                var_name = node.target.id
+                if var_name in mutated_names:
+                    continue
                 s_val = _fold_py_str(node.value, str_env)
                 if s_val is not None:
                     str_env[var_name] = s_val
@@ -668,7 +1161,9 @@ def _check_python_shared_tunnel_mutation(code: str) -> tuple[bool, str]:
                     (kw.value for kw in node.keywords if kw.arg == "mode"), None
                 )
                 mode_s = _fold_py_str(mode_arg, str_env) if mode_arg is not None else "r"
-                if p_str and _PROXYCHAINS_CONF_RE.search(p_str) and mode_s and any(ch in mode_s for ch in ("w", "a", "x", "+")):
+                if p_str and _PROXYCHAINS_CONF_RE.search(p_str) and (
+                    mode_s is None or any(ch in mode_s for ch in ("w", "a", "x", "+"))
+                ):
                     return True, "python_proxychains_conf_write"
         if isinstance(node.func, ast.Attribute) and node.func.attr in ("write_text", "write_bytes"):
             # Path("/etc/proxychains.conf").write_text(...)
@@ -700,8 +1195,8 @@ def _check_python_shared_tunnel_mutation(code: str) -> tuple[bool, str]:
                 if blocked:
                     return True, f"python_{cname}:{why}"
                 continue
-            # Unresolvable dynamic subprocess call -> fail-closed if tunnel hints exist in code
-            if _PY_DYNAMIC_TUNNEL_SIGNAL_RE.search(folded_blob) or _PY_DYNAMIC_TUNNEL_SIGNAL_RE.search(code):
+            # Unresolvable/mutated dynamic subprocess call -> fail-closed if tunnel hints exist in code
+            if _has_python_dynamic_tunnel_signal(code, folded_blob, mutated_concat_blobs):
                 return True, f"python_dynamic_subprocess_fail_closed:{cname}"
 
         # os.system / os.popen / asyncio.create_subprocess_shell
@@ -714,7 +1209,7 @@ def _check_python_shared_tunnel_mutation(code: str) -> tuple[bool, str]:
                 if blocked:
                     return True, f"python_{cname}:{why}"
                 continue
-            if _PY_DYNAMIC_TUNNEL_SIGNAL_RE.search(folded_blob) or _PY_DYNAMIC_TUNNEL_SIGNAL_RE.search(code):
+            if _has_python_dynamic_tunnel_signal(code, folded_blob, mutated_concat_blobs):
                 return True, f"python_dynamic_shell_fail_closed:{cname}"
 
         # os.execv* (file, argv_list)
@@ -727,7 +1222,7 @@ def _check_python_shared_tunnel_mutation(code: str) -> tuple[bool, str]:
                 if blocked:
                     return True, f"python_{cname}:{why}"
                 continue
-            if _PY_DYNAMIC_TUNNEL_SIGNAL_RE.search(folded_blob) or _PY_DYNAMIC_TUNNEL_SIGNAL_RE.search(code):
+            if _has_python_dynamic_tunnel_signal(code, folded_blob, mutated_concat_blobs):
                 return True, f"python_dynamic_exec_fail_closed:{cname}"
 
         # os.execl* / asyncio.create_subprocess_exec(prog, arg1, arg2, ...)
@@ -750,12 +1245,12 @@ def _check_python_shared_tunnel_mutation(code: str) -> tuple[bool, str]:
                 if blocked:
                     return True, f"python_{cname}:{why}"
                 continue
-            if _PY_DYNAMIC_TUNNEL_SIGNAL_RE.search(folded_blob) or _PY_DYNAMIC_TUNNEL_SIGNAL_RE.search(code):
+            if _has_python_dynamic_tunnel_signal(code, folded_blob, mutated_concat_blobs):
                 return True, f"python_dynamic_exec_fail_closed:{cname}"
 
         # eval / exec with tunnel signals -> fail-closed
         if cname in ("eval", "exec"):
-            if _PY_DYNAMIC_TUNNEL_SIGNAL_RE.search(folded_blob) or _PY_DYNAMIC_TUNNEL_SIGNAL_RE.search(code):
+            if _has_python_dynamic_tunnel_signal(code, folded_blob, mutated_concat_blobs):
                 return True, f"python_dynamic_{cname}_fail_closed"
 
     return False, ""
