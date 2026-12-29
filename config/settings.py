@@ -150,17 +150,21 @@ class BudgetConfig(BaseModel):
     reasoner_tier: Literal["fast"] = "fast"
 
     # v1.2.0 Pure Flash (DeepSeek-V4.1-Flash-1214) effort routing, hot-boost & tool parallelism knobs
+    # v1.3.0 M2B adaptive Observer high, 4-gate Hot Boost (default 5 steps), and 140k obs_mask high watermark
     hot_boost_effort_switch_enabled: bool = True
-    hot_boost_max_steps: int = 3
+    hot_boost_max_steps: int = 5
     hot_boost_effort: ReasoningEffort = "high"
     hot_boost_max_per_challenge: int = 2
     hot_boost_cooldown_steps: int = 20
+    hot_boost_zero_growth_trigger: int = 8
+    observer_reasoning_effort: ReasoningEffort = "high"
     reasoner_reasoning_effort: ReasoningEffort = "high"
     supervisor_reasoning_effort: ReasoningEffort = "high"
     worker_reasoning_effort: ReasoningEffort = "low"
     tool_parallelism: int = 4
-    obs_mask_min_chars: int = 1500
-    obs_mask_keep_recent_turns: int = 6
+    obs_mask_trigger_tokens: int = 140000
+    obs_mask_min_chars: int = 2400
+    obs_mask_keep_recent_turns: int = 12
 
     @model_validator(mode="after")
     def _validate_tool_parallelism(self) -> "BudgetConfig":
@@ -409,6 +413,7 @@ def resolve_context_thresholds(settings: Settings, tier: str = "fast") -> dict[s
     cfg_low_watermark = max(1, int(settings.budget.context_archive_low_watermark_tokens))
     cfg_keep_recent = max(1, int(settings.budget.context_archive_keep_recent_turns))
     cfg_chap = max(1, int(settings.budget.chap_token_threshold))
+    cfg_mask_trigger = max(1, int(getattr(settings.budget, "obs_mask_trigger_tokens", 140000) or 140000))
 
     if max_ctx >= 500000:
         chap_threshold = min(cfg_chap, max(3, int(max_ctx * 0.75)))
@@ -425,11 +430,20 @@ def resolve_context_thresholds(settings: Settings, tier: str = "fast") -> dict[s
         if low_watermark >= archive_max:
             low_watermark = max(1, archive_max - 1)
 
+    # WP-E2: Independent obs_mask high watermark strictly between low_watermark and archive_max (default 140k vs 80k/160k)
+    scaled_mask_cap = max(low_watermark + 1, int(archive_max * 0.875))
+    if scaled_mask_cap >= archive_max:
+        scaled_mask_cap = max(1, archive_max - 1)
+    obs_mask_trigger = min(cfg_mask_trigger, scaled_mask_cap)
+    if obs_mask_trigger <= low_watermark and archive_max > low_watermark + 1:
+        obs_mask_trigger = min(archive_max - 1, low_watermark + 1)
+
     return {
         "archive_max_tokens": int(archive_max),
         "archive_low_watermark_tokens": int(low_watermark),
         "archive_keep_recent_turns": int(cfg_keep_recent),
         "chap_token_threshold": int(chap_threshold),
+        "obs_mask_trigger_tokens": int(obs_mask_trigger),
     }
 
 

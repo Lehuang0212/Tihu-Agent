@@ -317,14 +317,20 @@ def _resolve_context_thresholds(settings: Settings, tier: ModelTier = "fast") ->
                     if raw.get("chap_token_threshold") is not None
                     else getattr(settings.budget, "chap_token_threshold", 220000)
                 ),
+                "obs_mask_trigger_tokens": int(
+                    raw["obs_mask_trigger_tokens"]
+                    if raw.get("obs_mask_trigger_tokens") is not None
+                    else getattr(settings.budget, "obs_mask_trigger_tokens", 140000)
+                ),
             }
     return {
         "archive_max_tokens": int(getattr(settings.budget, "context_archive_max_tokens", 160000) or 160000),
         "low_watermark_tokens": int(
-            getattr(settings.budget, "context_archive_low_watermark_tokens", 100000) or 100000
+            getattr(settings.budget, "context_archive_low_watermark_tokens", 80000) or 80000
         ),
         "keep_recent_turns": int(getattr(settings.budget, "context_archive_keep_recent_turns", 8) or 8),
         "chap_token_threshold": int(getattr(settings.budget, "chap_token_threshold", 220000) or 220000),
+        "obs_mask_trigger_tokens": int(getattr(settings.budget, "obs_mask_trigger_tokens", 140000) or 140000),
     }
 
 
@@ -458,6 +464,13 @@ class ChallengeCheckpoint(BaseModel):
     last_campaign_wave_step: int = -100
     campaign_waves_run: int = 0
     last_recovery_calls: int = 0
+    # v1.3.0 M2B adaptive Observer / Hot Boost & obs_mask read-back telemetry
+    observer_alt_hypotheses: list[str] = Field(default_factory=list)
+    masked_observations: int = 0
+    read_context_calls: int = 0
+    post_read_new_evidence: int = 0
+    masked_command_rerun_count: int = 0
+    masked_tool_signatures: list[str] = Field(default_factory=list)
 
 
 class ReasonerDecision(BaseModel):
@@ -1412,6 +1425,9 @@ class SolverLoop:
         )
         self.intent_worker.bind_broker(self.broker)
         self.intent_worker.bind_lease_manager(self.lease_manager)
+        # WP-E2 per-challenge observation masking & read-back telemetry
+        self._obs_mask_telemetry: dict[str, dict[str, int]] = {}
+        self._masked_tool_sigs_by_cid: dict[str, set[str]] = {}
 
     @staticmethod
     def _extract_runtime_signals(blackboard: Blackboard) -> str:
@@ -4934,6 +4950,76 @@ class SolverLoop:
         cost = self._settle_llm_response_usage(resp, challenge_id=challenge_id, tier="fast", role=role)
         return resp, "fast", cost
 
+    def _obs_telemetry_bucket(self, challenge_id: str) -> dict[str, int]:
+        if not hasattr(self, "_obs_mask_telemetry") or not isinstance(self._obs_mask_telemetry, dict):
+            self._obs_mask_telemetry = {}
+        cid = str(challenge_id or "default")
+        bucket = self._obs_mask_telemetry.get(cid)
+        if bucket is None:
+            bucket = {
+                "masked_observations": 0,
+                "read_context_calls": 0,
+                "post_read_new_evidence": 0,
+                "masked_command_rerun_count": 0,
+            }
+            self._obs_mask_telemetry[cid] = bucket
+        return bucket
+
+    def get_obs_mask_telemetry(self, challenge_id: str) -> dict[str, int]:
+        return dict(self._obs_telemetry_bucket(challenge_id))
+
+    def _record_masked_tool_signatures(
+        self,
+        before_messages: list[dict[str, Any]],
+        after_messages: list[dict[str, Any]],
+        *,
+        challenge_id: str,
+        state: ChallengeCheckpoint | None = None,
+    ) -> list[str]:
+        """Record normalized signatures of tool calls whose outputs were newly masked onto disk (WP-E2)."""
+        if not hasattr(self, "_masked_tool_sigs_by_cid") or not isinstance(self._masked_tool_sigs_by_cid, dict):
+            self._masked_tool_sigs_by_cid = {}
+        call_id_to_sig: dict[str, str] = {}
+        for msg in before_messages:
+            if msg.get("role") == "assistant" and isinstance(msg.get("tool_calls"), list):
+                for tc in msg["tool_calls"]:
+                    if not isinstance(tc, dict):
+                        continue
+                    tc_id = str(tc.get("id") or "").strip()
+                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                    t_name = str(fn.get("name") or tc.get("name") or "").strip()
+                    raw_args = fn.get("arguments", {})
+                    if isinstance(raw_args, str):
+                        try:
+                            args_dict = json.loads(raw_args) if raw_args.strip() else {}
+                        except Exception:
+                            args_dict = {"raw": raw_args}
+                    elif isinstance(raw_args, dict):
+                        args_dict = raw_args
+                    else:
+                        args_dict = {}
+                    if tc_id and t_name:
+                        call_id_to_sig[tc_id] = f"{t_name}:{normalize_tool_call_signature(t_name, args_dict)}"
+
+        newly_masked_sigs: list[str] = []
+        sig_set = self._masked_tool_sigs_by_cid.setdefault(str(challenge_id or "default"), set())
+        for prev_m, next_m in zip(before_messages, after_messages):
+            if prev_m.get("role") != "tool" or next_m.get("role") != "tool":
+                continue
+            prev_c = str(prev_m.get("content") or "")
+            next_c = str(next_m.get("content") or "")
+            if not prev_c.lstrip().startswith("[已落盘:") and next_c.lstrip().startswith("[已落盘:"):
+                tc_id = str(next_m.get("tool_call_id") or "").strip()
+                sig = call_id_to_sig.get(tc_id, "")
+                if sig:
+                    sig_set.add(sig)
+                    newly_masked_sigs.append(sig)
+                    if state is not None and sig not in state.masked_tool_signatures:
+                        state.masked_tool_signatures.append(sig)
+                        if len(state.masked_tool_signatures) > 200:
+                            state.masked_tool_signatures = state.masked_tool_signatures[-200:]
+        return newly_masked_sigs
+
     def _compact_context_with_mask_first(
         self,
         messages: list[dict[str, Any]],
@@ -4943,10 +5029,29 @@ class SolverLoop:
         max_est_tokens: int,
         low_watermark_tokens: int | None = None,
         keep_recent_turns: int = 4,
+        mask_trigger_tokens: int | None = None,
+        tsg_ingested: bool = True,
+        state: ChallengeCheckpoint | None = None,
     ) -> tuple[str | None, int]:
-        """Prefer lossless observation masking before falling back to archive/CHAP eviction."""
-        min_chars = int(getattr(self.settings.budget, "obs_mask_min_chars", 1500) or 1500)
-        keep_turns = int(getattr(self.settings.budget, "obs_mask_keep_recent_turns", 6) or 6)
+        """Prefer lossless observation masking ONLY at/above obs_mask_trigger_tokens & after TSG ingest (WP-E2)."""
+        if not tsg_ingested:
+            return None, 0
+        est_before = estimate_messages_tokens(messages)
+        cfg_trigger = max(1, int(getattr(self.settings.budget, "obs_mask_trigger_tokens", 140000) or 140000))
+        if mask_trigger_tokens is not None:
+            eff_trigger = max(1, int(mask_trigger_tokens))
+        elif max_est_tokens > 0 and max_est_tokens <= cfg_trigger:
+            eff_trigger = max(1, int(max_est_tokens * 0.875))
+        else:
+            eff_trigger = cfg_trigger
+
+        # Below high watermark: stay strictly append-only to preserve KV-Cache!
+        if est_before < eff_trigger:
+            return None, 0
+
+        min_chars = int(getattr(self.settings.budget, "obs_mask_min_chars", 2400) or 2400)
+        keep_turns = int(getattr(self.settings.budget, "obs_mask_keep_recent_turns", 12) or 12)
+        before_snapshot = list(messages)
         masked_msgs, masked_count = mask_old_tool_observations(
             messages,
             logs_dir=self.settings.logs_dir,
@@ -4956,7 +5061,29 @@ class SolverLoop:
             keep_recent_turns=keep_turns,
         )
         if masked_count > 0:
+            self._record_masked_tool_signatures(
+                before_snapshot,
+                masked_msgs,
+                challenge_id=challenge_id,
+                state=state,
+            )
             messages[:] = masked_msgs
+            bucket = self._obs_telemetry_bucket(challenge_id)
+            bucket["masked_observations"] += int(masked_count)
+            if state is not None:
+                state.masked_observations += int(masked_count)
+            self.logger.log_event(
+                "obs_mask_compaction",
+                challenge_id=challenge_id,
+                data={
+                    "est_tokens_before": est_before,
+                    "est_tokens_after": estimate_messages_tokens(messages),
+                    "obs_mask_trigger_tokens": eff_trigger,
+                    "masked_observations": int(masked_count),
+                    "obs_mask_min_chars": min_chars,
+                    "obs_mask_keep_recent_turns": keep_turns,
+                },
+            )
         if estimate_messages_tokens(messages) <= max_est_tokens:
             return None, masked_count
         archived_msgs, arch_id = archive_overflow_messages(
@@ -5626,13 +5753,14 @@ class SolverLoop:
         unexplored_str = ", ".join(unexplored[:20]) if unexplored else "无"
 
         # Strictly 2 messages: ZERO conversation history from state.messages!
+        obs_effort = str(getattr(self.settings.budget, "observer_reasoning_effort", "high") or "high")
         observer_messages: list[dict[str, Any]] = [
             {
                 "role": "system",
                 "content": (
                     "你是零历史对抗观察员（Adversarial Observer）。基于结构化黑板投影、已证伪死路和未探索攻击面，"
-                    "提出最多 3 条与现有死路完全正交的新突破假设。"
-                    '仅返回 JSON：{"hypotheses": ["...", "...", "..."]}'
+                    "必须提出 2 到 3 条与现有已排除方向完全正交、且各自带明确可证伪验证动作与观测判据的替代假设。"
+                    '仅返回 JSON：{"hypotheses": [{"hypothesis": "...", "falsifiable_test": "...", "target": "..."}, ...]}'
                 ),
             },
             {
@@ -5654,25 +5782,44 @@ class SolverLoop:
             role="advisor",
             temperature=0.3,
             record_payload=False,
-            reasoning_effort="low",
-            effort_role="small",
+            reasoning_effort=obs_effort,
+            effort_role="high" if obs_effort != "low" else "small",
         )
         raw_content = str(getattr(resp, "content", "") or "")
         hypotheses: list[str] = []
+        structured_hyps: list[dict[str, str]] = []
         parsed = _extract_json_dict(raw_content)
         if isinstance(parsed, dict) and isinstance(parsed.get("hypotheses"), list):
             for item in parsed["hypotheses"]:
-                s = str(item or "").strip()
-                if s:
-                    hypotheses.append(s)
+                if isinstance(item, dict):
+                    h_txt = str(item.get("hypothesis") or item.get("statement") or "").strip()
+                    f_test = str(item.get("falsifiable_test") or item.get("test") or item.get("oracle") or "").strip()
+                    h_tgt = str(item.get("target") or "").strip()
+                    if not h_txt:
+                        continue
+                    combined = h_txt
+                    if f_test:
+                        combined = f"{h_txt} [可证伪验证: {f_test}]"
+                    if h_tgt and h_tgt.lower() not in combined.lower():
+                        combined = f"{combined} (target={h_tgt})"
+                    if h_txt.lower() in ruled_keys or (h_tgt and h_tgt.lower() in ruled_keys):
+                        continue
+                    hypotheses.append(combined[:320])
+                    structured_hyps.append({"hypothesis": h_txt, "falsifiable_test": f_test, "target": h_tgt})
+                else:
+                    s = str(item or "").strip()
+                    if s and s.lower() not in ruled_keys:
+                        hypotheses.append(s[:320])
         if not hypotheses:
             for line in raw_content.splitlines():
                 stripped = line.strip()
                 if stripped.startswith(("- ", "* ", "1.", "2.", "3.")):
                     cleaned = re.sub(r"^(?:[-*]|\d+[.)])\s*", "", stripped).strip()
-                    if cleaned:
-                        hypotheses.append(cleaned)
-        hypotheses = hypotheses[:3]
+                    if cleaned and cleaned.lower() not in ruled_keys:
+                        hypotheses.append(cleaned[:320])
+        hypotheses = list(dict.fromkeys(hypotheses))[:3]
+        if hypotheses:
+            state.observer_alt_hypotheses = list(hypotheses)
 
         add_hyp_fn = getattr(bb, "add_hypothesis", None)
         for hyp in hypotheses:
@@ -5704,11 +5851,76 @@ class SolverLoop:
             tier=used_tier,
             data={
                 "step": state.global_step,
+                "reasoning_effort_sent": getattr(resp, "reasoning_effort_sent", obs_effort),
                 "hypotheses_count": len(hypotheses),
                 "hypotheses": hypotheses,
+                "falsifiable_count": sum(1 for sh in structured_hyps if sh.get("falsifiable_test")),
             },
         )
         return hypotheses
+
+    def _evaluate_hot_boost_gate(
+        self,
+        *,
+        challenge: ChallengeSpec,
+        state: ChallengeCheckpoint,
+        zero_growth_steps: int,
+        last_step_state_growth: int = 0,
+    ) -> tuple[bool, str, dict[str, Any]]:
+        """WP-E1 4-condition Hot Boost gate: ALL 4 conditions MUST hold simultaneously."""
+        hb_trigger = max(1, int(getattr(self.settings.budget, "hot_boost_zero_growth_trigger", 8) or 8))
+        hb_max = max(0, int(getattr(self.settings.budget, "hot_boost_max_per_challenge", 2) or 0))
+        hb_cooldown_steps = max(0, int(getattr(self.settings.budget, "hot_boost_cooldown_steps", 20) or 0))
+        hb_cooldown_ok = (
+            state.pro_takeover_used == 0
+            or (state.global_step - state.pro_takeover_last_step) >= hb_cooldown_steps
+        )
+        quota_ok = (state.pro_takeover_used < hb_max) and hb_cooldown_ok
+
+        # 1. Fixed state_growth == 0 AND zero_growth_steps >= threshold
+        zero_growth_ok = (int(last_step_state_growth) == 0) and (int(zero_growth_steps) >= hb_trigger)
+
+        # 2. Untested Ready Frontier exists
+        active_lids = self._active_frontier_lease_ids(challenge.challenge_id)
+        ready_frontiers = [
+            f
+            for f in state.blackboard.next_executable_frontiers(top_k=5, active_lease_ids=active_lids)
+            if getattr(f, "status", "ready") == "ready"
+        ]
+        frontier_ok = len(ready_frontiers) >= 1
+
+        # 3. Observer has produced >=1 alternative hypothesis distinct from ruled-out directions
+        ruled_low = {
+            str(getattr(d, "item", "") or getattr(d, "tried", "") or "").strip().lower()
+            for d in (getattr(state.blackboard, "ruled_out", None) or ())
+            if str(getattr(d, "item", "") or getattr(d, "tried", "") or "").strip()
+        }
+        distinct_obs_hyps = [
+            h
+            for h in (getattr(state, "observer_alt_hypotheses", None) or ())
+            if str(h or "").strip() and str(h or "").strip().lower() not in ruled_low
+        ]
+        observer_ok = len(distinct_obs_hyps) >= 1
+
+        details = {
+            "zero_growth_steps": int(zero_growth_steps),
+            "zero_growth_trigger": hb_trigger,
+            "last_step_state_growth": int(last_step_state_growth),
+            "ready_frontiers": [f.frontier_id for f in ready_frontiers[:3]],
+            "observer_alt_hypotheses_count": len(distinct_obs_hyps),
+            "hot_boost_used": int(state.pro_takeover_used),
+            "hot_boost_max": hb_max,
+            "cooldown_ok": hb_cooldown_ok,
+        }
+        if not quota_ok:
+            return False, "gate_quota_or_cooldown_blocked", details
+        if not zero_growth_ok:
+            return False, "gate_zero_growth_not_met", details
+        if not frontier_ok:
+            return False, "gate_no_ready_frontier", details
+        if not observer_ok:
+            return False, "gate_no_observer_alt_hypothesis", details
+        return True, "all_4_hot_boost_gates_passed", details
 
     async def _run_react_window(
         self,
@@ -6675,6 +6887,10 @@ class SolverLoop:
                     "forced_ttl": forced_ttl,
                     "adapter_close_called": adapter_close_called,
                     "recovery_calls": int(recovery_calls),
+                    "masked_observations": int(state.masked_observations),
+                    "read_context_calls": int(state.read_context_calls),
+                    "post_read_new_evidence": int(state.post_read_new_evidence),
+                    "masked_command_rerun_count": int(state.masked_command_rerun_count),
                     "solver_mode": "continuous",
                 },
             )
@@ -6999,28 +7215,50 @@ class SolverLoop:
         last_hint_poll_step = -999
         redamon_ctrl = RedAmonController()
         prev_growth_snap = self._snapshot_growth_counters(state.blackboard)
+        zero_growth_steps_in_slice = 0
+        last_step_state_growth = 0
+        last_read_context_step = -999
 
-        async def _try_continuous_hot_boost(trigger_reason: str) -> tuple[SolveOutcome | None, bool]:
-            """Same-context Hot Boost on tier='fast' (NEVER rebuilds cold prefix!)."""
+        async def _try_continuous_hot_boost(
+            trigger_reason: str,
+            *,
+            force_bypass_4gate: bool = False,
+        ) -> tuple[SolveOutcome | None, bool]:
+            """Same-context Hot Boost on tier='fast' gated by all 4 WP-E1 conditions (NEVER rebuilds cold prefix!)."""
             nonlocal steps_executed, round_deadline
             nonlocal stagnant_steps_in_slice, consecutive_zero_progress_reviews
             nonlocal pending_supervisor_eval, pending_supervisor_grace_steps
-            nonlocal progress_seen_in_slice, rule_out_credit_streak
+            nonlocal progress_seen_in_slice, rule_out_credit_streak, zero_growth_steps_in_slice
 
-            hb_max = max(0, int(getattr(self.settings.budget, "hot_boost_max_per_challenge", 2) or 0))
-            hb_cooldown_steps = max(0, int(getattr(self.settings.budget, "hot_boost_cooldown_steps", 20) or 0))
-            hb_cooldown_ok = (
-                state.pro_takeover_used == 0
-                or (state.global_step - state.pro_takeover_last_step) >= hb_cooldown_steps
-            )
-            if not (state.pro_takeover_used < hb_max and hb_cooldown_ok):
-                return None, False
+            if force_bypass_4gate:
+                hb_max = max(0, int(getattr(self.settings.budget, "hot_boost_max_per_challenge", 2) or 0))
+                hb_cooldown_steps = max(0, int(getattr(self.settings.budget, "hot_boost_cooldown_steps", 20) or 0))
+                hb_cooldown_ok = (
+                    state.pro_takeover_used == 0
+                    or (state.global_step - state.pro_takeover_last_step) >= hb_cooldown_steps
+                )
+                if not (state.pro_takeover_used < hb_max and hb_cooldown_ok):
+                    return None, False
+            else:
+                gate_ok, gate_reason, gate_info = self._evaluate_hot_boost_gate(
+                    challenge=challenge,
+                    state=state,
+                    zero_growth_steps=zero_growth_steps_in_slice,
+                    last_step_state_growth=last_step_state_growth,
+                )
+                if not gate_ok:
+                    self.logger.log_event(
+                        "hot_boost_gate_blocked",
+                        challenge_id=challenge.challenge_id,
+                        data={"trigger": trigger_reason, "reason": gate_reason, **gate_info},
+                    )
+                    return None, False
 
             eff_step_tk, _ = self._effective_challenge_budget_caps(state, global_step_limit)
             cstats_tk = self.budget.get_challenge_stats(challenge.challenge_id)
             remaining_steps_tk = max(1, eff_step_tk - cstats_tk.steps_used)
             boost_cap = min(
-                max(1, int(getattr(self.settings.budget, "hot_boost_max_steps", 3) or 3)),
+                max(1, int(getattr(self.settings.budget, "hot_boost_max_steps", 5) or 5)),
                 remaining_steps_tk,
             )
             hb_effort = (
@@ -7351,7 +7589,9 @@ class SolverLoop:
             # 3.5 P0-3: Revive-triggered initial Pro Takeover entry window
             if force_pro_takeover_pending:
                 force_pro_takeover_pending = False
-                tk_outcome, _tk_prog = await _try_continuous_hot_boost("initial_force_hot_boost")
+                tk_outcome, _tk_prog = await _try_continuous_hot_boost(
+                    "initial_force_hot_boost", force_bypass_4gate=True
+                )
                 if tk_outcome is not None:
                     return tk_outcome
                 eff_step_cap, eff_cost_mult = self._effective_challenge_budget_caps(state, global_step_limit)
@@ -7366,7 +7606,7 @@ class SolverLoop:
                         "budget_paused", budget_reason_post_tk, close_kind="final_close"
                     )
 
-            # 4. Lossless observation masking first, then archive/CHAP if still over watermark (v1.2.0)
+            # 4. Lossless observation masking ONLY at/above obs_mask_trigger_tokens (140k) & after TSG ingest (WP-E2)
             ctx_thr_cont = _resolve_context_thresholds(self.settings, "fast")
             _arch_id, _masked_cont = self._compact_context_with_mask_first(
                 state.messages,
@@ -7375,6 +7615,9 @@ class SolverLoop:
                 max_est_tokens=ctx_thr_cont["archive_max_tokens"],
                 low_watermark_tokens=ctx_thr_cont["low_watermark_tokens"],
                 keep_recent_turns=ctx_thr_cont["keep_recent_turns"],
+                mask_trigger_tokens=ctx_thr_cont.get("obs_mask_trigger_tokens"),
+                tsg_ingested=True,
+                state=state,
             )
             if _arch_id is not None or _masked_cont > 0:
                 state.last_prompt_tokens = estimate_messages_tokens(state.messages)
@@ -7701,7 +7944,20 @@ class SolverLoop:
                 if tc.name in ("http_client", "browser_inspect"):
                     session_tool_ran = True
                 result = cont_results[idx]
-                step_sigs.append((tc.name, normalize_tool_call_signature(tc.name, tc.arguments)))
+                norm_sig = normalize_tool_call_signature(tc.name, tc.arguments)
+                step_sigs.append((tc.name, norm_sig))
+                # WP-E2: Track read_context calls & exact reruns of previously masked commands
+                obs_bucket = self._obs_telemetry_bucket(challenge.challenge_id)
+                if tc.name == "read_context":
+                    state.read_context_calls += 1
+                    obs_bucket["read_context_calls"] += 1
+                    last_read_context_step = state.global_step
+                else:
+                    full_sig = f"{tc.name}:{norm_sig}"
+                    masked_sig_set = self._masked_tool_sigs_by_cid.get(challenge.challenge_id, set())
+                    if full_sig in masked_sig_set or full_sig in state.masked_tool_signatures:
+                        state.masked_command_rerun_count += 1
+                        obs_bucket["masked_command_rerun_count"] += 1
                 if result.full_log_path and tc.name != "search_docs":
                     state.blackboard.add_artifact(result.full_log_path)
                 reach_status = self._classify_target_reachability(tc.name, result)
@@ -7803,9 +8059,18 @@ class SolverLoop:
             curr_growth_snap = self._snapshot_growth_counters(state.blackboard)
             step_state_growth = self._compute_state_growth(prev_growth_snap, curr_growth_snap)
             prev_growth_snap = curr_growth_snap
+            last_step_state_growth = step_state_growth
             if step_state_growth > 0:
                 slice_state_growth_since_ext += step_state_growth
                 zero_growth_extensions_used = 0
+                zero_growth_steps_in_slice = 0
+            else:
+                zero_growth_steps_in_slice += 1
+            # WP-E2: Credit post-read_context new evidence when a read_context call yields growth/facts within 2 steps
+            if (step_state_growth > 0 or verified_grew) and 0 <= (state.global_step - last_read_context_step) <= 2:
+                state.post_read_new_evidence += 1
+                self._obs_telemetry_bucket(challenge.challenge_id)["post_read_new_evidence"] += 1
+                last_read_context_step = -999
             if step_sigs:
                 probe_sig_str = " ".join(f"{t}:{s}" for t, s in step_sigs)
                 is_novel_p, max_sim_p = redamon_ctrl.check_probe_novelty(probe_sig_str)
@@ -7894,7 +8159,35 @@ class SolverLoop:
                 if camp_growth > 0:
                     slice_state_growth_since_ext += camp_growth
                     zero_growth_extensions_used = 0
+                    zero_growth_steps_in_slice = 0
                     made_progress = True
+
+            # WP-E1: Adaptive Observer high + 4-condition Hot Boost trigger on sustained zero growth
+            _hb_zg_trig = max(1, int(getattr(self.settings.budget, "hot_boost_zero_growth_trigger", 8) or 8))
+            if zero_growth_steps_in_slice >= _hb_zg_trig and last_step_state_growth == 0:
+                if not state.observer_alt_hypotheses and not observer_invoked_this_cycle:
+                    observer_invoked_this_cycle = True
+                    try:
+                        _zg_hyps = await self.run_adversarial_observer(
+                            challenge=challenge,
+                            state=state,
+                            scope_key=scope_key,
+                        )
+                        if _zg_hyps:
+                            _append_user_message_folding(
+                                state.messages,
+                                "[对抗观察员·零历史新假设]\n" + "\n".join(f"- {h}" for h in _zg_hyps),
+                            )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        pass
+                tk_zg_out, tk_zg_prog = await _try_continuous_hot_boost("zero_growth_4gate_trigger")
+                if tk_zg_out is not None:
+                    return tk_zg_out
+                if tk_zg_prog:
+                    zero_growth_steps_in_slice = 0
+                    continue
 
             if made_progress:
                 progress_seen_in_slice = True
@@ -8346,6 +8639,10 @@ class SolverLoop:
                     "forced_ttl": forced_ttl_c,
                     "adapter_close_called": adapter_close_called_c,
                     "recovery_calls": int(recovery_calls),
+                    "masked_observations": int(state.masked_observations),
+                    "read_context_calls": int(state.read_context_calls),
+                    "post_read_new_evidence": int(state.post_read_new_evidence),
+                    "masked_command_rerun_count": int(state.masked_command_rerun_count),
                     "solver_mode": "cairn",
                 },
             )

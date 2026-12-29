@@ -132,9 +132,10 @@ def test_settings_rejects_pro_tier_and_defaults_pure_flash(tmp_path: Path) -> No
     assert settings.budget.reasoner_tier == "fast"
     assert settings.budget.context_archive_max_tokens == 160000
     assert settings.budget.context_archive_low_watermark_tokens == 80000
+    assert settings.budget.obs_mask_trigger_tokens == 140000
     assert settings.budget.tool_parallelism == 4
-    assert settings.budget.obs_mask_min_chars == 1500
-    assert settings.budget.obs_mask_keep_recent_turns == 6
+    assert settings.budget.obs_mask_min_chars == 2400
+    assert settings.budget.obs_mask_keep_recent_turns == 12
 
     with pytest.raises(ValueError):
         settings.llm.resolve_tier_endpoint("pro")  # type: ignore[arg-type]

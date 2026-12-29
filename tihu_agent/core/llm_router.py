@@ -131,7 +131,7 @@ def build_usage_log_payload(resp: LLMResponse, cost_usd: float | None = None) ->
     )
     out_tokens = usage_obj.completion_tokens if (usage_obj is not None and output_known) else None
     reas_tokens = int(getattr(usage_obj, "reasoning_tokens", 0) or 0) if usage_obj is not None else 0
-    return {
+    payload: dict[str, Any] = {
         "prompt_tokens": usage_obj.prompt_tokens if (usage_obj is not None and input_known) else None,
         "cached_tokens": usage_obj.cached_tokens if (usage_obj is not None and cache_known) else None,
         "input_cache_hit_tokens": hit_tokens,
@@ -143,6 +143,10 @@ def build_usage_log_payload(resp: LLMResponse, cost_usd: float | None = None) ->
         "cache_known": cache_known,
         "cost_usd": cost_usd if usage_known else None,
     }
+    effort_sent = getattr(resp, "reasoning_effort_sent", None)
+    if effort_sent is not None:
+        payload["reasoning_effort_sent"] = effort_sent
+    return payload
 
 
 _CHINESE_LANGUAGE_DIRECTIVE = "【输出语言：精炼中文】"
@@ -900,6 +904,7 @@ class LLMRouter:
                 input_cache_miss_tokens=usage_obj.input_cache_miss_tokens if (in_known and cache_known and usage_obj) else None,
                 output_tokens=usage_obj.completion_tokens if (out_known and usage_obj) else None,
                 reasoning_tokens=int(getattr(usage_obj, "reasoning_tokens", 0) or 0) if usage_obj else 0,
+                reasoning_effort_sent=effective_effort,
                 input_known=in_known,
                 output_known=out_known,
                 usage_known=full_known,

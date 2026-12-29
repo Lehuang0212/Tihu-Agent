@@ -626,7 +626,7 @@ async def test_adversarial_observer_is_zero_history(tmp_path: Path) -> None:
         assert len(req_body["messages"]) == 2
         assert "OLD_HISTORY_SHOULD_NOT_APPEAR" not in json.dumps(req_body["messages"])
         assert req_body.get("tools") is None
-        assert req_body.get("reasoning_effort") == "low"
+        assert req_body.get("reasoning_effort") == "high"
         assert len(hyps) >= 1
         assert len(state.blackboard.active_hypotheses) >= 1
 

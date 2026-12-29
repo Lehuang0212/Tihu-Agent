@@ -117,6 +117,7 @@ class UsageReceipt(BaseModel):
     input_cache_miss_tokens: int | None = None
     output_tokens: int | None = None
     reasoning_tokens: int = 0
+    reasoning_effort_sent: str | None = None
     tool_calls_count: int = 0
     tool_wait_ms: float = 0.0
     input_known: bool = False
