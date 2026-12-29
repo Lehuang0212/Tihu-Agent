@@ -278,15 +278,15 @@ for n in [x.strip() for x in names if x.strip()]:
 - **⑧回退与恢复**：隧道断重跑幂等 `pivot.sh`（`ss -tlnp` 先查后启）再跑 `stageN.py --target <当前gen地址>`；脚本不内嵌 IP 只吃 `--target`。
 
 
-## cred:// 引用认证与 Capability 闭环（cred_ref cred_purpose auth_oracle）
-- **触发信号**：源码/配置出现凭据；明文与哈希并存先验证明文，未测源码凭据优先于通用字典。
-- **依赖核实**：四工具支持 `cred_ref/cred_purpose`；`http_client` 是唯一自动生成 verified Capability 的公共工具；`bash_exec/python_exec` 仅负责 `cred_ref` 注入与脱敏，不自动生成 verified Capability，省略 `auth_oracle`。注入变量不代表 mysql/psql CLI 已安装。
+## cred:// 引用认证与 Capability 闭环（cred_ref cred_purpose auth_oracle SSH 登录成功 认证成功 登记能力 黑板留证 evidence_refs）
+- **触发信号**：源码凭据或 SSH 密码登录成功；明文先于哈希，未测源码凭据先于字典。
+- **依赖核实**：`http_client` 是唯一自动生成 verified Capability 的公共工具；`bash_exec/python_exec` 仅负责 `cred_ref` 注入与脱敏，不自动生成 verified Capability，省略 `auth_oracle`。注入变量不代表 mysql/psql CLI 已安装。
 - **参数化 payload**：HTTP 用 `http_client(url="<TARGET>", cred_ref="cred://<ID>", cred_purpose="api", auth_oracle="<PROTECTED_MARK>")`；自定义字段用 `{{CRED_USER}}/{{CRED_SECRET}}`。Bash/Python 只传 `cred_ref/cred_purpose`，禁止复制明文。
-- **可执行步骤**：Broker 按当前题/gen 注入；HTTP 2xx+Oracle 后做无凭据对照，非公开才晋升。真实 SSH/FTP/DB 认证成功后，用 `update_blackboard(entry_type="fact", content=..., detail=..., evidence_refs=["<当前代真实引用>"])` 留证；可另写 `pivot_edge`。
-- **成功 Oracle**：真实握手/只读查询或受保护 HTTP 标记在无凭据对照消失为成功；HTTP 自动写 verified Capability，其他协议由上述 fact 留证。`pivot_edge` 只登记横向关系，状态服从真实黑板校验，调用本身不生成 verified Capability 或 verified PivotEdge。
-- **失败判定**：无关命令零退出、HTTP 2xx、公开页/登录页均非认证；`cred_ref_unauthorized/expired/not_found` fail-closed，禁止改写引用或回退明文。
-- **止损边界**：同引用同服务失败 ≤2 次；HTTP 空/不适用用途或无 Oracle 不生成 Capability。
-- **回退路径**：回源码找其他凭据/角色，静态凭据跨代后先重新认证；无有效证据只保留 candidate，不写 verified。
+- **可执行步骤**：Broker 按当前题/gen 注入；HTTP 2xx+Oracle 后做无凭据对照，非公开才晋升。SSH/FTP/DB 真实认证成功后，用 `update_blackboard(entry_type="fact", content=..., detail=..., evidence_refs=["<当前代真实引用>"])` 登记事实、黑板留证；可另写 `pivot_edge`。
+- **成功 Oracle**：真实握手/只读查询或受保护 HTTP 标记在无凭据对照消失为成功；HTTP 自动写 verified Capability，其他协议用 fact 留证。`pivot_edge` 只登记横向关系，状态服从真实黑板校验，调用本身不生成 verified Capability 或 verified PivotEdge。
+- **失败判定**：零退出、HTTP 2xx、公开/登录页均非认证；`cred_ref_unauthorized/expired/not_found` fail-closed，禁改写引用或明文回退。
+- **止损边界**：同引用同服务失败 ≤2 次；HTTP 用途不适用或无 Oracle 不生成 Capability。
+- **回退路径**：回源码找其他凭据/角色，静态凭据跨代先重新认证；无有效证据只留 candidate，不写 verified。
 
 ## 跨代证据与角色化 PivotEdge（current_gen cross_gen_static pivot_edge evidence_refs 容器重建 口令重认证 跨代复用 会话作废 旧口令）
 - **触发信号**：发现新角色、`.bash_history` 的 ssh/scp 行、跨服务凭据或容器代际变化。

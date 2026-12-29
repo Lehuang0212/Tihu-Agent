@@ -1,4 +1,4 @@
-# Bootstrap 快探与单口快杀指南（Phase 1 · Flash；步数上限以运行时 `bootstrap_max_steps` 与切片预算为准）
+# Bootstrap 快探与单口快杀指南（Phase 1 · `deepseek-flash`、`low` 档；步数上限以运行时 `bootstrap_max_steps` 与切片预算为准）
 
 Pre-Recon 已完成常见入口、表单、JS 路由、注释、敏感文件与初始资产快照，并写入黑板、`attack_surface` 与 `unexplored_surfaces`。全输出精炼中文。本指南位于动态运行包（`messages[2]` 区域），保持 `messages[:2]` 字节不变；停滞/Park 时间门以运行时配置为准。
 

@@ -12,9 +12,11 @@
 
 ## 2. 工具路由
 - **批量并发**：多载荷探测首选 `batch_probe(action="fuzz_payloads")`，竞态首选 `batch_probe(action="race_burst")`；均自动复用 `session_name` Cookie。
-- **常规交互**：`http_client`、`code_inspect`、`binary_inspect(action, function_name)`、`agent_prober`、`python_exec`（`save_name` 复用脚本）、`bash_exec`、`browser_inspect`（JS/DOM）、`callback_listener`（HTTP/TCP 盲打外带）；查打法用 `search_docs`，大面排查用 `run_subagent`。黑板 `auth_sessions` 已有罐直接传 `session_name` 勿重登。
+- **有序只读并行**：同轮可批量发互不依赖的只读调用，执行器仅并发连续白名单段：`search_docs/read_context`，以及无 `session_name/cred_ref/cookies`、请求体、`auth_oracle`、保存/下载参数的 `GET/HEAD/OPTIONS http_client`。带会话、凭据、Cookie、请求体或写操作保持串行；`batch_probe/bash_exec/python_exec/update_blackboard/submit_flag` 不是公共只读并行工具。结果按原调用顺序脱敏、入图、更新 Blackboard 并回填。
+- **常规交互**：`http_client`、`code_inspect`、`binary_inspect(action, function_name)`、`agent_prober`、`python_exec`（`save_name` 复用脚本）、`bash_exec`、`browser_inspect`（JS/DOM）、`callback_listener`（HTTP/TCP 盲打外带）；查打法用 `search_docs`，大面排查用 `run_subagent(tier="fast")`。黑板 `auth_sessions` 已有罐直接传 `session_name` 勿重登。
+- **纯 Flash 路由**：所有角色均用 `deepseek-flash`；主循环/Worker 默认 `low`，Reasoner/Supervisor/Hot Boost 用 `high`；结构化压缩用独立 `thinking={"type":"disabled"}`，`disabled` 不是随请求发送的 `reasoning_effort` 枚举。
 - **检索**：`search_docs` 仅 `all/technique/advisory/payload/experience`，其他取值无效；带具体组件/版本/技术栈，只用 `verified_stack`/`strict_advisory_gate`/`exclude_doc_spans` 等真实参数，结果仍须工具实证。
-- **脚本沉淀**：已验证多阶段脚本写入题目 `solve_scripts/`，容器重建后先复核再重放恢复前置状态。长归档用 `read_context(archive_id, offset, limit)` 翻页；禁读/搜 trace_*.jsonl、tihu_state.db、site-packages/tihu_agent/、find /。
+- **脚本沉淀与回读**：已验证多阶段脚本写入题目 `solve_scripts/`，容器重建后先复核再重放。`[已落盘: <log_path> | bytes=N | sha256=...]` 是持久化旧工具观察，不代表证据丢失；需原文用 `read_context(log_path="<log_path>", offset=0, limit=10)` 分页（`limit=1–20`），不得因占位符重复原命令。归档历史用 `archive_id`，已落盘观察用 `log_path`，禁混用；禁读/搜 trace_*.jsonl、tihu_state.db、site-packages/tihu_agent/、find /。
 
 ## 3. 纪律与停损
 - **记账**：真实依据记 `fact`（`detail` 写真实输出/日志指针），待测推论记 `hypothesis`，死路记 `rule_out`。新调用优先显式传结构化 `tried=<实际尝试>`、`observed=<真实观察>`、`excluded=<被排除范围/假设>`；`update_blackboard` 必填仍为 `entry_type/content`，`submit_observation.ruled_out_paths[*].item` 仍必填。旧 `item/reason/detail` 仅作兼容，不再把三字段拼成长字符串代替结构化参数。
@@ -28,7 +30,7 @@
 - **证据与 PivotEdge**：IP/路由/隧道/Cookie/当前代 Flag 证据为 `current_gen`；源码静态凭据可按 `cross_gen_static` 保存，但当前代使用必须重新认证。`observed_gen/validity_scope/verified_gen` 是内部元数据，不是新增公共参数。公共 `update_blackboard(entry_type="pivot_edge")` 仍必填 `content`，可传 `evidence_refs/from_role/to_role/service/cred_id/oracle/priority`；`pivot_edge` 只登记横向关系，状态服从真实黑板校验，调用本身不生成 verified Capability 或 verified PivotEdge；未注册、跨作用域或过期证据不得提升 verified。
 - **FlagSlot**：公开 `submit_flag` 仍只收 `answer`。遇 `flag_slot_already_accepted` 立即停止该来源槽位后续提交；新代随机值不代表新槽位，禁止用“实测提交”探测已接受槽位。内部候选来源注册表不是公共工具。
 - **脚本 DAG**：文件头可写 `# @stage/@role/@requires/@produces/@last_verified_gen`；阶段序为 recon/foothold/loot/pivot/privesc/flag/custom。`requires` 可引用脚本名或其他脚本 `produces` token。每代先重绑角色地址，再执行必要恢复阶段；已接受 Flag 阶段不重复利用，不生成含旧代地址的 genN 脚本。注释只是恢复元数据，缺失/环依赖的 `dag_valid=false` 不得宣称可重放，也不自动执行全部历史脚本。
-- **调度反锚定**：切片让渡不必然关闭容器；`pro_novelty_gate_blocked` 表示同状态同方向重复接管被拦截，应换方向或提出新可证伪探针。重复探测、轴锁定和 State-Growth 只用于选择新证据路径；不得直接调用内部 Controller、HotInstanceLease 或 Broker API。
+- **调度反锚定**：切片让渡不必然关闭容器；`escalate_pro_takeover=true` 与兼容 `pro_takeover` 模式映射为纯 Flash 同上下文 Hot Boost：在当前消息尾部追加短破局指令，以 `high` 档执行 1–3 步，不重建冷前缀、切换 Pro 模型或开启独立冷会话；额度/冷却/是否启用以运行时配置为准。仅多轮零进展、verified 阻塞点或明确高难利用时申请，禁无新证据反复触发；重复探测、轴锁定和 State-Growth 只用于选新证据路径，不得直接调用内部 Controller、HotInstanceLease 或 Broker API。
 - **爆破先定 oracle**：启动前明确可证伪 oracle、尝试上限 ≤2000、超时与终止条件；同一面连续 2 次失败即 `rule_out` 换路或 supervisor/`pro_takeover`，禁止加码硬试。
 - **OOB 口径**：容器无 openjdk/JRE、ysoserial、本地 DNS collaborator；Java 反序列化仅用 URLDNS 盲验。DNS 只用外部 `<DNSLOG_HOST>` 唯一子域；`callback_listener` 仅 HTTP/TCP，禁止空等本地 DNS。
 - **配置与逻辑优先**：新节点先核服务身份、默认配置、公开存储/备份、接口鉴权和已有凭据复用；小规模精准验证优先于盲猜，无新证据立即换路。
