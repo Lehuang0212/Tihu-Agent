@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import contextvars
 import hashlib
 import json
 import re
 import secrets
+import shlex
 import time
 from pathlib import Path
 from typing import Any, Literal
@@ -49,15 +51,723 @@ _WORKER_SNIPPET_EXCLUDED_TOOLS: frozenset[str] = frozenset(
     ("submit_observation", "query_ledger", "search_docs", "read_context", "update_blackboard", "submit_flag")
 )
 
-_SHARED_TUNNEL_MUTATION_RE = re.compile(
-    r"(?i)(?:"
-    r"\bssh\b[^\n;|&]*\s-(?:[A-Za-z]*[DLRw])\b"
-    r"|\b(?:chisel|frpc|frps|gost|ligolo|sshuttle|socat)\b"
-    r"|\b(?:ip\s+route|route\s+(?:add|del|change)|iptables|nft\s+add)\b"
-    r"|proxychains(?:4)?\.conf\b"
-    r"|\b(?:pkill|killall)\b[^\n;|&]*\b(?:ssh|chisel|gost|frpc|ligolo|socat)\b"
-    r")"
+_TUNNEL_DAEMON_BINS: frozenset[str] = frozenset(
+    {
+        "chisel",
+        "frpc",
+        "frps",
+        "gost",
+        "ligolo",
+        "ligolo-ng",
+        "sshuttle",
+        "socat",
+        "ngrok",
+        "cloudflared",
+        "bore",
+        "rathole",
+        "wstunnel",
+        "iox",
+        "ew",
+        "ssf",
+    }
 )
+
+_SHELL_WRAPPER_BINS: frozenset[str] = frozenset(
+    {"sudo", "env", "nohup", "nice", "setsid", "command", "exec", "stdbuf", "timeout", "time", "strace"}
+)
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_SSH_FORWARD_OPT_KEYWORDS: tuple[str, ...] = (
+    "dynamicforward",
+    "localforward",
+    "remoteforward",
+    "tunnel",
+    "tunneldevice",
+)
+_SSH_OPT_TAKES_ARG: frozenset[str] = frozenset("bcDEeFIiJLlmOopQRSWw")
+_IP_MUTATE_SUBCMDS: frozenset[str] = frozenset(
+    {"add", "del", "delete", "replace", "change", "chg", "flush", "append", "prepend", "set", "up", "down"}
+)
+_IP_READONLY_SUBCMDS: frozenset[str] = frozenset({"show", "list", "ls", "get", "help"})
+_IPTABLES_MUTATE_FLAGS: frozenset[str] = frozenset(
+    {
+        "-A",
+        "--append",
+        "-I",
+        "--insert",
+        "-D",
+        "--delete",
+        "-R",
+        "--replace",
+        "-F",
+        "--flush",
+        "-X",
+        "--delete-chain",
+        "-N",
+        "--new-chain",
+        "-P",
+        "--policy",
+        "-Z",
+        "--zero",
+        "-E",
+        "--rename-chain",
+    }
+)
+_NFT_MUTATE_SUBCMDS: frozenset[str] = frozenset(
+    {"add", "insert", "replace", "delete", "destroy", "flush", "create", "reset", "rename"}
+)
+_PROXYCHAINS_CONF_RE = re.compile(r"(?i)proxychains(?:4)?\.conf\b")
+_PROXYCHAINS_WRITE_BINS: frozenset[str] = frozenset(
+    {"tee", "cp", "mv", "rm", "truncate", "install", "dd"}
+)
+_TUNNEL_FAIL_CLOSED_HINT_RE = re.compile(
+    r"(?i)\b(?:chisel|frpc|frps|gost|ligolo|sshuttle|socat|ngrok|iptables-restore|ip6tables-restore)\b"
+    r"|proxychains(?:4)?\.conf\b"
+    r"|\bssh\b[^\n]{0,80}-(?:[A-Za-z]*[DLRwW])"
+    r"|\bnft\s+(?:add|insert|replace|delete|destroy|flush|create)\b"
+    r"|\bip\s+(?:r|route|rule|tunnel)\s+(?:add|del|delete|replace|change|flush|append)\b"
+    r"|\biptables\b[^\n]{0,80}(?:-[AIDRFXNPZE]\b|--(?:append|insert|delete|replace|flush|policy)\b)"
+)
+
+
+def _strip_shell_wrappers(tokens: list[str]) -> list[str]:
+    """Skip leading env assignments and wrapper prefixes (sudo/env/nohup/timeout/etc.) to reach the real command."""
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if _ENV_ASSIGN_RE.match(tok):
+            i += 1
+            continue
+        base = Path(tok).name.lower()
+        if base not in _SHELL_WRAPPER_BINS:
+            break
+        i += 1
+        # Consume wrapper options (and duration arg for timeout / -u user for sudo)
+        if base == "timeout":
+            while i < n and tokens[i].startswith("-"):
+                opt = tokens[i]
+                i += 1
+                if opt in ("-k", "-s", "--kill-after", "--signal") and i < n:
+                    i += 1
+            if i < n and not _ENV_ASSIGN_RE.match(tokens[i]):
+                i += 1  # duration
+        elif base == "sudo":
+            while i < n and tokens[i].startswith("-"):
+                opt = tokens[i]
+                i += 1
+                if opt in ("-u", "-g", "-C", "-h", "-p", "-r", "-t") and i < n:
+                    i += 1
+        elif base in ("env", "nice", "stdbuf"):
+            while i < n and (tokens[i].startswith("-") or _ENV_ASSIGN_RE.match(tokens[i])):
+                opt = tokens[i]
+                i += 1
+                if opt in ("-u", "-C", "-n", "-i", "-o", "-e") and i < n and not opt.startswith("--"):
+                    if opt in ("-u", "-C", "-n") or base == "stdbuf":
+                        i += 1
+        else:
+            while i < n and tokens[i].startswith("-"):
+                i += 1
+    return tokens[i:]
+
+
+def _check_ssh_argv(args: list[str]) -> tuple[bool, str]:
+    """Case-sensitive OpenSSH flag inspection: block -D/-L/-R/-w/-W & forward -o, allow -l/-p/-i."""
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = args[i]
+        if tok == "--":
+            break
+        if not tok.startswith("-") or tok == "-":
+            # First non-option token is destination host; everything after is remote command
+            break
+        if tok.startswith("--"):
+            low_opt = tok.lower()
+            if any(kw in low_opt for kw in _SSH_FORWARD_OPT_KEYWORDS):
+                return True, f"ssh_forward_option:{tok}"
+            i += 1
+            continue
+        flags = tok[1:]
+        j = 0
+        consumed_next = False
+        while j < len(flags):
+            ch = flags[j]
+            if ch in ("D", "L", "R", "w", "W"):
+                return True, f"ssh_forward_flag:-{ch}"
+            if ch == "o":
+                val = flags[j + 1 :] if (j + 1) < len(flags) else (args[i + 1] if i + 1 < n else "")
+                if j + 1 >= len(flags) and i + 1 < n:
+                    consumed_next = True
+                low_val = val.strip().lower().replace(" ", "")
+                if any(low_val.startswith(kw) or f"{kw}=" in low_val for kw in _SSH_FORWARD_OPT_KEYWORDS):
+                    return True, f"ssh_forward_o_option:{val[:48]}"
+                break
+            if ch in _SSH_OPT_TAKES_ARG:
+                # Rest of token is its value (e.g. -p2222, -lops), or next token if at end
+                if j + 1 >= len(flags) and i + 1 < n:
+                    consumed_next = True
+                break
+            j += 1
+        i += 2 if consumed_next else 1
+    return False, ""
+
+
+def _check_argv_shared_tunnel_mutation(argv: list[str]) -> tuple[bool, str]:
+    """Deterministic command-level check on normalized argv tokens (shared by bash & python guards)."""
+    if not argv:
+        return False, ""
+    norm = [str(t) for t in argv if str(t) != ""]
+    eff = _strip_shell_wrappers(norm)
+    if not eff:
+        return False, ""
+    cmd_base = Path(eff[0]).name.lower()
+    args = eff[1:]
+
+    # 1. Inline shell invocation: sh/bash/dash/zsh -c <script>
+    if cmd_base in ("sh", "bash", "dash", "zsh"):
+        for idx, tok in enumerate(args):
+            if tok in ("-c", "-lc", "-ec", "-xc") or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]):
+                if idx + 1 < len(args):
+                    return _check_bash_shared_tunnel_mutation(args[idx + 1])
+        return False, ""
+
+    # 2. Inline python invocation: python/python3 -c <code>
+    if cmd_base in ("python", "python3") or re.match(r"^python3\.\d+$", cmd_base):
+        for idx, tok in enumerate(args):
+            if tok == "-c" and idx + 1 < len(args):
+                return _check_python_shared_tunnel_mutation(args[idx + 1])
+        return False, ""
+
+    # 3. OpenSSH forwarding / tunnel flags (case-sensitive: allows -l user, blocks -D/-L/-R/-w/-W)
+    if cmd_base == "ssh":
+        return _check_ssh_argv(args)
+
+    # 4. Dedicated tunnel daemon binaries in command position
+    if cmd_base in _TUNNEL_DAEMON_BINS:
+        return True, f"tunnel_daemon_binary:{cmd_base}"
+
+    # 5. ip route/rule/tunnel mutations (allow read-only show/list/get)
+    if cmd_base == "ip":
+        pos = [a.lower() for a in args if not a.startswith("-")]
+        if len(pos) >= 2 and pos[0] in ("r", "ro", "rou", "rout", "route", "rule", "ru", "tunnel", "tun", "xfrm"):
+            sub = pos[1]
+            if sub in _IP_MUTATE_SUBCMDS:
+                return True, f"ip_route_mutation:{pos[0]}_{sub}"
+            if sub in _IP_READONLY_SUBCMDS:
+                return False, ""
+        return False, ""
+
+    # 6. Legacy `route` command (block add/del/change/flush, allow read-only `route -n`)
+    if cmd_base == "route":
+        pos = [a.lower() for a in args if not a.startswith("-")]
+        if pos and pos[0] in ("add", "del", "delete", "change", "flush"):
+            return True, f"route_mutation:{pos[0]}"
+        return False, ""
+
+    # 7. iptables / ip6tables (block mutations & restore, allow -L / -S / -C)
+    if cmd_base in ("iptables-restore", "ip6tables-restore", "nft-restore"):
+        return True, f"firewall_restore:{cmd_base}"
+    if cmd_base in ("iptables", "ip6tables", "iptables-legacy", "iptables-nft", "ip6tables-legacy", "ip6tables-nft"):
+        for tok in args:
+            if tok in _IPTABLES_MUTATE_FLAGS:
+                return True, f"iptables_mutation:{tok}"
+            if tok.startswith("-") and not tok.startswith("--") and len(tok) > 2:
+                if any(f"-{ch}" in _IPTABLES_MUTATE_FLAGS for ch in tok[1:]):
+                    return True, f"iptables_mutation:{tok}"
+        return False, ""
+
+    # 8. nftables (block add/insert/replace/delete/flush/create/-f, allow list)
+    if cmd_base == "nft":
+        for tok in args:
+            if tok in ("-f", "--file"):
+                return True, f"nft_file_mutation:{tok}"
+        pos = [a.lower() for a in args if not a.startswith("-")]
+        if pos and pos[0] in _NFT_MUTATE_SUBCMDS:
+            return True, f"nft_mutation:{pos[0]}"
+        if pos and pos[0] == "list":
+            return False, ""
+        if any(a.lower() in _NFT_MUTATE_SUBCMDS for a in pos[:3]):
+            return True, f"nft_mutation:{' '.join(pos[:3])}"
+        return False, ""
+
+    # 9. pkill / killall targeting tunnel daemons
+    if cmd_base in ("pkill", "killall"):
+        joined_args = " ".join(args).lower()
+        for tbin in ("ssh", *_TUNNEL_DAEMON_BINS):
+            if re.search(rf"(?<![a-z0-9_]){re.escape(tbin)}(?![a-z0-9_])", joined_args):
+                return True, f"kill_tunnel_daemon:{cmd_base}:{tbin}"
+        return False, ""
+
+    # 10. Modifying proxychains*.conf (allow read-only cat/grep/head/tail/less/ls/stat)
+    has_pc_conf = any(_PROXYCHAINS_CONF_RE.search(a) for a in args)
+    if has_pc_conf:
+        if cmd_base in _PROXYCHAINS_WRITE_BINS:
+            return True, f"proxychains_conf_write:{cmd_base}"
+        if cmd_base in ("sed", "perl"):
+            if any(a == "-i" or a.startswith("-i") or a == "--in-place" for a in args):
+                return True, f"proxychains_conf_inplace_edit:{cmd_base}"
+        if cmd_base in ("vim", "vi", "nano", "ed", "ex"):
+            return True, f"proxychains_conf_editor:{cmd_base}"
+
+    return False, ""
+
+
+def _split_shell_statements(script: str) -> list[str]:
+    """Split shell text into unquoted statements while stripping comments and preserving command substitutions."""
+    stmts: list[str] = []
+    buf: list[str] = []
+    in_sq = False
+    in_dq = False
+    escaped = False
+    i = 0
+    n = len(script)
+    while i < n:
+        ch = script[i]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_sq:
+            buf.append(ch)
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_sq and not in_dq:
+            if ch == "#" and (not buf or buf[-1].isspace()):
+                # Skip shell comment to end of line
+                while i < n and script[i] != "\n":
+                    i += 1
+                continue
+            if ch in (";", "\n"):
+                s = "".join(buf).strip()
+                if s:
+                    stmts.append(s)
+                buf.clear()
+                i += 1
+                continue
+            if ch in ("&", "|"):
+                if i + 1 < n and script[i + 1] == ch:
+                    s = "".join(buf).strip()
+                    if s:
+                        stmts.append(s)
+                    buf.clear()
+                    i += 2
+                    continue
+                if ch == "|" or (ch == "&" and (i == 0 or script[i - 1] not in (">", "<"))):
+                    s = "".join(buf).strip()
+                    if s:
+                        stmts.append(s)
+                    buf.clear()
+                    i += 1
+                    continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        stmts.append(tail)
+    return stmts
+
+
+def _extract_cmd_substitutions(script: str) -> list[str]:
+    """Extract inner texts of $(...) and `...` outside single quotes."""
+    found: list[str] = []
+    in_sq = False
+    escaped = False
+    i = 0
+    n = len(script)
+    while i < n:
+        ch = script[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_sq:
+            escaped = True
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = not in_sq
+            i += 1
+            continue
+        if not in_sq:
+            if ch == "$" and i + 1 < n and script[i + 1] == "(":
+                depth = 1
+                j = i + 2
+                while j < n and depth > 0:
+                    if script[j] == "(" and script[j - 1] != "\\":
+                        depth += 1
+                    elif script[j] == ")" and script[j - 1] != "\\":
+                        depth -= 1
+                    j += 1
+                inner = script[i + 2 : j - 1].strip()
+                if inner:
+                    found.append(inner)
+                i = j
+                continue
+            if ch == "`":
+                j = i + 1
+                while j < n and script[j] != "`":
+                    if script[j] == "\\" and j + 1 < n:
+                        j += 2
+                    else:
+                        j += 1
+                inner = script[i + 1 : j].strip()
+                if inner:
+                    found.append(inner)
+                i = j + 1
+                continue
+        i += 1
+    return found
+
+
+_HEREDOC_PYTHON_RE = re.compile(
+    r"(?ms)^[ \t]*(?:[^\n;|&]*\b)?python3?(?:\.\d+)?\b[^\n]*<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?[ \t]*\n(.*?)\n[ \t]*\1[ \t]*$"
+)
+_REDIR_PROXYCHAINS_RE = re.compile(r"(?i)(?:>>?|>\|)\s*['\"]?[^\s;|&'\"]*proxychains(?:4)?\.conf['\"]?")
+
+
+def _check_bash_shared_tunnel_mutation(command: str, _depth: int = 0) -> tuple[bool, str]:
+    """Lexical statement/argv-level shared-tunnel guard for bash_exec (F-132 + F-139)."""
+    if not command or _depth > 4:
+        return False, ""
+
+    # 1. Check python heredoc bodies via AST parser
+    for hm in _HEREDOC_PYTHON_RE.finditer(command):
+        blocked, why = _check_python_shared_tunnel_mutation(hm.group(2))
+        if blocked:
+            return True, f"heredoc_python:{why}"
+
+    # 2. Recursively inspect $(...) and `...` substitutions
+    for sub in _extract_cmd_substitutions(command):
+        blocked, why = _check_bash_shared_tunnel_mutation(sub, _depth=_depth + 1)
+        if blocked:
+            return True, f"cmd_subst:{why}"
+
+    # 3. Inspect every top-level unquoted statement
+    for stmt in _split_shell_statements(command):
+        if _REDIR_PROXYCHAINS_RE.search(stmt):
+            return True, "proxychains_conf_redirect"
+        try:
+            tokens = shlex.split(stmt, posix=True)
+        except ValueError:
+            # Unbalanced quotes: strip quotes/escapes and fail-closed if tunnel hints appear
+            norm_stmt = stmt.replace("\\", "").replace('"', "").replace("'", "")
+            if _TUNNEL_FAIL_CLOSED_HINT_RE.search(norm_stmt):
+                return True, "malformed_shell_tunnel_hint"
+            tokens = norm_stmt.split()
+        # Strip bare shell redirection tokens (> file, 2>&1) from argv before checking command
+        clean_tokens: list[str] = []
+        skip_next = False
+        for tok in tokens:
+            if skip_next:
+                skip_next = False
+                continue
+            if tok in (">", ">>", "<", "1>", "2>", "&>", "1>>", "2>>"):
+                skip_next = True
+                continue
+            if re.match(r"^(?:\d?>{1,2}|&>)", tok):
+                if _PROXYCHAINS_CONF_RE.search(tok):
+                    return True, "proxychains_conf_redirect"
+                continue
+            clean_tokens.append(tok)
+        blocked, why = _check_argv_shared_tunnel_mutation(clean_tokens)
+        if blocked:
+            return True, why
+
+    return False, ""
+
+
+def _fold_py_str(node: ast.AST, str_env: dict[str, str]) -> str | None:
+    """Fold constant Python string expressions (literals, +, join, f-strings, simple Name lookups)."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name) and node.id in str_env:
+        return str_env[node.id]
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _fold_py_str(node.left, str_env)
+        right = _fold_py_str(node.right, str_env)
+        if left is not None and right is not None:
+            return left + right
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for val in node.values:
+            if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                parts.append(val.value)
+            elif isinstance(val, ast.FormattedValue):
+                s = _fold_py_str(val.value, str_env)
+                if s is None:
+                    return None
+                parts.append(s)
+            else:
+                return None
+        return "".join(parts)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+        attr = node.func.attr
+        if attr == "join" and len(node.args) == 1:
+            sep = _fold_py_str(node.func.value, str_env)
+            seq = _fold_py_str_list(node.args[0], str_env, {})
+            if sep is not None and seq is not None:
+                return sep.join(seq)
+        if attr in ("strip", "lstrip", "rstrip", "lower", "upper") and not node.args:
+            base = _fold_py_str(node.func.value, str_env)
+            if base is not None:
+                return str(getattr(base, attr)())
+    return None
+
+
+def _fold_py_str_list(
+    node: ast.AST,
+    str_env: dict[str, str],
+    list_env: dict[str, list[str]],
+) -> list[str] | None:
+    """Fold constant Python list/tuple of strings (including + concatenation and Name lookups)."""
+    if isinstance(node, ast.Name) and node.id in list_env:
+        return list(list_env[node.id])
+    if isinstance(node, (ast.List, ast.Tuple)):
+        out: list[str] = []
+        for el in node.elts:
+            s = _fold_py_str(el, str_env)
+            if s is None:
+                return None
+            out.append(s)
+        return out
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _fold_py_str_list(node.left, str_env, list_env)
+        right = _fold_py_str_list(node.right, str_env, list_env)
+        if left is not None and right is not None:
+            return left + right
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "split"
+        and not node.args
+    ):
+        base = _fold_py_str(node.func.value, str_env)
+        if base is not None:
+            return base.split()
+    return None
+
+
+def _py_call_name(func: ast.AST) -> str:
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        parent = _py_call_name(func.value)
+        return f"{parent}.{func.attr}" if parent else func.attr
+    return ""
+
+
+_PY_SUBPROCESS_FUNCS: frozenset[str] = frozenset(
+    {
+        "subprocess.run",
+        "subprocess.Popen",
+        "subprocess.call",
+        "subprocess.check_call",
+        "subprocess.check_output",
+        "subprocess.getoutput",
+        "subprocess.getstatusoutput",
+        "run",
+        "Popen",
+        "call",
+        "check_call",
+        "check_output",
+    }
+)
+_PY_OS_SHELL_FUNCS: frozenset[str] = frozenset({"os.system", "os.popen", "system", "popen"})
+_PY_OS_EXEC_LIST_FUNCS: frozenset[str] = frozenset(
+    {"os.execv", "os.execve", "os.execvp", "os.execvpe", "execv", "execve", "execvp", "execvpe"}
+)
+_PY_OS_EXEC_VARARGS_FUNCS: frozenset[str] = frozenset(
+    {"os.execl", "os.execle", "os.execlp", "os.execlpe", "execl", "execle", "execlp", "execlpe"}
+)
+_PY_ASYNCIO_EXEC_FUNCS: frozenset[str] = frozenset(
+    {"asyncio.create_subprocess_exec", "create_subprocess_exec"}
+)
+_PY_ASYNCIO_SHELL_FUNCS: frozenset[str] = frozenset(
+    {"asyncio.create_subprocess_shell", "create_subprocess_shell"}
+)
+_PY_DYNAMIC_TUNNEL_SIGNAL_RE = re.compile(
+    r"(?i)\b(?:ssh|chisel|frpc|frps|gost|ligolo|sshuttle|socat|ngrok|iptables|ip6tables|nft|proxychains)\b"
+)
+
+
+def _check_python_shared_tunnel_mutation(code: str) -> tuple[bool, str]:
+    """AST-based parameter-level shared-tunnel guard for python_exec (F-132 + F-139)."""
+    if not code or not code.strip():
+        return False, ""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        if _TUNNEL_FAIL_CLOSED_HINT_RE.search(code):
+            return True, "python_syntax_error_tunnel_hint"
+        return False, ""
+
+    # Pass 1: Collect import aliases & constant-fold string/list assignments (2 passes for chained refs)
+    alias_map: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for al in node.names:
+                alias_map[al.asname or al.name] = al.name
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            for al in node.names:
+                alias_map[al.asname or al.name] = f"{node.module}.{al.name}"
+
+    def _resolve_call_name(func: ast.AST) -> str:
+        raw = _py_call_name(func)
+        if not raw:
+            return ""
+        head, sep, tail = raw.partition(".")
+        if head in alias_map:
+            return f"{alias_map[head]}{sep}{tail}" if sep else alias_map[head]
+        return raw
+
+    str_env: dict[str, str] = {}
+    list_env: dict[str, list[str]] = {}
+    all_folded_strings: list[str] = []
+
+    for _pass in range(2):
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                var_name = node.targets[0].id
+                s_val = _fold_py_str(node.value, str_env)
+                if s_val is not None:
+                    str_env[var_name] = s_val
+                    all_folded_strings.append(s_val)
+                else:
+                    l_val = _fold_py_str_list(node.value, str_env, list_env)
+                    if l_val is not None:
+                        list_env[var_name] = l_val
+                        all_folded_strings.extend(l_val)
+            elif _pass == 0 and isinstance(node, ast.Constant) and isinstance(node.value, str):
+                all_folded_strings.append(node.value)
+
+    folded_blob = " ".join(all_folded_strings)
+
+    # Pass 2: Inspect all Call nodes for subprocess/os/asyncio/file-write mutations
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        cname = _resolve_call_name(node.func)
+
+        # File writes to proxychains*.conf
+        if cname == "open" or cname.endswith(".open"):
+            if node.args:
+                p_str = _fold_py_str(node.args[0], str_env)
+                mode_arg = node.args[1] if len(node.args) >= 2 else next(
+                    (kw.value for kw in node.keywords if kw.arg == "mode"), None
+                )
+                mode_s = _fold_py_str(mode_arg, str_env) if mode_arg is not None else "r"
+                if p_str and _PROXYCHAINS_CONF_RE.search(p_str) and mode_s and any(ch in mode_s for ch in ("w", "a", "x", "+")):
+                    return True, "python_proxychains_conf_write"
+        if isinstance(node.func, ast.Attribute) and node.func.attr in ("write_text", "write_bytes"):
+            # Path("/etc/proxychains.conf").write_text(...)
+            target_obj = node.func.value
+            p_cand = _fold_py_str(target_obj, str_env)
+            if p_cand is None and isinstance(target_obj, ast.Call) and target_obj.args:
+                p_cand = _fold_py_str(target_obj.args[0], str_env)
+            if p_cand and _PROXYCHAINS_CONF_RE.search(p_cand):
+                return True, "python_path_proxychains_write"
+        if cname in ("shutil.copy", "shutil.copy2", "shutil.copyfile", "shutil.move") and len(node.args) >= 2:
+            dst_s = _fold_py_str(node.args[1], str_env)
+            if dst_s and _PROXYCHAINS_CONF_RE.search(dst_s):
+                return True, f"python_shutil_proxychains_write:{cname}"
+
+        # subprocess.*
+        if cname in _PY_SUBPROCESS_FUNCS:
+            cmd_node = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "args"), None)
+            if cmd_node is None:
+                continue
+            s_cmd = _fold_py_str(cmd_node, str_env)
+            if s_cmd is not None:
+                blocked, why = _check_bash_shared_tunnel_mutation(s_cmd)
+                if blocked:
+                    return True, f"python_{cname}:{why}"
+                continue
+            l_cmd = _fold_py_str_list(cmd_node, str_env, list_env)
+            if l_cmd is not None:
+                blocked, why = _check_argv_shared_tunnel_mutation(l_cmd)
+                if blocked:
+                    return True, f"python_{cname}:{why}"
+                continue
+            # Unresolvable dynamic subprocess call -> fail-closed if tunnel hints exist in code
+            if _PY_DYNAMIC_TUNNEL_SIGNAL_RE.search(folded_blob) or _PY_DYNAMIC_TUNNEL_SIGNAL_RE.search(code):
+                return True, f"python_dynamic_subprocess_fail_closed:{cname}"
+
+        # os.system / os.popen / asyncio.create_subprocess_shell
+        if cname in _PY_OS_SHELL_FUNCS or cname in _PY_ASYNCIO_SHELL_FUNCS:
+            if not node.args:
+                continue
+            s_cmd = _fold_py_str(node.args[0], str_env)
+            if s_cmd is not None:
+                blocked, why = _check_bash_shared_tunnel_mutation(s_cmd)
+                if blocked:
+                    return True, f"python_{cname}:{why}"
+                continue
+            if _PY_DYNAMIC_TUNNEL_SIGNAL_RE.search(folded_blob) or _PY_DYNAMIC_TUNNEL_SIGNAL_RE.search(code):
+                return True, f"python_dynamic_shell_fail_closed:{cname}"
+
+        # os.execv* (file, argv_list)
+        if cname in _PY_OS_EXEC_LIST_FUNCS:
+            bin_s = _fold_py_str(node.args[0], str_env) if len(node.args) >= 1 else None
+            argv_l = _fold_py_str_list(node.args[1], str_env, list_env) if len(node.args) >= 2 else None
+            if argv_l is not None:
+                eff_argv = [bin_s, *argv_l[1:]] if (bin_s and argv_l) else (argv_l or ([bin_s] if bin_s else []))
+                blocked, why = _check_argv_shared_tunnel_mutation(eff_argv)
+                if blocked:
+                    return True, f"python_{cname}:{why}"
+                continue
+            if _PY_DYNAMIC_TUNNEL_SIGNAL_RE.search(folded_blob) or _PY_DYNAMIC_TUNNEL_SIGNAL_RE.search(code):
+                return True, f"python_dynamic_exec_fail_closed:{cname}"
+
+        # os.execl* / asyncio.create_subprocess_exec(prog, arg1, arg2, ...)
+        if cname in _PY_OS_EXEC_VARARGS_FUNCS or cname in _PY_ASYNCIO_EXEC_FUNCS:
+            folded_args: list[str] = []
+            all_resolved = True
+            for a in node.args:
+                s = _fold_py_str(a, str_env)
+                if s is None:
+                    all_resolved = False
+                    break
+                folded_args.append(s)
+            if all_resolved and folded_args:
+                if cname in _PY_OS_EXEC_VARARGS_FUNCS and len(folded_args) >= 2:
+                    # execl(path, arg0, arg1, ...) -> replace arg0 with path
+                    eff_argv = [folded_args[0], *folded_args[2:]]
+                else:
+                    eff_argv = folded_args
+                blocked, why = _check_argv_shared_tunnel_mutation(eff_argv)
+                if blocked:
+                    return True, f"python_{cname}:{why}"
+                continue
+            if _PY_DYNAMIC_TUNNEL_SIGNAL_RE.search(folded_blob) or _PY_DYNAMIC_TUNNEL_SIGNAL_RE.search(code):
+                return True, f"python_dynamic_exec_fail_closed:{cname}"
+
+        # eval / exec with tunnel signals -> fail-closed
+        if cname in ("eval", "exec"):
+            if _PY_DYNAMIC_TUNNEL_SIGNAL_RE.search(folded_blob) or _PY_DYNAMIC_TUNNEL_SIGNAL_RE.search(code):
+                return True, f"python_dynamic_{cname}_fail_closed"
+
+    return False, ""
+
+
+def _check_shared_tunnel_mutation(tool_name: str, tool_args: dict[str, Any]) -> tuple[bool, str]:
+    """Unified dispatcher for Campaign branch shared-tunnel mutation guard (F-132 + F-139)."""
+    if tool_name == "bash_exec":
+        return _check_bash_shared_tunnel_mutation(str(tool_args.get("command") or ""))
+    if tool_name == "python_exec":
+        return _check_python_shared_tunnel_mutation(str(tool_args.get("code") or ""))
+    return False, ""
 
 
 def _compute_multi_flag_multiplier(
@@ -1458,13 +2168,13 @@ class IntentWorker:
                             )
                         exec_kwargs = dict(tc_item.arguments)
                         if restrict_shared_tunnel_mutation and tc_item.name in ("bash_exec", "python_exec"):
-                            cmd_blob = str(exec_kwargs.get("command") or exec_kwargs.get("code") or "")
-                            if cmd_blob and _SHARED_TUNNEL_MUTATION_RE.search(cmd_blob):
+                            blocked_tm, blocked_reason = _check_shared_tunnel_mutation(tc_item.name, exec_kwargs)
+                            if blocked_tm:
                                 return ToolResult(
                                     ok=False,
                                     summary=(
-                                        "[BLOCKED: Campaign 并行分支禁止修改共享隧道/全局路由/代理配置，"
-                                        "请仅执行局部只读探索并将凭据或跳板线索交回主循环统一调度]"
+                                        f"[BLOCKED: Campaign 并行分支禁止修改共享隧道/全局路由/代理配置"
+                                        f"（{blocked_reason}），请仅执行局部只读探索并将凭据或跳板线索交回主循环统一调度]"
                                     ),
                                     error="campaign_shared_tunnel_mutation_blocked",
                                 )

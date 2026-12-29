@@ -114,8 +114,13 @@ _SELF_REF_PLACEHOLDER_VALUES: frozenset[str] = frozenset(
 )
 
 
+_EMBEDDED_SELF_REF_RE = re.compile(
+    r"(?i)(?:cred://|\[redacted|<redacted|\$\{?tihu_cred_[a-z0-9_]+\}?|\btihu_cred_[a-z0-9_]+\b)"
+)
+
+
 def is_self_ref_or_placeholder(value: str | None) -> bool:
-    """Return True iff `value` is empty, a cred:// self-ref, a redaction marker, or a placeholder."""
+    """Return True iff `value` is empty, a cred:// self-ref, a redaction marker, embedded wrapper, or placeholder."""
     if value is None:
         return True
     raw = str(value).strip().strip("'\"`")
@@ -123,6 +128,8 @@ def is_self_ref_or_placeholder(value: str | None) -> bool:
         return True
     low = raw.lower()
     if low.startswith(("cred://", "[redacted", "<redacted", "tihu_cred_")):
+        return True
+    if _EMBEDDED_SELF_REF_RE.search(raw):
         return True
     if low in _SELF_REF_PLACEHOLDER_VALUES:
         return True
@@ -164,6 +171,32 @@ def _scrub_secret_in_credential_context(
     # 2. CLI password flags: -p secret / -p=secret / --password secret / --password=secret / -p'secret'
     out = re.sub(
         rf"(?i)((?:^|[\s;|&])(?:--password(?:=|\s+)|-p(?:\s+|=))['\"]?){esc_s}(?=['\"\s,;\)\]\}}\r\n]|$)",
+        lambda m: f"{m.group(1)}{replacement}",
+        out,
+    )
+    # 2b. F-135: Attached -p<secret> in explicit auth CLI / non-numeric flag context (e.g. mysql -u root -puser, -p'user')
+    if not secret.startswith("-") and not secret.isdigit():
+        out = re.sub(
+            rf"(?i)((?:^|[\s;|&])(?:/[^\s;|&]*/)?(?:mysql|mariadb|sshpass|ssh|scp|sftp|ftp|psql|redis-cli|"
+            rf"smbclient|rpcclient|ldapsearch|evil-winrm|impacket[^\s;|&]*)\b[^\r\n;|&]{{0,120}}?\s+-p['\"]?)"
+            rf"{esc_s}(?=['\"\s,;\)\]\}}\r\n]|$)",
+            lambda m: f"{m.group(1)}{replacement}",
+            out,
+        )
+        out = re.sub(
+            rf"((?:^|[\s;|&])-p['\"]?){esc_s}(?=['\"\s,;\)\]\}}\r\n]|$)",
+            lambda m: f"{m.group(1)}{replacement}",
+            out,
+        )
+    # 2c. F-135: user=<secret> ONLY in explicit auth/login/password context (keeps username=user / mysql.user intact)
+    out = re.sub(
+        rf"(?i)(\b(?:login|auth|signin|credential|password|passwd)\b[^\r\n;]{{0,48}}?\buser\s*[:=]\s*['\"]?)"
+        rf"{esc_s}(?=['\"\s,&;\)\]\}}\r\n]|$)",
+        lambda m: f"{m.group(1)}{replacement}",
+        out,
+    )
+    out = re.sub(
+        rf"(?i)(\buser\s*[:=]\s*['\"]?){esc_s}(?=['\"]?(?:\s*[&;,]\s*(?:pass|passwd|password|pwd|token|secret)\b))",
         lambda m: f"{m.group(1)}{replacement}",
         out,
     )
@@ -617,27 +650,22 @@ class InternalTypedBroker:
         clean_ev = str(source_evidence or evidence_ref or "").strip()
         clean_scope_type = "current_gen" if validity_scope == "current_gen" else "cross_gen_static"
 
-        # WP-A1 fail-closed anti-self-poisoning gate: reject self-refs, redaction markers, or placeholders
+        # WP-A1 / F-134 fail-closed anti-self-poisoning gate: reject self-refs, redaction markers, or placeholders
         raw_secret = "" if secret_value is None else str(secret_value).strip()
-        if is_self_ref_or_placeholder(raw_secret):
+        bad_secret = is_self_ref_or_placeholder(raw_secret)
+        bad_user = bool(clean_user) and is_self_ref_or_placeholder(clean_user)
+        if bad_secret or bad_user:
+            if bad_user and bad_secret:
+                rej_reason = "invalid_or_self_ref_username_and_secret"
+            elif bad_user:
+                rej_reason = "invalid_or_self_ref_username"
+            else:
+                rej_reason = "invalid_or_self_ref_secret"
             self._emit_event(
                 "cred_register_rejected_self_ref",
                 cid,
                 {
-                    "reason": "invalid_or_self_ref_secret",
-                    "kind": clean_kind,
-                    "service": clean_svc,
-                    "host_role": str(host_role or "entry").strip(),
-                    "evidence_ref": clean_ev[:120],
-                },
-            )
-            return ""
-        if clean_user and is_self_ref_or_placeholder(clean_user):
-            self._emit_event(
-                "cred_register_rejected_self_ref",
-                cid,
-                {
-                    "reason": "invalid_or_self_ref_username",
+                    "reason": rej_reason,
                     "kind": clean_kind,
                     "service": clean_svc,
                     "host_role": str(host_role or "entry").strip(),
@@ -657,8 +685,30 @@ class InternalTypedBroker:
         if raw_ref.startswith("cred://"):
             cred_ref = raw_ref
             cred_id = raw_ref[len("cred://"):].strip()
+            # F-133: NEVER overwrite an existing vault entry unless challenge_id AND secret match identically!
+            existing_entry = self._cred_vault.get(cred_ref)
+            if existing_entry is not None:
+                if (
+                    str(existing_entry.get("challenge_id") or "") != cid
+                    or str(existing_entry.get("secret") or "") != raw_secret
+                ):
+                    self._emit_event(
+                        "cred_register_rejected_ref_conflict",
+                        cid,
+                        {
+                            "reason": "existing_secret_ref_mismatch",
+                            "cred_ref": cred_ref[:64],
+                            "service": clean_svc,
+                            "host_role": str(host_role or "entry").strip(),
+                        },
+                    )
+                    return ""
+                # Idempotent exact match: preserve existing entry
+                return cred_ref
         else:
-            digest_src = f"{cid}|{clean_kind}|{clean_user}|{raw_secret}|{clean_svc}"
+            # F-140: Content-normalized primary key excludes service/branch name so identical
+            # (challenge_id, kind, principal, secret) across parallel branches dedups to 1 cred_ref.
+            digest_src = f"{cid}|{clean_kind}|{clean_user}|{raw_secret}"
             cred_id = f"cred_{hashlib.sha256(digest_src.encode('utf-8')).hexdigest()[:10]}"
             cred_ref = f"cred://{cred_id}"
 
@@ -833,7 +883,7 @@ class InternalTypedBroker:
             if not cid_filter or str(entry.get("challenge_id") or "") == cid_filter
         ]
 
-        # 2. Precompute and redact Base64 encodings of user:secret and secret (F-04)
+        # 2. Precompute and redact Base64 + URL-safe Base64 encodings of user:secret and secret (F-04 / F-135)
         b64_replacements: list[tuple[str, str]] = []
         seen_b64: set[str] = set()
         for cred_ref, entry in matching_items:
@@ -843,17 +893,21 @@ class InternalTypedBroker:
             user = str(entry.get("username") or "")
             cred_id = str(entry.get("cred_id") or cred_ref.removeprefix("cred://"))
             candidates: list[str] = []
-            pair_b64 = base64.b64encode(f"{user}:{secret}".encode("utf-8")).decode("ascii")
-            candidates.append(pair_b64)
-            pair_b64_unpadded = pair_b64.rstrip("=")
-            if len(pair_b64_unpadded) >= 4:
-                candidates.append(pair_b64_unpadded)
+            pair_bytes = f"{user}:{secret}".encode("utf-8")
+            for enc_fn in (base64.b64encode, base64.urlsafe_b64encode):
+                pair_b64 = enc_fn(pair_bytes).decode("ascii")
+                candidates.append(pair_b64)
+                pair_b64_unpadded = pair_b64.rstrip("=")
+                if len(pair_b64_unpadded) >= 4:
+                    candidates.append(pair_b64_unpadded)
             if len(secret) >= 4:
-                sec_b64 = base64.b64encode(secret.encode("utf-8")).decode("ascii")
-                candidates.append(sec_b64)
-                sec_b64_unpadded = sec_b64.rstrip("=")
-                if len(sec_b64_unpadded) >= 4:
-                    candidates.append(sec_b64_unpadded)
+                sec_bytes = secret.encode("utf-8")
+                for enc_fn in (base64.b64encode, base64.urlsafe_b64encode):
+                    sec_b64 = enc_fn(sec_bytes).decode("ascii")
+                    candidates.append(sec_b64)
+                    sec_b64_unpadded = sec_b64.rstrip("=")
+                    if len(sec_b64_unpadded) >= 4:
+                        candidates.append(sec_b64_unpadded)
             for tok in candidates:
                 if len(tok) >= 4 and tok not in seen_b64:
                     seen_b64.add(tok)
@@ -862,7 +916,11 @@ class InternalTypedBroker:
         b64_replacements.sort(key=lambda kv: len(kv[0]), reverse=True)
         for tok, cred_id in b64_replacements:
             if tok in out:
-                out = out.replace(tok, f"[REDACTED_CRED_B64:{cred_id}]")
+                out = re.sub(
+                    rf"(?<![A-Za-z0-9+/_-]){re.escape(tok)}(?![A-Za-z0-9+/=_-])",
+                    f"[REDACTED_CRED_B64:{cred_id}]",
+                    out,
+                )
 
         # 3. Redact plaintext secrets longest-first:
         #    - Strong/high-entropy secrets: boundary-aware replacement

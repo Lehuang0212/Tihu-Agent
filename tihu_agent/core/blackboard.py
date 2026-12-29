@@ -107,8 +107,13 @@ _BB_SELF_REF_PLACEHOLDERS: frozenset[str] = frozenset(
 )
 
 
+_BB_EMBEDDED_SELF_REF_RE = re.compile(
+    r"(?i)(?:cred://|\[redacted|<redacted|\$\{?tihu_cred_[a-z0-9_]+\}?|\btihu_cred_[a-z0-9_]+\b)"
+)
+
+
 def _is_self_ref_or_placeholder(val: str | None) -> bool:
-    """Return True if value is empty, cred:// self-ref, [REDACTED marker, or placeholder."""
+    """Return True if value is empty, cred:// self-ref, [REDACTED marker, embedded wrapper, or placeholder."""
     if val is None:
         return True
     raw = str(val).strip().strip("'\"`")
@@ -116,6 +121,8 @@ def _is_self_ref_or_placeholder(val: str | None) -> bool:
         return True
     low = raw.lower()
     if low.startswith(("cred://", "[redacted", "<redacted", "tihu_cred_")):
+        return True
+    if _BB_EMBEDDED_SELF_REF_RE.search(raw):
         return True
     if low in _BB_SELF_REF_PLACEHOLDERS:
         return True
@@ -1211,6 +1218,24 @@ class Blackboard(BaseModel):
         discovered_services: list[str] = []
         new_cred_ids: list[tuple[str, bool, str]] = []  # (cred_id, is_priority_or_source, default_svc)
 
+        def _emit_ingest_reject(reason: str, *, rule: str, kind: str = "", service: str = "") -> None:
+            if broker is not None and hasattr(broker, "_emit_event") and callable(getattr(broker, "_emit_event")):
+                try:
+                    broker._emit_event(
+                        "cred_ingest_rejected_self_ref",
+                        self.challenge_id,
+                        {
+                            "reason": reason,
+                            "rule": rule,
+                            "tool": str(tool_name or "")[:48],
+                            "kind": str(kind or "")[:32],
+                            "service": str(service or "")[:32],
+                            "evidence_ref": ev_ref[:120],
+                        },
+                    )
+                except Exception:
+                    pass
+
         def _register_extracted_cred(
             *,
             principal: str,
@@ -1223,9 +1248,15 @@ class Blackboard(BaseModel):
             nonlocal creds_added
             sec = str(secret_value or "").strip()
             if len(sec) < 2 or _is_self_ref_or_placeholder(sec):
+                _emit_ingest_reject(
+                    "invalid_or_self_ref_secret", rule="extract_secret_prefilter", kind=kind, service=service
+                )
                 return
             clean_user = str(principal or "").strip()[:120]
             if clean_user and _is_self_ref_or_placeholder(clean_user):
+                _emit_ingest_reject(
+                    "invalid_or_self_ref_username", rule="extract_user_prefilter", kind=kind, service=service
+                )
                 return
             clean_kind = str(kind or "password").strip().lower()[:48]
             prev_cred_keys = set(self.credentials.keys())
@@ -1449,8 +1480,10 @@ class Blackboard(BaseModel):
             key_up = key_name.upper()
             key_low = key_name.lower()
             if key_up.startswith("TIHU_CRED_"):
+                _emit_ingest_reject("tihu_cred_env_key_skipped", rule="env_tihu_cred_prefix", kind="env")
                 continue
             if _is_self_ref_or_placeholder(val):
+                _emit_ingest_reject("invalid_or_self_ref_secret", rule="env_value_prefilter", kind="env")
                 continue
             if "api_key" in key_low:
                 kind = "api_key"

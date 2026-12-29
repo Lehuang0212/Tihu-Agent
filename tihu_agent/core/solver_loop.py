@@ -2384,8 +2384,25 @@ class SolverLoop:
                 return f"sql:{tbl_m.group(1)}"[:120]
         return str(tc_name or "")[:120]
 
-    def _read_full_log_for_tsg(self, full_log_path: str | None) -> str:
-        """Read bounded full tool log (up to tsg_ingest_max_log_bytes) iff inside allowed workspace/logs dirs (WP-A2)."""
+    @staticmethod
+    def _sanitize_scope_cid_dir(challenge_id: str) -> str:
+        raw = str(challenge_id or "").strip()
+        if not raw:
+            return ""
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("._-")
+        if not safe or safe in (".", ".."):
+            return f"challenge_{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:8]}"
+        if safe != raw and len(safe) > 64:
+            return f"{safe[:48]}_{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:8]}"
+        return safe[:64]
+
+    def _read_full_log_for_tsg(
+        self,
+        full_log_path: str | None,
+        *,
+        challenge_id: str | None = None,
+    ) -> str:
+        """Read bounded full tool log (up to tsg_ingest_max_log_bytes) strictly within current challenge scope (WP-A2 / F-136)."""
         raw_p = str(full_log_path or "").strip()
         if not raw_p:
             return ""
@@ -2393,22 +2410,47 @@ class SolverLoop:
             resolved = Path(raw_p).resolve()
             if not resolved.is_file():
                 return ""
-            allowed_roots: list[Path] = []
-            for attr in ("logs_dir", "workspace_dir"):
-                r = getattr(self.settings, attr, None)
-                if r:
-                    try:
-                        allowed_roots.append(Path(r).resolve())
-                    except OSError:
-                        pass
+            active_ctx = _ACTIVE_SOLVER_CTX.get() or getattr(self, "_ctx", None)
+            eff_cid = str(
+                challenge_id
+                or (getattr(active_ctx, "challenge_id", "") if active_ctx is not None else "")
+                or ""
+            ).strip()
+            safe_cid = self._sanitize_scope_cid_dir(eff_cid) if eff_cid else ""
+            cid_variants = {v for v in (eff_cid, safe_cid) if v and "/" not in v and "\\" not in v and ".." not in v}
+
+            logs_root_raw = getattr(self.settings, "logs_dir", None)
+            ws_root_raw = getattr(self.settings, "workspace_dir", None)
+            logs_root = Path(logs_root_raw).resolve() if logs_root_raw else None
+            ws_root = Path(ws_root_raw).resolve() if ws_root_raw else None
+
+            allowed_dirs: list[Path] = []
+            for cv in cid_variants:
+                if logs_root is not None:
+                    allowed_dirs.append((logs_root / cv).resolve())
+                    allowed_dirs.append((logs_root / "context_archives" / cv).resolve())
+                if ws_root is not None:
+                    allowed_dirs.append((ws_root / "challenges" / cv).resolve())
+
             in_scope = False
-            for root in allowed_roots:
+            for root in allowed_dirs:
                 try:
                     resolved.relative_to(root)
                     in_scope = True
                     break
                 except ValueError:
                     continue
+
+            # Also allow flat top-level tool logs directly under logs_dir (depth=1 ONLY; never another challenge's subdir!)
+            if not in_scope and logs_root is not None and resolved.parent == logs_root:
+                fname = resolved.name
+                if "__" in fname and cid_variants:
+                    prefix = fname.split("__", 1)[0]
+                    if prefix in cid_variants or prefix.startswith(("bash_exec", "python_exec", "http_client", "batch_probe", "binary_inspect", "code_inspect", "agent_prober", "pre_recon")):
+                        in_scope = True
+                else:
+                    in_scope = True
+
             if not in_scope:
                 return ""
             max_bytes = max(4096, int(getattr(self.settings.budget, "tsg_ingest_max_log_bytes", 262144) or 262144))
@@ -2592,7 +2634,9 @@ class SolverLoop:
             )
             origin_art = self._normalize_flag_origin_artifact(tc_name, tc_args)
             origin_role = self._resolve_origin_role(state.blackboard, tc_args, challenge.target_url)
-            full_log_text = self._read_full_log_for_tsg(result.full_log_path)
+            full_log_text = self._read_full_log_for_tsg(
+                result.full_log_path, challenge_id=challenge.challenge_id
+            )
             ingest_text = full_log_text if full_log_text else raw_summary
             if ingest_text and hasattr(state.blackboard, "ingest_tool_output_to_tsg"):
                 try:
@@ -3023,24 +3067,61 @@ class SolverLoop:
                     )
                 from tihu_agent.core.broker import is_self_ref_or_placeholder as _is_bad_cred_c
 
+                # F-140: Infer real service from worker observation context rather than using branch name
+                obs_ctx_blob = " ".join(
+                    [
+                        str(obs.conclusion or ""),
+                        " ".join(str(x) for x in (obs.observed_tool_snippets or [])[-2:]),
+                    ]
+                ).lower()
+                svc_hint_m = re.search(
+                    r"\b(ssh|ftp|mysql|mariadb|postgres|postgresql|redis|smb|ldap|winrm|rdp|http|https|mongo|mongodb)\b",
+                    obs_ctx_blob,
+                )
+                inferred_camp_svc = svc_hint_m.group(1) if svc_hint_m else "discovered"
+
                 for c_entry in obs.discovered_credentials:
                     raw_c = str(c_entry or "").strip()
-                    if (
-                        raw_c
-                        and not _is_bad_cred_c(raw_c)
+                    if not raw_c:
+                        continue
+                    valid_fmt = (
+                        not _is_bad_cred_c(raw_c)
                         and ":" in raw_c
                         and not raw_c.lower().startswith(("http://", "https://", "cred://"))
-                    ):
-                        u_p, _, s_p = raw_c.partition(":")
-                        u_cl, s_clean = u_p.strip()[:120], s_p.strip()
-                        if u_cl and s_clean and not _is_bad_cred_c(u_cl) and not _is_bad_cred_c(s_clean):
-                            self.broker.register_cred(
+                    )
+                    if not valid_fmt:
+                        if self.broker is not None and hasattr(self.broker, "_emit_event"):
+                            self.broker._emit_event(
+                                "cred_ingest_rejected_self_ref",
                                 challenge.challenge_id,
-                                username=u_cl,
-                                secret_value=s_clean,
-                                service=f"campaign_{bname}",
-                                host_role="entry",
-                                evidence_ref=shorten_evidence_ref(obs.evidence_refs[-1]) if obs.evidence_refs else "",
+                                {
+                                    "reason": "invalid_or_self_ref_worker_cred_format",
+                                    "source": "campaign_worker",
+                                    "intent_id": obs.intent_id[:64],
+                                },
+                            )
+                        continue
+                    u_p, _, s_p = raw_c.partition(":")
+                    u_cl, s_clean = u_p.strip()[:120], s_p.strip()
+                    if u_cl and s_clean and not _is_bad_cred_c(u_cl) and not _is_bad_cred_c(s_clean):
+                        self.broker.register_cred(
+                            challenge.challenge_id,
+                            username=u_cl,
+                            secret_value=s_clean,
+                            service=inferred_camp_svc,
+                            host_role="entry",
+                            evidence_ref=shorten_evidence_ref(obs.evidence_refs[-1]) if obs.evidence_refs else "",
+                        )
+                    else:
+                        if self.broker is not None and hasattr(self.broker, "_emit_event"):
+                            self.broker._emit_event(
+                                "cred_ingest_rejected_self_ref",
+                                challenge.challenge_id,
+                                {
+                                    "reason": "invalid_or_self_ref_worker_user_or_secret",
+                                    "source": "campaign_worker",
+                                    "intent_id": obs.intent_id[:64],
+                                },
                             )
                 for surf in obs.new_surfaces:
                     tgt_s = str(surf.get("target") or "").strip()
@@ -3268,12 +3349,30 @@ class SolverLoop:
                 skipped_stages.append({"name": nm, "stage": stg, "reason": "flag_slot_already_accepted"})
                 continue
 
-            # Guard against hardcoded stale old-gen IPs in entry metadata
+            # Guard against hardcoded stale old-gen IPs in entry metadata OR script body (WP-D3 / F-141)
             ent_blob = json.dumps(entry, ensure_ascii=False)
             if any(sip in ent_blob for sip in stale_ips):
                 blocked_stale_steps.append(nm)
-                skipped_stages.append({"name": nm, "stage": stg, "reason": "stale_gen_ip_blocked"})
+                skipped_stages.append({"name": nm, "stage": stg, "reason": "stale_gen_ip_blocked", "source": "manifest"})
                 continue
+            if nm and stale_ips:
+                try:
+                    script_path = (scripts_dir / nm).resolve()
+                    script_path.relative_to(scripts_dir.resolve())
+                    if script_path.is_file():
+                        with script_path.open("rb") as sfh:
+                            body_txt = sfh.read(65536).decode("utf-8", errors="replace")
+                        if any(
+                            re.search(rf"(?<![0-9.]){re.escape(sip)}(?![0-9.])", body_txt)
+                            for sip in stale_ips
+                        ):
+                            blocked_stale_steps.append(nm)
+                            skipped_stages.append(
+                                {"name": nm, "stage": stg, "reason": "stale_gen_ip_blocked", "source": "script_body"}
+                            )
+                            continue
+                except (ValueError, OSError):
+                    pass
             eligible_steps.append(entry)
 
         recovery_calls = 0
@@ -3362,9 +3461,13 @@ class SolverLoop:
                     )
 
         state.last_recovery_calls = recovery_calls
+        budget_truncated = bool(
+            callable(replay_executor) and recovery_calls >= cap_calls and len(executed_steps) < len(eligible_steps)
+        )
         result_summary = {
             **plan,
             "recovery_calls": recovery_calls,
+            "budget_truncated": budget_truncated,
             "executed_steps": executed_steps,
             "eligible_dag_steps": [str(e.get("name") or "") for e in eligible_steps],
             "skipped_stages": skipped_stages,
@@ -9906,43 +10009,76 @@ class SolverLoop:
                     raw_cred_s = str(cred or "").strip()
                     if not raw_cred_s:
                         continue
-                    c_stmt = f"发现凭证 ({obs.intent_id}): {raw_cred_s}"
                     has_ref = bool(obs.evidence_refs)
-                    c_state: Literal["verified", "candidate"] = "verified" if has_ref else "candidate"
                     short_cred_ref = [shorten_evidence_ref(obs.evidence_refs[-1])] if has_ref else []
-                    # WP-A1 anti-self-poisoning: NEVER pass cred:// or [REDACTED] as username,
-                    # and NEVER call register_cred without a genuine non-placeholder secret_value!
+                    # WP-A1 / F-131 / F-134: NEVER leak raw secret into verified_facts/messages/checkpoint;
+                    # reject self-refs/placeholders/malformed entries with structured event and ZERO fact writes!
                     from tihu_agent.core.broker import is_self_ref_or_placeholder as _is_bad_cred_val
 
-                    if (
+                    valid_pair = (
                         not _is_bad_cred_val(raw_cred_s)
                         and ":" in raw_cred_s
                         and not raw_cred_s.lower().startswith(("http://", "https://", "cred://"))
-                    ):
-                        u_part, _, s_part = raw_cred_s.partition(":")
-                        u_clean = u_part.strip()[:120]
-                        s_clean = s_part.strip()
-                        if (
-                            u_clean
-                            and not _is_bad_cred_val(u_clean)
-                            and s_clean
-                            and not _is_bad_cred_val(s_clean)
-                        ):
-                            self.broker.register_cred(
-                                challenge.challenge_id,
-                                username=u_clean,
-                                secret_value=s_clean,
-                                service="worker_discovered",
-                                host_role="entry",
-                                evidence_ref=short_cred_ref[0] if short_cred_ref else "",
-                            )
-                    state.blackboard.add_fact(
-                        c_stmt,
-                        evidence=f"worker={obs.intent_id}",
-                        evidence_refs=short_cred_ref,
-                        step=state.global_step,
-                        state=c_state,
                     )
+                    if not valid_pair:
+                        if self.broker is not None and hasattr(self.broker, "_emit_event"):
+                            self.broker._emit_event(
+                                "cred_ingest_rejected_self_ref",
+                                challenge.challenge_id,
+                                {
+                                    "reason": "invalid_or_self_ref_worker_cred_format",
+                                    "source": "cairn_worker",
+                                    "intent_id": obs.intent_id[:64],
+                                },
+                            )
+                        continue
+                    u_part, _, s_part = raw_cred_s.partition(":")
+                    u_clean = u_part.strip()[:120]
+                    s_clean = s_part.strip()
+                    if not (
+                        u_clean
+                        and not _is_bad_cred_val(u_clean)
+                        and s_clean
+                        and not _is_bad_cred_val(s_clean)
+                    ):
+                        if self.broker is not None and hasattr(self.broker, "_emit_event"):
+                            self.broker._emit_event(
+                                "cred_ingest_rejected_self_ref",
+                                challenge.challenge_id,
+                                {
+                                    "reason": "invalid_or_self_ref_worker_user_or_secret",
+                                    "source": "cairn_worker",
+                                    "intent_id": obs.intent_id[:64],
+                                },
+                            )
+                        continue
+                    cairn_cred_ref = self.broker.register_cred(
+                        challenge.challenge_id,
+                        username=u_clean,
+                        secret_value=s_clean,
+                        service="discovered",
+                        host_role="entry",
+                        evidence_ref=short_cred_ref[0] if short_cred_ref else "",
+                    )
+                    if cairn_cred_ref and cairn_cred_ref.startswith("cred://"):
+                        c_stmt = f"发现凭证 ({obs.intent_id}): ref={cairn_cred_ref} user={u_clean}"
+                        if self.broker is not None:
+                            try:
+                                c_stmt = str(
+                                    self.broker.scrub_secrets(c_stmt, challenge_id=challenge.challenge_id)
+                                )
+                            except Exception:
+                                pass
+                        cur_gen_cairn = max(1, int(state.instance_generation or 1))
+                        state.blackboard.add_fact(
+                            c_stmt,
+                            evidence=f"worker={obs.intent_id}",
+                            evidence_refs=short_cred_ref,
+                            step=state.global_step,
+                            state="verified" if has_ref else "candidate",
+                            validate_evidence_registry=True,
+                            current_gen=cur_gen_cairn,
+                        )
                 for surf in obs.new_surfaces:
                     tgt = surf.get("target", "").strip()
                     if tgt:
