@@ -195,6 +195,13 @@ class BudgetConfig(BaseModel):
     tsg_ingest_max_log_bytes: int = 262144
     max_zero_growth_slice_extensions: int = 1
 
+    # v1.3.0 M2A Campaign Controller foothold parallel branches
+    campaign_parallel_enabled: bool = True
+    campaign_max_branches: int = 3
+    campaign_branch_max_calls: int = 30
+    campaign_branch_max_sec: float = 240.0
+    campaign_wave_cooldown_steps: int = 4
+
     def local_session_timeout_enabled(self) -> bool:
         """Gate local SESSION_HOURS timeout: False by default in single_challenge_stream, True in multi_slot_coverage."""
         if self.enforce_local_session_timeout is not None:

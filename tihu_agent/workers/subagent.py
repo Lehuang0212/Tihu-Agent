@@ -49,6 +49,16 @@ _WORKER_SNIPPET_EXCLUDED_TOOLS: frozenset[str] = frozenset(
     ("submit_observation", "query_ledger", "search_docs", "read_context", "update_blackboard", "submit_flag")
 )
 
+_SHARED_TUNNEL_MUTATION_RE = re.compile(
+    r"(?i)(?:"
+    r"\bssh\b[^\n;|&]*\s-(?:[A-Za-z]*[DLRw])\b"
+    r"|\b(?:chisel|frpc|frps|gost|ligolo|sshuttle|socat)\b"
+    r"|\b(?:ip\s+route|route\s+(?:add|del|change)|iptables|nft\s+add)\b"
+    r"|proxychains(?:4)?\.conf\b"
+    r"|\b(?:pkill|killall)\b[^\n;|&]*\b(?:ssh|chisel|gost|frpc|ligolo|socat)\b"
+    r")"
+)
+
 
 def _compute_multi_flag_multiplier(
     budget_cfg: Any,
@@ -1195,6 +1205,7 @@ class IntentWorker:
         step_limit_override: int | None = None,
         experiences_md: str = "",
         state_growth_fn: Any = None,
+        restrict_shared_tunnel_mutation: bool = False,
     ) -> IntentObservation:
         """Execute a bounded stateless exploration branch inside an isolated ContextVar scope."""
         max_steps_cap = max(1, min(int(ticket.max_steps), int(self.settings.budget.intent_worker_max_steps), 10))
@@ -1432,6 +1443,12 @@ class IntentWorker:
                     step_resp_sigs: list[str] = []
 
                     async def _exec_one_iw(_pos: int, tc_item: Any) -> ToolResult:
+                        if tc_item.name == "submit_flag":
+                            return ToolResult(
+                                ok=False,
+                                summary="Tool 'submit_flag' is strictly forbidden in IntentWorker; report candidate_flags to main loop.",
+                                error="worker_submit_flag_forbidden",
+                            )
                         tool = self.registry.get(tc_item.name)
                         if tool is None:
                             return ToolResult(
@@ -1440,6 +1457,17 @@ class IntentWorker:
                                 error="tool_not_allowed",
                             )
                         exec_kwargs = dict(tc_item.arguments)
+                        if restrict_shared_tunnel_mutation and tc_item.name in ("bash_exec", "python_exec"):
+                            cmd_blob = str(exec_kwargs.get("command") or exec_kwargs.get("code") or "")
+                            if cmd_blob and _SHARED_TUNNEL_MUTATION_RE.search(cmd_blob):
+                                return ToolResult(
+                                    ok=False,
+                                    summary=(
+                                        "[BLOCKED: Campaign 并行分支禁止修改共享隧道/全局路由/代理配置，"
+                                        "请仅执行局部只读探索并将凭据或跳板线索交回主循环统一调度]"
+                                    ),
+                                    error="campaign_shared_tunnel_mutation_blocked",
+                                )
                         if deadline_mono is not None:
                             rem = max(0.5, deadline_mono - time.monotonic())
                             exec_kwargs.setdefault("timeout_sec", rem)

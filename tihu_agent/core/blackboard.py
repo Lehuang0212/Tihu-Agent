@@ -290,6 +290,7 @@ def _extract_flag_provenance_entries(
     cur_file = raw_art if is_concrete_art else ""
     file_line_no = 0
     json_key_counts: dict[str, int] = {}
+    kv_key_counts: dict[str, int] = {}
     for raw_line in text.splitlines():
         hdr_m = _FILE_HEADER_RE.match(raw_line)
         if hdr_m:
@@ -330,12 +331,15 @@ def _extract_flag_provenance_entries(
         if kv_m:
             k_name, cand = kv_m.group(1).strip().lower(), kv_m.group(2)
             if cand not in seen_cands and _is_valid_cand(cand):
+                kcnt = kv_key_counts.get(k_name, 0)
+                kv_key_counts[k_name] = kcnt + 1
+                loc = f"key:{k_name}" if kcnt == 0 else f"key:{k_name}#{kcnt}"
                 seen_cands.add(cand)
-                results.append((cand, cur_file, f"key:{k_name}"))
+                results.append((cand, cur_file, loc))
             continue
 
         tbl_m = _TABLE_ROW_ID_RE.match(raw_line)
-        if tbl_m and ("|" in raw_line or "\t" in raw_line):
+        if tbl_m and ("|" in raw_line or "\t" in raw_line or "," in raw_line):
             row_id = tbl_m.group(1).strip()
             for fm in _FLAG_CANDIDATE_RE.finditer(raw_line):
                 cand = fm.group(1)
@@ -465,6 +469,7 @@ class FrontierItem(BaseModel):
     novelty: float = 1.0
     unlocks: float = 1.0
     score: float = 0.0
+    flag_index: int | None = None
 
 _STATUS_PRIORITY: dict[TargetStatus, int] = {
     "dead": 0,
@@ -2343,6 +2348,12 @@ class Blackboard(BaseModel):
                         stale_hosts.add(ep_h)
 
         accepted_slot_keys = {k for k, s in self.flag_slots.items() if s.accepted}
+        accepted_flag_indices: set[int] = {
+            int(idx) for idx in (self.accepted_flag_indices or ()) if idx is not None
+        }
+        for s in self.flag_slots.values():
+            if s.accepted and s.flag_index is not None:
+                accepted_flag_indices.add(int(s.flag_index))
         candidates: dict[str, FrontierItem] = {}
 
         # 1. Explicit frontiers registered on Blackboard
@@ -2352,6 +2363,8 @@ class Blackboard(BaseModel):
         # 2. Synthesize from pending (unaccepted) FlagSlots
         for skey, slot in self.flag_slots.items():
             if slot.accepted:
+                continue
+            if slot.flag_index is not None and int(slot.flag_index) in accepted_flag_indices:
                 continue
             fid = f"flag:{skey}"
             if fid not in candidates:
@@ -2372,6 +2385,7 @@ class Blackboard(BaseModel):
                     estimated_cost=0.5,
                     novelty=1.0,
                     unlocks=1.5,
+                    flag_index=slot.flag_index,
                 )
 
         # 3. Synthesize from untested/probing PivotEdgeRecords
@@ -2512,8 +2526,23 @@ class Blackboard(BaseModel):
                 continue
             if fid in leased or item.target in leased:
                 continue
-            if item.kind == "flag" and item.target in accepted_slot_keys:
-                continue
+            if item.kind == "flag":
+                if item.target in accepted_slot_keys:
+                    continue
+                if item.flag_index is not None and int(item.flag_index) in accepted_flag_indices:
+                    continue
+                if item.target.startswith("flag_index:"):
+                    try:
+                        if int(item.target.split(":", 1)[1].strip()) in accepted_flag_indices:
+                            continue
+                    except ValueError:
+                        pass
+                slot_ref = self.flag_slots.get(item.target)
+                if slot_ref is not None and (
+                    slot_ref.accepted
+                    or (slot_ref.flag_index is not None and int(slot_ref.flag_index) in accepted_flag_indices)
+                ):
+                    continue
             if item.validity_scope == "current_gen" and int(item.observed_gen) < eff_gen:
                 continue
             tgt_low = item.target.strip().lower()
@@ -2881,9 +2910,17 @@ class Blackboard(BaseModel):
             if not isinstance(role_info, dict):
                 continue
             hk_raw = str(host_key or "").strip()
+            ep_raw = str(role_info.get("endpoint") or role_info.get("url") or role_info.get("ip") or "").strip()
             hp = urlsplit(hk_raw if "://" in hk_raw else f"http://{hk_raw}")
             hk_host = (hp.hostname or hk_raw).strip().lower()
-            if not hk_host or hk_host in benign_hosts or (entry_host and hk_host == entry_host):
+            ep_host = (
+                (urlsplit(ep_raw if "://" in ep_raw else f"http://{ep_raw}").hostname or ep_raw).strip().lower()
+                if ep_raw
+                else ""
+            )
+            if hk_raw.lower() == "entry" and entry_host and ep_host == entry_host:
+                continue
+            if not hk_host or hk_host in benign_hosts or (entry_host and (hk_host == entry_host or ep_host == entry_host)):
                 continue
             role_info["stale"] = True
             role_info["stale_generation"] = gen
@@ -2891,6 +2928,102 @@ class Blackboard(BaseModel):
                 marked.append(host_key)
 
         return marked
+
+    def build_cross_gen_recovery_plan(
+        self,
+        *,
+        new_entry_url: str,
+        new_generation: int,
+        old_urls: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Rebind logical entry role to new_generation, isolate old-gen IPs, and collect reusable static creds & accepted flag skips (WP-D3)."""
+        gen = max(1, int(new_generation or self.instance_generation or 1))
+        self.instance_generation = gen
+        entry_u = str(new_entry_url or "").strip()
+        entry_host = ""
+        if entry_u:
+            try:
+                entry_host = (urlsplit(entry_u if "://" in entry_u else f"http://{entry_u}").hostname or "").strip().lower()
+            except Exception:
+                entry_host = ""
+
+        ipv4_re = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
+        benign_hosts = {"127.0.0.1", "0.0.0.0", "169.254.169.254", "localhost"}
+        stale_ips: set[str] = set()
+
+        for old_u in old_urls or ():
+            for ip_m in ipv4_re.findall(str(old_u or "")):
+                if ip_m not in benign_hosts and ip_m.lower() != entry_host:
+                    stale_ips.add(ip_m)
+
+        for rname, info in list(self.host_roles.items()):
+            if not isinstance(info, dict):
+                continue
+            r_low = str(rname or "").strip().lower()
+            ep = str(info.get("endpoint") or info.get("url") or info.get("ip") or "").strip()
+            for ip_m in ipv4_re.findall(f"{rname} {ep}"):
+                if ip_m not in benign_hosts and ip_m.lower() != entry_host:
+                    stale_ips.add(ip_m)
+            if r_low != "entry" and int(info.get("gen", 0) or 0) < gen:
+                info["stale"] = True
+                info["stale_generation"] = gen
+
+        rebound_roles: dict[str, str] = {}
+        if entry_u:
+            self.host_roles["entry"] = {
+                "role": "entry",
+                "endpoint": entry_u,
+                "url": entry_u,
+                "ip": entry_host,
+                "gen": gen,
+                "stale": False,
+            }
+            rebound_roles["entry"] = entry_u
+
+        # Mark older-gen dynamic capabilities unverified/stale while keeping cross_gen_static creds ready for re-auth
+        reusable_static_creds: list[dict[str, Any]] = []
+        for cred in self.credentials.values():
+            if cred.validity_scope == "cross_gen_static" and cred.scope_state not in ("invalid", "blocked", "not_applicable"):
+                if cred.scope_state in ("verified", "active") and int(cred.observed_gen) < gen:
+                    cred.scope_state = "cross_gen_static"
+                reusable_static_creds.append(
+                    {
+                        "cred_id": cred.cred_id,
+                        "cred_ref": cred.cred_ref,
+                        "principal": cred.principal,
+                        "kind": cred.kind,
+                        "observed_gen": cred.observed_gen,
+                    }
+                )
+
+        # Accepted FlagSlots that MUST be skipped during cross-gen recovery
+        skipped_accepted_slots: list[dict[str, Any]] = []
+        skipped_flag_indices: set[int] = {
+            int(i) for i in (self.accepted_flag_indices or ()) if i is not None
+        }
+        for skey, slot in self.flag_slots.items():
+            if slot.accepted:
+                if slot.flag_index is not None:
+                    skipped_flag_indices.add(int(slot.flag_index))
+                skipped_accepted_slots.append(
+                    {
+                        "slot_key": skey,
+                        "flag_index": slot.flag_index,
+                        "origin_role": slot.origin_role,
+                        "origin_artifact": slot.origin_artifact,
+                        "stable_locator": slot.stable_locator,
+                    }
+                )
+
+        return {
+            "generation": gen,
+            "entry_url": entry_u,
+            "rebound_roles": rebound_roles,
+            "stale_ips": sorted(stale_ips),
+            "reusable_static_creds": reusable_static_creds,
+            "skipped_accepted_slots": skipped_accepted_slots,
+            "skipped_flag_indices": sorted(skipped_flag_indices),
+        }
 
     def retarget_endpoint(self, old_urls: list[str] | str, new_url: str) -> int:
         """Rewrite stale container scheme://old_ip:port, old_ip:port, and bare old_ip references across Blackboard."""

@@ -454,6 +454,10 @@ class ChallengeCheckpoint(BaseModel):
     last_takeover_direction_key: str = ""
     last_takeover_exit_abnormal: bool = False
     pro_takeover_directions_used: list[str] = Field(default_factory=list)
+    # v1.3.0 M2A Campaign Controller & Cross-Gen DAG recovery state
+    last_campaign_wave_step: int = -100
+    campaign_waves_run: int = 0
+    last_recovery_calls: int = 0
 
 
 class ReasonerDecision(BaseModel):
@@ -482,6 +486,11 @@ class SolveOutcome(BaseModel):
     close_confirmed: bool | None = None
     hot_lease_active: bool = False
     hot_lease_expires_mono: float = 0.0
+    lease_reused: bool = False
+    close_avoided: bool = False
+    forced_ttl: bool = False
+    adapter_close_called: bool = False
+    recovery_calls: int = 0
 
 
 _PLACEHOLDER_FLAG_RE = re.compile(
@@ -2419,14 +2428,51 @@ class SolverLoop:
             if ip_m and ip_m.group(1) not in ("127.0.0.1", "0.0.0.0"):
                 cand_host = ip_m.group(1)
         if not cand_host:
-            return "entry"
-        if hasattr(bb, "resolve_role_for_host"):
+            base_role = "entry"
+        elif hasattr(bb, "resolve_role_for_host"):
             resolved = bb.resolve_role_for_host(cand_host, default_role="")
             if resolved:
-                return resolved
-        if entry_host and cand_host == entry_host:
-            return "entry"
-        return "unknown"
+                base_role = resolved
+            elif entry_host and cand_host == entry_host:
+                base_role = "entry"
+            else:
+                base_role = "unknown"
+        elif entry_host and cand_host == entry_host:
+            base_role = "entry"
+        else:
+            base_role = "unknown"
+
+        # WP-D1 Scenario 1: Distinguish distinct authenticated caller roles on the same endpoint
+        # without colliding across different roles, while staying deterministic across generations.
+        role_suffix = ""
+        sess_name = str(tc_args.get("session_name") or "").strip()
+        explicit_role = str(tc_args.get("role") or tc_args.get("auth_role") or "").strip()
+        cred_ref_arg = str(tc_args.get("cred_ref") or "").strip()
+        if explicit_role:
+            role_suffix = explicit_role.lower()[:32]
+        elif sess_name and sess_name.lower() != "default":
+            role_suffix = sess_name.lower()[:32]
+        elif cred_ref_arg:
+            cid_key = cred_ref_arg[len("cred://") :] if cred_ref_arg.startswith("cred://") else cred_ref_arg
+            crec = (getattr(bb, "credentials", None) or {}).get(cid_key)
+            princ = str(getattr(crec, "principal", "") or "").strip() if crec is not None else ""
+            role_suffix = (princ or cid_key).lower()[:32]
+        else:
+            hdrs = tc_args.get("headers")
+            if isinstance(hdrs, dict):
+                auth_parts: list[str] = []
+                for hk, hv in sorted(hdrs.items(), key=lambda kv: str(kv[0]).lower()):
+                    hkl = str(hk or "").strip().lower()
+                    if hkl in ("authorization", "cookie", "x-auth-token", "x-api-key"):
+                        hvs = str(hv or "").strip()
+                        if hvs:
+                            auth_parts.append(f"{hkl}={hvs}")
+                if auth_parts:
+                    auth_fp = hashlib.sha256("|".join(auth_parts).encode("utf-8", errors="replace")).hexdigest()[:8]
+                    role_suffix = f"auth:{auth_fp}"
+        if role_suffix:
+            return f"{base_role}@{role_suffix}"[:64]
+        return base_role
 
     @staticmethod
     def _build_normalized_axis_key(
@@ -2586,6 +2632,101 @@ class SolverLoop:
                 )
         return scrubbed, guardrail_note
 
+    def _active_frontier_lease_ids(self, challenge_id: str) -> set[str]:
+        """Collect active lease direction keys / IDs to exclude from next_executable_frontiers."""
+        if hasattr(self.lease_manager, "active_direction_keys") and callable(
+            getattr(self.lease_manager, "active_direction_keys")
+        ):
+            return set(self.lease_manager.active_direction_keys(challenge_id))
+        active = self.lease_manager.active_leases(challenge_id)
+        out: set[str] = set()
+        for ls in active:
+            if getattr(ls, "direction_key", ""):
+                out.add(ls.direction_key)
+            if getattr(ls, "lease_id", ""):
+                out.add(ls.lease_id)
+        return out
+
+    @staticmethod
+    def _has_campaign_foothold(challenge: ChallengeSpec, state: ChallengeCheckpoint) -> bool:
+        """True iff multi-flag challenge has an initial verified foothold or >=1 accepted flag (WP-C)."""
+        if _bb_effective_total_flags(state.blackboard, challenge.total_flags) < 2:
+            return False
+        if _bb_effective_correct_flags(state.blackboard) >= 1:
+            return True
+        if any(bool(cap.verified) for cap in (getattr(state.blackboard, "capabilities", None) or {}).values()):
+            return True
+        if any(
+            bool(s.cookies or s.headers)
+            for s in (getattr(state.blackboard, "auth_sessions", None) or {}).values()
+        ):
+            return True
+        return False
+
+    @staticmethod
+    def _campaign_group_for_frontier(kind: str) -> str:
+        k = str(kind or "").strip().lower()
+        if k == "loot":
+            return "loot"
+        if k == "credential":
+            return "cred"
+        return "pivot_logic"
+
+    def _select_campaign_frontiers(
+        self,
+        challenge: ChallengeSpec,
+        state: ChallengeCheckpoint,
+        *,
+        max_branches: int = 3,
+    ) -> list[tuple[str, Any]]:
+        """Select 2-3 independent ready frontiers grouped into loot / cred / pivot_logic (WP-C)."""
+        eff_max = max(2, min(3, int(max_branches)))
+        active_lids = self._active_frontier_lease_ids(challenge.challenge_id)
+        ready_items = [
+            it
+            for it in state.blackboard.next_executable_frontiers(top_k=8, active_lease_ids=active_lids)
+            if getattr(it, "status", "ready") == "ready"
+        ]
+        if len(ready_items) < 2:
+            return []
+
+        selected: list[tuple[str, Any]] = []
+        used_groups: set[str] = set()
+        used_targets: set[str] = set()
+        used_fids: set[str] = set()
+
+        # Pass 1: Prefer one frontier from each distinct semantic group (loot / cred / pivot_logic)
+        for item in ready_items:
+            grp = self._campaign_group_for_frontier(item.kind)
+            t_key = str(item.target or "").strip().lower()
+            if grp in used_groups or item.frontier_id in used_fids or (t_key and t_key in used_targets):
+                continue
+            selected.append((grp, item))
+            used_groups.add(grp)
+            used_fids.add(item.frontier_id)
+            if t_key:
+                used_targets.add(t_key)
+            if len(selected) >= eff_max:
+                break
+
+        # Pass 2: Fill remaining slots up to eff_max with independent distinct-target frontiers
+        if len(selected) < eff_max:
+            for item in ready_items:
+                t_key = str(item.target or "").strip().lower()
+                if item.frontier_id in used_fids or (t_key and t_key in used_targets):
+                    continue
+                grp_base = self._campaign_group_for_frontier(item.kind)
+                branch_name = grp_base if grp_base not in used_groups else f"{grp_base}_{len(selected) + 1}"
+                selected.append((branch_name, item))
+                used_groups.add(branch_name)
+                used_fids.add(item.frontier_id)
+                if t_key:
+                    used_targets.add(t_key)
+                if len(selected) >= eff_max:
+                    break
+
+        return selected if len(selected) >= 2 else []
+
     async def dispatch_foothold_parallel_branches(
         self,
         *,
@@ -2595,36 +2736,68 @@ class SolverLoop:
         branch_fn: Callable[[str, int, float], Awaitable[dict[str, Any]]],
         budget_calls: int = 30,
         budget_sec: float = 240.0,
+        frontier_ids: dict[str, str] | None = None,
+        max_concurrency: int | None = None,
     ) -> list[dict[str, Any]]:
-        """Run loot/pivot/logic branches under mutex IntentLeases with state-growth-gated budgets."""
+        """Run loot/cred/pivot_logic branches under mutex IntentLeases with state-growth-gated budgets (WP-C)."""
         if _bb_effective_total_flags(state.blackboard, challenge.total_flags) < 2:
             return []
         eff_calls = max(25, min(40, int(budget_calls)))
         eff_sec = max(60.0, min(300.0, float(budget_sec)))
+        eff_conc = max(1, min(3, int(max_concurrency or len(branches) or 1)))
+        sem = asyncio.Semaphore(eff_conc)
         controller = RedAmonController()
         results: list[dict[str, Any]] = []
+        fmap = dict(frontier_ids or {})
 
         async def _run_branch(branch_name: str) -> dict[str, Any] | None:
-            lease = self.lease_manager.acquire(
-                challenge.challenge_id,
-                f"foothold:{branch_name}",
-                f"foothold_worker:{branch_name}",
-                ttl_sec=eff_sec,
-            )
-            if lease is None:
-                return None
-            prev_snap = self._snapshot_growth_counters(state.blackboard)
-            try:
-                res = await asyncio.wait_for(branch_fn(branch_name, eff_calls, eff_sec), timeout=eff_sec)
-                curr_snap = self._snapshot_growth_counters(state.blackboard)
-                growth = controller.compute_state_growth(prev_snap, curr_snap)
-                out = dict(res or {})
-                out.setdefault("branch", branch_name)
-                out["state_growth"] = growth
-                out["budget_refreshed"] = controller.should_refresh_branch_budget(growth)
-                return out
-            finally:
-                self.lease_manager.release(lease.lease_id, state="completed", outcome_ref=f"foothold:{branch_name}")
+            async with sem:
+                lease = self.lease_manager.acquire(
+                    challenge.challenge_id,
+                    f"foothold:{branch_name}",
+                    f"foothold_worker:{branch_name}",
+                    ttl_sec=eff_sec,
+                )
+                if lease is None:
+                    return None
+                fid_to_lock = str(fmap.get(branch_name) or "").strip()
+                frontier_lease = None
+                if fid_to_lock:
+                    frontier_lease = self.lease_manager.acquire(
+                        challenge.challenge_id,
+                        f"frontier:{fid_to_lock}",
+                        f"foothold_worker:{branch_name}",
+                        ttl_sec=eff_sec,
+                    )
+                    if frontier_lease is None:
+                        self.lease_manager.release(
+                            lease.lease_id, state="released", outcome_ref=f"frontier_busy:{fid_to_lock}"
+                        )
+                        return None
+                prev_snap = self._snapshot_growth_counters(state.blackboard)
+                try:
+                    res = await asyncio.wait_for(branch_fn(branch_name, eff_calls, eff_sec), timeout=eff_sec)
+                    curr_snap = self._snapshot_growth_counters(state.blackboard)
+                    growth = self._compute_state_growth(prev_snap, curr_snap)
+                    out = dict(res or {})
+                    out.setdefault("branch", branch_name)
+                    if fid_to_lock:
+                        out.setdefault("frontier_id", fid_to_lock)
+                    out["state_growth"] = growth
+                    refreshed = controller.should_refresh_branch_budget(growth)
+                    out["budget_refreshed"] = refreshed
+                    out["budget_refresh_count"] = 1 if refreshed else 0
+                    return out
+                finally:
+                    if frontier_lease is not None:
+                        self.lease_manager.release(
+                            frontier_lease.lease_id,
+                            state="completed",
+                            outcome_ref=f"frontier:{fid_to_lock}",
+                        )
+                    self.lease_manager.release(
+                        lease.lease_id, state="completed", outcome_ref=f"foothold:{branch_name}"
+                    )
 
         raw_outcomes = await asyncio.gather(
             *(_run_branch(str(b)) for b in branches),
@@ -2634,6 +2807,566 @@ class SolverLoop:
             if isinstance(item, dict):
                 results.append(item)
         return results
+
+    async def _maybe_run_campaign_parallel_wave(
+        self,
+        *,
+        challenge: ChallengeSpec,
+        state: ChallengeCheckpoint,
+        skill_content: str,
+        experiences_md: str,
+        round_deadline: float | None,
+        global_step_limit: int | None,
+        ctx: _SolverRuntimeContext,
+        solver_mode_tag: str,
+        append_to_messages: bool = False,
+    ) -> tuple[bool, bool, str, int]:
+        """Lightweight Campaign Controller: auto-dispatch 2-3 foothold parallel branches when ready (WP-C).
+
+        Returns (wave_ran, challenge_solved, solved_message, wave_state_growth).
+        """
+        if not bool(getattr(self.settings.budget, "campaign_parallel_enabled", True)):
+            return False, False, "", 0
+        if not self._has_campaign_foothold(challenge, state):
+            return False, False, "", 0
+
+        cooldown = max(1, int(getattr(self.settings.budget, "campaign_wave_cooldown_steps", 4) or 4))
+        if state.last_campaign_wave_step >= 0 and (state.global_step - state.last_campaign_wave_step) < cooldown:
+            return False, False, "", 0
+
+        eff_step_cap, eff_cost_mult = self._effective_challenge_budget_caps(state, global_step_limit)
+        can_go, _ = self.budget.can_continue_challenge(
+            challenge.challenge_id,
+            self.settings.budget,
+            step_limit_override=eff_step_cap,
+            cost_limit_multiplier=eff_cost_mult,
+        )
+        if not can_go:
+            return False, False, "", 0
+
+        if round_deadline is not None and (round_deadline - time.monotonic()) < 15.0:
+            return False, False, "", 0
+
+        target_health = get_target_health_monitor(challenge.challenge_id)
+        if target_health.is_degraded():
+            self.logger.log_event(
+                "campaign_wave_degraded_fallback",
+                challenge_id=challenge.challenge_id,
+                data={"solver_mode": solver_mode_tag, "allowed_conc": target_health.allowed_subagent_concurrency()},
+            )
+            return False, False, "", 0
+
+        cfg_max_b = max(2, min(3, int(getattr(self.settings.budget, "campaign_max_branches", 3) or 3)))
+        allowed_conc = min(
+            cfg_max_b,
+            max(1, int(getattr(self.settings.budget, "max_intent_workers", 3) or 3)),
+            max(1, int(target_health.allowed_subagent_concurrency(default_max=cfg_max_b))),
+        )
+        if allowed_conc < 2:
+            self.logger.log_event(
+                "campaign_wave_degraded_fallback",
+                challenge_id=challenge.challenge_id,
+                data={"solver_mode": solver_mode_tag, "allowed_conc": allowed_conc},
+            )
+            return False, False, "", 0
+
+        selected = self._select_campaign_frontiers(challenge, state, max_branches=allowed_conc)
+        if len(selected) < 2:
+            return False, False, "", 0
+
+        state.last_campaign_wave_step = state.global_step
+        state.campaign_waves_run += 1
+        wave_num = state.campaign_waves_run
+        branch_names = [b for b, _ in selected]
+        frontier_by_branch = {b: f for b, f in selected}
+        frontier_id_map = {b: f.frontier_id for b, f in selected}
+        seed_sessions = self._collect_active_sessions(state)
+        ruled_avoid = filter_stale_host_items(
+            [r.item for r in state.blackboard.ruled_out[-20:]],
+            challenge.target_url,
+        )
+        branch_calls_cfg = int(getattr(self.settings.budget, "campaign_branch_max_calls", 30) or 30)
+        branch_sec_cfg = float(getattr(self.settings.budget, "campaign_branch_max_sec", 240.0) or 240.0)
+        if round_deadline is not None:
+            rem_w = max(60.0, min(branch_sec_cfg, (round_deadline - time.monotonic()) - 5.0))
+        else:
+            rem_w = branch_sec_cfg
+
+        wave_prev_snap = self._snapshot_growth_counters(state.blackboard)
+        self.logger.log_event(
+            "campaign_parallel_wave_start",
+            challenge_id=challenge.challenge_id,
+            data={
+                "wave": wave_num,
+                "solver_mode": solver_mode_tag,
+                "branches": branch_names,
+                "frontiers": [f.frontier_id for _, f in selected],
+                "max_concurrency": allowed_conc,
+            },
+        )
+
+        async def _campaign_branch_fn(branch_name: str, b_calls: int, b_sec: float) -> dict[str, Any]:
+            fr = frontier_by_branch[branch_name]
+            b_deadline = min(
+                time.monotonic() + b_sec,
+                round_deadline if round_deadline is not None else (time.monotonic() + b_sec),
+            )
+            ticket = IntentTicket(
+                intent_id=f"camp_w{wave_num}_{branch_name}",
+                goal=(
+                    f"[{branch_name}] 推进 Frontier {fr.frontier_id} ({fr.kind}): {fr.target}。"
+                    f"{fr.action_hint}。成功判据: {fr.oracle}。止损: {fr.stop_condition}。"
+                ),
+                target_surface=fr.target[:160],
+                constraints=[
+                    "严禁调用 submit_flag（仅向主循环汇报 candidate_flags）",
+                    "严禁修改共享 SSH/代理隧道、全局路由表或重启靶机服务",
+                    "仅围绕分配的单一 Frontier 收集可复现证据并及时收口",
+                ],
+                avoid_list=ruled_avoid,
+                max_steps=min(6, int(self.settings.budget.intent_worker_max_steps)),
+            )
+            obs = await self.intent_worker.run_intent(
+                challenge=challenge,
+                skill_content=skill_content,
+                ticket=ticket,
+                execution_mode="parallel",
+                generation=state.instance_generation,
+                cairn_round=max(1, state.cairn_round or wave_num),
+                deadline_mono=b_deadline,
+                log_dir=self.settings.logs_dir,
+                initial_sessions=seed_sessions or None,
+                blackboard=state.blackboard,
+                step_limit_override=eff_step_cap,
+                experiences_md=experiences_md,
+                restrict_shared_tunnel_mutation=True,
+            )
+            return {
+                "branch": branch_name,
+                "frontier_id": fr.frontier_id,
+                "ok": obs.ok,
+                "status": obs.status,
+                "observation": obs,
+            }
+
+        branch_results = await self.dispatch_foothold_parallel_branches(
+            challenge=challenge,
+            state=state,
+            branches=branch_names,
+            branch_fn=_campaign_branch_fn,
+            budget_calls=branch_calls_cfg,
+            budget_sec=rem_w,
+            frontier_ids=frontier_id_map,
+            max_concurrency=allowed_conc,
+        )
+
+        # Centralized main-loop ingestion, scrubbing, Blackboard & Frontier sync (zero worker submit_flag!)
+        wave_candidate_flags: list[tuple[str, IntentObservation]] = []
+        summary_lines: list[str] = []
+        for bres in branch_results:
+            bname = str(bres.get("branch") or "")
+            fid = str(bres.get("frontier_id") or "")
+            obs = bres.get("observation")
+            if isinstance(obs, IntentObservation):
+                if obs.full_log_path:
+                    state.blackboard.add_artifact(obs.full_log_path)
+                # Ingest & scrub every tool snippet / full log through main-loop WP-A1/A2 pipeline
+                snippets_to_ingest = list(obs.observed_tool_snippets or [])
+                if not snippets_to_ingest and obs.conclusion:
+                    snippets_to_ingest = [obs.conclusion]
+                for snip_idx, snip in enumerate(snippets_to_ingest):
+                    self._ingest_and_scrub_tool_output(
+                        challenge=challenge,
+                        state=state,
+                        tc_name="bash_exec",
+                        tc_args={"command": f"campaign:{bname}:{fid}"},
+                        result=ToolResult(
+                            ok=obs.ok,
+                            summary=str(snip),
+                            full_log_path=obs.full_log_path if snip_idx == 0 else None,
+                        ),
+                    )
+                for f_dict in obs.discovered_facts:
+                    stmt = str(f_dict.get("statement", "")).strip()
+                    if not stmt:
+                        continue
+                    ev = str(f_dict.get("evidence", "")).strip()
+                    full_refs = [
+                        str(r).strip()
+                        for r in (f_dict.get("full_evidence_refs") or f_dict.get("evidence_refs") or [])
+                        if str(r).strip()
+                    ]
+                    short_refs = [shorten_evidence_ref(r) for r in full_refs][:1]
+                    c_state_f: Literal["verified", "candidate"] = "verified" if (full_refs and ev) else "candidate"
+                    state.blackboard.add_fact(
+                        stmt,
+                        evidence=ev or f"campaign:{bname}",
+                        evidence_refs=short_refs,
+                        step=state.global_step,
+                        state=c_state_f,
+                    )
+                from tihu_agent.core.broker import is_self_ref_or_placeholder as _is_bad_cred_c
+
+                for c_entry in obs.discovered_credentials:
+                    raw_c = str(c_entry or "").strip()
+                    if (
+                        raw_c
+                        and not _is_bad_cred_c(raw_c)
+                        and ":" in raw_c
+                        and not raw_c.lower().startswith(("http://", "https://", "cred://"))
+                    ):
+                        u_p, _, s_p = raw_c.partition(":")
+                        u_cl, s_clean = u_p.strip()[:120], s_p.strip()
+                        if u_cl and s_clean and not _is_bad_cred_c(u_cl) and not _is_bad_cred_c(s_clean):
+                            self.broker.register_cred(
+                                challenge.challenge_id,
+                                username=u_cl,
+                                secret_value=s_clean,
+                                service=f"campaign_{bname}",
+                                host_role="entry",
+                                evidence_ref=shorten_evidence_ref(obs.evidence_refs[-1]) if obs.evidence_refs else "",
+                            )
+                for surf in obs.new_surfaces:
+                    tgt_s = str(surf.get("target") or "").strip()
+                    if tgt_s:
+                        state.blackboard.upsert_surface(
+                            tgt_s,
+                            surface_type=str(surf.get("surface_type") or "endpoint"),
+                            status="probing",
+                            notes=str(surf.get("notes") or f"campaign:{bname}")[:200],
+                            step=state.global_step,
+                        )
+                for dead in obs.ruled_out_paths:
+                    d_item = str(dead.get("item") or dead.get("tried") or "").strip()
+                    if d_item:
+                        state.blackboard.rule_out(
+                            d_item,
+                            reason=str(dead.get("reason") or dead.get("observed") or "dead end")[:200],
+                            step=state.global_step,
+                            tried=str(dead.get("tried") or d_item)[:200],
+                            observed=str(dead.get("observed") or dead.get("reason") or "")[:200],
+                            excluded=str(dead.get("excluded") or d_item)[:200],
+                        )
+                for cfl in obs.candidate_flags:
+                    fl_s = str(cfl or "").strip()
+                    if fl_s:
+                        wave_candidate_flags.append((fl_s, obs))
+                concl_scrub = str(obs.conclusion or "")[:200]
+                if self.broker is not None and concl_scrub:
+                    try:
+                        concl_scrub = str(self.broker.scrub_secrets(concl_scrub, challenge_id=challenge.challenge_id))
+                    except Exception:
+                        pass
+                summary_lines.append(
+                    f"- [{bname}|{fid}] status={obs.status} growth={bres.get('state_growth', 0)} | {concl_scrub}"
+                )
+                # Mark explicit frontier done/dead so next wave does not spin on finished frontier
+                if fid in state.blackboard.frontiers:
+                    state.blackboard.frontiers[fid].status = "done" if obs.ok else "dead"
+            else:
+                summary_lines.append(
+                    f"- [{bname}|{fid}] status={bres.get('status', 'done')} growth={bres.get('state_growth', 0)}"
+                )
+
+        # Main-loop-only Flag verification & immediate submission (end ONLY on challenge_completed=True)
+        cur_gen_w = max(1, int(state.instance_generation or 1))
+        for fl_cand, fl_obs in wave_candidate_flags:
+            if fl_cand in state.blackboard.discovered_flags or state.blackboard.is_flag_rejected(fl_cand):
+                continue
+            if _is_placeholder_flag(fl_cand):
+                continue
+            if not await self._verify_flag_candidate(challenge=challenge, flag_str=fl_cand, obs=fl_obs):
+                continue
+            gate_ok, _ = verify_exploit_claim_gate(
+                fl_cand,
+                evidence_refs=fl_obs.evidence_refs,
+                observed_outputs=fl_obs.observed_tool_snippets or None,
+                current_gen=cur_gen_w,
+                evidence_gen=cur_gen_w,
+            )
+            if not gate_ok:
+                continue
+            ev_ref_w = shorten_evidence_ref(fl_obs.evidence_refs[-1]) if fl_obs.evidence_refs else f"campaign:w{wave_num}"
+            b_res = await self.broker.submit_candidate(
+                challenge.challenge_id,
+                fl_cand,
+                evidence_ref=ev_ref_w,
+                current_gen=cur_gen_w,
+                evidence_gen=cur_gen_w,
+                observed_outputs=fl_obs.observed_tool_snippets or None,
+            )
+            sub_res = b_res.get("result")
+            if isinstance(sub_res, SubmitResult):
+                _record_flag_submission(
+                    state.blackboard,
+                    fl_cand,
+                    sub_res,
+                    step=state.global_step,
+                    evidence_ref=ev_ref_w,
+                    fact_prefix="Campaign 主循环验收 Flag",
+                )
+                if sub_res.accepted and sub_res.challenge_completed:
+                    self._sync_tsg_metadata_to_store(challenge.challenge_id, state.blackboard)
+                    return True, True, sub_res.message, self._compute_state_growth(
+                        wave_prev_snap, self._snapshot_growth_counters(state.blackboard)
+                    )
+                if sub_res.accepted and not sub_res.challenge_completed:
+                    state.multi_flag_detected = True
+
+        self._sync_tsg_metadata_to_store(challenge.challenge_id, state.blackboard)
+        wave_curr_snap = self._snapshot_growth_counters(state.blackboard)
+        wave_growth = self._compute_state_growth(wave_prev_snap, wave_curr_snap)
+        next_frontiers_after = state.blackboard.next_executable_frontiers(
+            top_k=5, active_lease_ids=self._active_frontier_lease_ids(challenge.challenge_id)
+        )
+        self.logger.log_event(
+            "campaign_parallel_wave",
+            challenge_id=challenge.challenge_id,
+            data={
+                "wave": wave_num,
+                "solver_mode": solver_mode_tag,
+                "branches": [str(r.get("branch", "")) for r in branch_results],
+                "frontiers": [str(r.get("frontier_id", "")) for r in branch_results],
+                "state_growth": wave_growth,
+                "budget_refreshed_any": any(bool(r.get("budget_refreshed")) for r in branch_results),
+                "next_frontiers": [f.frontier_id for f in next_frontiers_after],
+            },
+        )
+        if append_to_messages and summary_lines:
+            next_block = ""
+            if next_frontiers_after:
+                next_block = "\n下一波推荐 Frontier:\n" + "\n".join(
+                    f"- [{f.frontier_id}] ({f.kind}, score={f.score:.2f}) {f.target}"
+                    for f in next_frontiers_after[:3]
+                )
+            _append_user_message_folding(
+                state.messages,
+                f"[Campaign 并行探索汇总 Wave #{wave_num} | growth={wave_growth}]\n"
+                + "\n".join(summary_lines)
+                + next_block,
+            )
+        return True, False, "", wave_growth
+
+    async def execute_cross_gen_dag_recovery(
+        self,
+        *,
+        challenge: ChallengeSpec,
+        state: ChallengeCheckpoint,
+        new_entry_url: str,
+        old_urls: list[str] | None = None,
+        replay_executor: Callable[[dict[str, Any], str], Awaitable[dict[str, Any]]] | None = None,
+        max_recovery_calls: int = 5,
+    ) -> dict[str, Any]:
+        """Fast cross-generation DAG recovery: rebind roles, skip accepted FlagSlots, zero stale IPs, <=5 calls (WP-D3)."""
+        eff_gen = max(1, int(state.instance_generation or 1))
+        plan = state.blackboard.build_cross_gen_recovery_plan(
+            new_entry_url=new_entry_url,
+            new_generation=eff_gen,
+            old_urls=old_urls,
+        )
+        if new_entry_url:
+            self.broker.register_role_endpoint(challenge.challenge_id, "entry", new_entry_url, gen=eff_gen)
+
+        stale_ips = set(plan.get("stale_ips") or ())
+        skipped_flag_indices = set(plan.get("skipped_flag_indices") or ())
+        accepted_slot_keys = {
+            str(s.get("slot_key") or "").lower()
+            for s in (plan.get("skipped_accepted_slots") or ())
+            if s.get("slot_key")
+        }
+        accepted_artifacts = {
+            str(s.get("origin_artifact") or "").lower()
+            for s in (plan.get("skipped_accepted_slots") or ())
+            if s.get("origin_artifact")
+        }
+
+        scripts_dir = self.settings.ensure_challenge_workspace(challenge.challenge_id)
+        manifest_path = scripts_dir / "manifest.json"
+        ordered_entries: list[dict[str, Any]] = []
+        if manifest_path.exists():
+            try:
+                raw_m = json.loads(manifest_path.read_text(encoding="utf-8"))
+                raw_entries = (
+                    (raw_m.get("entries") or raw_m.get("scripts"))
+                    if isinstance(raw_m, dict)
+                    else (raw_m if isinstance(raw_m, list) else [])
+                )
+                dict_entries = (
+                    [it for it in raw_entries if isinstance(it, dict) and it.get("name")]
+                    if isinstance(raw_entries, list)
+                    else []
+                )
+                if dict_entries:
+                    if all("dag_valid" in it and "replay_order" in it for it in dict_entries):
+                        ordered_entries = [
+                            it
+                            for _, it in sorted(
+                                enumerate(dict_entries),
+                                key=lambda pair: (
+                                    int(pair[1].get("replay_order", pair[0] + 1) or (pair[0] + 1)),
+                                    pair[0],
+                                ),
+                            )
+                        ]
+                    else:
+                        from tihu_agent.tools.python_tool import topological_sort_manifest_entries
+
+                        ordered_entries = topological_sort_manifest_entries(dict_entries)
+            except Exception:
+                ordered_entries = []
+
+        skipped_stages: list[dict[str, Any]] = []
+        eligible_steps: list[dict[str, Any]] = []
+        blocked_stale_steps: list[str] = []
+
+        for entry in ordered_entries:
+            nm = str(entry.get("name") or "")
+            stg = str(entry.get("stage") or "").strip().lower()
+            node_issues = list(entry.get("dag_issues") or [])
+            if entry.get("dag_valid", True) is False or node_issues:
+                skipped_stages.append({"name": nm, "reason": "dag_invalid"})
+                continue
+            # Skip already-accepted flag stages
+            ent_fidx = entry.get("flag_index")
+            ent_slot = str(entry.get("slot_key") or "").strip().lower()
+            ent_art = str(entry.get("origin_artifact") or "").strip().lower()
+            ent_prods = [str(p).strip().lower() for p in (entry.get("produces") or ())]
+            is_accepted_flag_stage = False
+            if ent_fidx is not None:
+                try:
+                    if int(ent_fidx) in skipped_flag_indices:
+                        is_accepted_flag_stage = True
+                except (TypeError, ValueError):
+                    pass
+            if not is_accepted_flag_stage and ent_slot and ent_slot in accepted_slot_keys:
+                is_accepted_flag_stage = True
+            if not is_accepted_flag_stage and stg == "flag":
+                if ent_art and ent_art in accepted_artifacts:
+                    is_accepted_flag_stage = True
+                elif any(
+                    any(p == f"flag_{idx}" or p == f"flag{idx}" or p == f"flag_index:{idx}" for idx in skipped_flag_indices)
+                    for p in ent_prods
+                ):
+                    is_accepted_flag_stage = True
+            if is_accepted_flag_stage:
+                skipped_stages.append({"name": nm, "stage": stg, "reason": "flag_slot_already_accepted"})
+                continue
+
+            # Guard against hardcoded stale old-gen IPs in entry metadata
+            ent_blob = json.dumps(entry, ensure_ascii=False)
+            if any(sip in ent_blob for sip in stale_ips):
+                blocked_stale_steps.append(nm)
+                skipped_stages.append({"name": nm, "stage": stg, "reason": "stale_gen_ip_blocked"})
+                continue
+            eligible_steps.append(entry)
+
+        recovery_calls = 0
+        executed_steps: list[dict[str, Any]] = []
+        cap_calls = max(0, min(5, int(max_recovery_calls)))
+
+        if callable(replay_executor) and cap_calls > 0:
+            for step_entry in eligible_steps:
+                if recovery_calls >= cap_calls:
+                    break
+                # Guarantee target_url passed to executor is current-gen new_entry_url, never a stale IP
+                if any(sip in new_entry_url for sip in stale_ips):
+                    blocked_stale_steps.append(str(step_entry.get("name") or ""))
+                    continue
+                recovery_calls += 1
+                res_step = await replay_executor(step_entry, new_entry_url)
+                res_dict = dict(res_step or {}) if isinstance(res_step, dict) else {"ok": bool(res_step)}
+                executed_steps.append(
+                    {
+                        "name": str(step_entry.get("name") or ""),
+                        "role": str(step_entry.get("role") or "entry"),
+                        "target_url": new_entry_url,
+                        "ok": bool(res_dict.get("ok", True)),
+                    }
+                )
+                # Bind newly discovered/rebound role endpoints or verified capabilities in current_gen
+                rebound_role = str(res_dict.get("rebind_role") or "").strip()
+                rebound_ep = str(res_dict.get("rebind_endpoint") or "").strip()
+                if rebound_role and rebound_ep and not any(sip in rebound_ep for sip in stale_ips):
+                    self.broker.register_role_endpoint(challenge.challenge_id, rebound_role, rebound_ep, gen=eff_gen)
+                    state.blackboard.host_roles[rebound_role] = {
+                        "role": rebound_role,
+                        "endpoint": rebound_ep,
+                        "url": rebound_ep,
+                        "gen": eff_gen,
+                        "stale": False,
+                    }
+                    plan["rebound_roles"][rebound_role] = rebound_ep
+                if res_dict.get("verified_capability"):
+                    vc = res_dict["verified_capability"]
+                    if isinstance(vc, dict):
+                        state.blackboard.add_capability(
+                            role=str(vc.get("role") or step_entry.get("role") or "entry"),
+                            access_level=str(vc.get("access_level") or "auth_session"),
+                            replay_ref=str(vc.get("replay_ref") or vc.get("cred_id") or ""),
+                            verified=True,
+                            evidence_ref=str(vc.get("evidence_ref") or f"recovery:{step_entry.get('name')}:gen={eff_gen}"),
+                            observed_gen=eff_gen,
+                            verified_gen=eff_gen,
+                        )
+
+            # Re-verify remaining cross_gen_static credentials within remaining <=5 recovery call budget
+            for sc in plan.get("reusable_static_creds") or ():
+                if recovery_calls >= cap_calls:
+                    break
+                cred_ref = str(sc.get("cred_ref") or "")
+                if not cred_ref:
+                    continue
+                if any(
+                    c.replay_ref in (cred_ref, str(sc.get("cred_id") or ""))
+                    and c.verified
+                    and int(c.verified_gen) == eff_gen
+                    for c in state.blackboard.capabilities.values()
+                ):
+                    continue
+                recovery_calls += 1
+                res_cred = await replay_executor(
+                    {
+                        "name": f"reverify:{sc.get('cred_id')}",
+                        "stage": "reverify_static_cred",
+                        "role": "entry",
+                        "cred_ref": cred_ref,
+                    },
+                    new_entry_url,
+                )
+                rc_dict = dict(res_cred or {}) if isinstance(res_cred, dict) else {"ok": bool(res_cred)}
+                if rc_dict.get("ok"):
+                    state.blackboard.add_capability(
+                        role=str(rc_dict.get("role") or "entry"),
+                        access_level=str(rc_dict.get("access_level") or "reverified_cred"),
+                        replay_ref=cred_ref,
+                        verified=True,
+                        evidence_ref=str(rc_dict.get("evidence_ref") or f"recovery_cred:{sc.get('cred_id')}:gen={eff_gen}"),
+                        observed_gen=eff_gen,
+                        verified_gen=eff_gen,
+                    )
+
+        state.last_recovery_calls = recovery_calls
+        result_summary = {
+            **plan,
+            "recovery_calls": recovery_calls,
+            "executed_steps": executed_steps,
+            "eligible_dag_steps": [str(e.get("name") or "") for e in eligible_steps],
+            "skipped_stages": skipped_stages,
+            "blocked_stale_steps": blocked_stale_steps,
+        }
+        self.logger.log_event(
+            "cross_gen_dag_recovery_completed",
+            challenge_id=challenge.challenge_id,
+            data={
+                "generation": eff_gen,
+                "recovery_calls": recovery_calls,
+                "rebound_roles": plan.get("rebound_roles", {}),
+                "skipped_stages": len(skipped_stages),
+                "reusable_static_creds": len(plan.get("reusable_static_creds") or ()),
+                "stale_ips": plan.get("stale_ips", []),
+            },
+        )
+        return result_summary
 
     def _call_build_epoch_initial_messages(
         self,
@@ -3244,6 +3977,55 @@ class SolverLoop:
         started_now = False
         started_instance: ChallengeInstance | None = None
         stale_pivots_marked: list[Any] = []
+        lease_reused = False
+        forced_ttl_on_entry = False
+        recovery_calls = 0
+        recovery_plan: dict[str, Any] | None = None
+
+        if state.instance_started:
+            eff_sched_entry = schedule_mode or self.settings.budget.schedule_mode
+            stream_disable_ttl_entry = (
+                eff_sched_entry == "single_challenge_stream"
+                and bool(getattr(self.settings.budget, "stream_disable_container_ttl_guard", True))
+            )
+            ttl_guard_entry = float(getattr(self.settings.budget, "container_ttl_guard_sec", 0.0) or 0.0)
+            now_mono_entry = time.monotonic()
+            lease_expired_entry = (
+                state.hot_lease_expires_mono > 0.0 and now_mono_entry >= state.hot_lease_expires_mono
+            )
+            ttl_expired_entry = (
+                not stream_disable_ttl_entry
+                and ttl_guard_entry > 0.0
+                and state.container_started_mono is not None
+                and (now_mono_entry - state.container_started_mono) >= ttl_guard_entry
+            )
+            if lease_expired_entry or ttl_expired_entry:
+                forced_ttl_on_entry = True
+                await self._release_instance(state, reset_messages=False, on_lifecycle_event=on_lifecycle_event)
+                state.hot_lease_active = False
+                state.hot_lease_expires_mono = 0.0
+                self.logger.log_event(
+                    "hot_lease_forced_ttl_rotate",
+                    challenge_id=challenge.challenge_id,
+                    data={
+                        "lease_expired": lease_expired_entry,
+                        "ttl_expired": ttl_expired_entry,
+                        "forced_ttl": True,
+                        "generation": state.instance_generation,
+                    },
+                )
+            else:
+                lease_reused = True
+                self.logger.log_event(
+                    "hot_lease_reused",
+                    challenge_id=challenge.challenge_id,
+                    data={
+                        "lease_reused": True,
+                        "generation": state.instance_generation,
+                        "target_url": state.instance_target_url or challenge.target_url,
+                    },
+                )
+
         if not state.instance_started:
             instance: ChallengeInstance = await self.adapter.start_challenge(challenge.challenge_id)
             started_instance = instance
@@ -3313,7 +4095,7 @@ class SolverLoop:
                             max_duration_sec = inst_rem_val
                 except (TypeError, ValueError):
                     pass
-            # P0-8: Explicitly invalidate stale auth_sessions on every container rebuild (even if IP is reused)
+            # P0-8 + WP-D3: Invalidate stale auth_sessions & execute fast cross-gen DAG recovery
             if state.instance_generation > 1:
                 if self.broker is not None and hasattr(self.broker, "invalidate_generation_creds"):
                     try:
@@ -3372,6 +4154,20 @@ class SolverLoop:
                             )
                     except Exception:
                         stale_pivots_marked = []
+                try:
+                    recovery_plan = await self.execute_cross_gen_dag_recovery(
+                        challenge=challenge,
+                        state=state,
+                        new_entry_url=new_url or "",
+                        old_urls=old_urls,
+                    )
+                    recovery_calls = int(recovery_plan.get("recovery_calls", 0) or 0)
+                except Exception as exc_rec:
+                    self.logger.log_event(
+                        "cross_gen_dag_recovery_error",
+                        challenge_id=challenge.challenge_id,
+                        data={"error": f"{type(exc_rec).__name__}: {str(exc_rec)[:180]}"},
+                    )
             elif hasattr(state.blackboard, "instance_generation") and not state.blackboard.auth_sessions:
                 try:
                     state.blackboard.instance_generation = state.instance_generation
@@ -3464,6 +4260,10 @@ class SolverLoop:
                         ctx=task_ctx,
                         solved_challenges_count=solved_challenges_count,
                         stale_pivots_marked=stale_pivots_marked,
+                        lease_reused=lease_reused,
+                        forced_ttl_on_entry=forced_ttl_on_entry,
+                        recovery_calls=recovery_calls,
+                        recovery_plan=recovery_plan,
                     )
                 elif self.settings.budget.solver_mode == "cairn":
                     outcome = await self._solve_cairn_in_scope(
@@ -3488,6 +4288,10 @@ class SolverLoop:
                         scope_key=scope_key,
                         ctx=task_ctx,
                         solved_challenges_count=solved_challenges_count,
+                        lease_reused=lease_reused,
+                        forced_ttl_on_entry=forced_ttl_on_entry,
+                        recovery_calls=recovery_calls,
+                        recovery_plan=recovery_plan,
                     )
                 else:
                     outcome = await self._solve_react_in_scope(
@@ -5652,6 +6456,10 @@ class SolverLoop:
         ctx: _SolverRuntimeContext,
         solved_challenges_count: int | None = None,
         stale_pivots_marked: list[Any] | None = None,
+        lease_reused: bool = False,
+        forced_ttl_on_entry: bool = False,
+        recovery_calls: int = 0,
+        recovery_plan: dict[str, Any] | None = None,
     ) -> SolveOutcome:
         """v0.8.2 Single-Session Continuous ReAct Mode (Flash main + on-demand Subagent, Supervisor & Pro Takeover)."""
         effective_schedule_mode = schedule_mode or self.settings.budget.schedule_mode
@@ -5704,6 +6512,11 @@ class SolverLoop:
                 chap_epochs=state.chap_epoch,
                 reason=reason_msg,
                 blackboard=state.blackboard,
+                lease_reused=bool(lease_reused),
+                close_avoided=False,
+                forced_ttl=bool(forced_ttl_on_entry),
+                adapter_close_called=True,
+                recovery_calls=int(recovery_calls),
             )
 
         async def _finish_unsolved(
@@ -5820,6 +6633,13 @@ class SolverLoop:
                 has_uncovered_coverage=has_uncovered_coverage,
             )
             adapter_close_called = False
+            close_avoided = bool(is_stream_non_terminal or should_retain)
+            forced_ttl = bool(
+                forced_ttl_on_entry
+                or close_kind == "ttl_renewal"
+                or "ttl" in str(hot_lease_reason or "").lower()
+                or "ttl" in str(reason_msg or "").lower()
+            )
             if is_stream_non_terminal:
                 state.hot_lease_active = True
                 state.hot_lease_expires_mono = time.monotonic() + float(
@@ -5850,7 +6670,11 @@ class SolverLoop:
                     "slice_exit_reason": reason_msg,
                     "hot_lease_decision": hot_lease_decision,
                     "hot_lease_reason": hot_lease_reason,
+                    "lease_reused": bool(lease_reused),
+                    "close_avoided": close_avoided,
+                    "forced_ttl": forced_ttl,
                     "adapter_close_called": adapter_close_called,
+                    "recovery_calls": int(recovery_calls),
                     "solver_mode": "continuous",
                 },
             )
@@ -5865,6 +6689,11 @@ class SolverLoop:
                 blackboard=state.blackboard,
                 hot_lease_active=bool(state.hot_lease_active),
                 hot_lease_expires_mono=float(state.hot_lease_expires_mono or 0.0),
+                lease_reused=bool(lease_reused),
+                close_avoided=close_avoided,
+                forced_ttl=forced_ttl,
+                adapter_close_called=adapter_close_called,
+                recovery_calls=int(recovery_calls),
             )
 
         # Phase 0: 0-Token Deterministic HTTP Pre-Recon
@@ -6059,6 +6888,24 @@ class SolverLoop:
                 )
             elif state.instance_generation > 1 and getattr(state.blackboard, "found_credentials", None):
                 pivot_note_r = "\n- 凭据提醒: 已获取的 `found_credentials` 仍然有效，可优先复用。"
+            dag_rec_note = ""
+            if state.instance_generation > 1 and isinstance(recovery_plan, dict):
+                stale_list = list(recovery_plan.get("stale_ips") or ())[:6]
+                skip_slots = list(recovery_plan.get("skipped_flag_indices") or ())
+                reusable_c = [
+                    str(c.get("cred_ref") or "")
+                    for c in (recovery_plan.get("reusable_static_creds") or ())
+                    if c.get("cred_ref")
+                ][:6]
+                dag_parts: list[str] = []
+                if stale_list:
+                    dag_parts.append(f"严禁探测旧代IP: {', '.join(stale_list)}")
+                if skip_slots:
+                    dag_parts.append(f"跳过已验收Flag槽位: flag_index={skip_slots}")
+                if reusable_c:
+                    dag_parts.append(f"优先重验静态凭据: {', '.join(reusable_c)}")
+                if dag_parts:
+                    dag_rec_note = "\n- 跨代 DAG 恢复指引: " + " | ".join(dag_parts)
             state.messages.append(
                 {
                     "role": "user",
@@ -6070,7 +6917,7 @@ class SolverLoop:
                         f"- 当前权威 Flag 进度: {c_cur_r}/{t_cur_r} (仍缺 {r_cur_r})\n"
                         f"- 说明: 原容器已轮换/释放，新容器 /tmp 与内存会话已重置；"
                         f"请使用上述最新地址与连接信息，优先复用持久化脚本目录 (`{scripts_dir_path}`) 已沉淀脚本继续推进。"
-                        f"{pivot_note_r}"
+                        f"{pivot_note_r}{dag_rec_note}"
                     ),
                 }
             )
@@ -7028,6 +7875,27 @@ class SolverLoop:
             if ctx.solved_result is not None and ctx.solved_result.challenge_completed:
                 return await _finish_solved(ctx.solved_result.message)
 
+            # WP-C: Campaign Controller — automatically dispatch 2-3 independent foothold parallel branches
+            camp_ran, camp_solved, camp_msg, camp_growth = await self._maybe_run_campaign_parallel_wave(
+                challenge=challenge,
+                state=state,
+                skill_content=skill_content,
+                experiences_md=experiences_md,
+                round_deadline=round_deadline,
+                global_step_limit=global_step_limit,
+                ctx=ctx,
+                solver_mode_tag="continuous",
+                append_to_messages=True,
+            )
+            if camp_solved:
+                return await _finish_solved(camp_msg)
+            if camp_ran:
+                prev_growth_snap = self._snapshot_growth_counters(state.blackboard)
+                if camp_growth > 0:
+                    slice_state_growth_since_ext += camp_growth
+                    zero_growth_extensions_used = 0
+                    made_progress = True
+
             if made_progress:
                 progress_seen_in_slice = True
                 stagnant_steps_in_slice = 0
@@ -7342,6 +8210,10 @@ class SolverLoop:
         scope_key: str,
         ctx: _SolverRuntimeContext,
         solved_challenges_count: int | None = None,
+        lease_reused: bool = False,
+        forced_ttl_on_entry: bool = False,
+        recovery_calls: int = 0,
+        recovery_plan: dict[str, Any] | None = None,
     ) -> SolveOutcome:
         """Cairn v0.4.1 macro DAG: Bootstrap -> Reason -> Explore (parallel|deep_single) -> Conclude."""
         effective_schedule_mode = schedule_mode or self.settings.budget.schedule_mode
@@ -7427,6 +8299,13 @@ class SolverLoop:
                 has_uncovered_coverage=has_uncovered_coverage,
             )
             adapter_close_called_c = False
+            close_avoided_c = bool(is_stream_non_terminal_c or should_retain_c)
+            forced_ttl_c = bool(
+                forced_ttl_on_entry
+                or close_kind == "ttl_renewal"
+                or "ttl" in str(hot_lease_reason_c or "").lower()
+                or "ttl" in str(reason_msg or "").lower()
+            )
             if is_stream_non_terminal_c:
                 state.hot_lease_active = True
                 state.hot_lease_expires_mono = time.monotonic() + float(
@@ -7462,7 +8341,11 @@ class SolverLoop:
                     "slice_exit_reason": reason_msg,
                     "hot_lease_decision": hot_lease_decision_c,
                     "hot_lease_reason": hot_lease_reason_c,
+                    "lease_reused": bool(lease_reused),
+                    "close_avoided": close_avoided_c,
+                    "forced_ttl": forced_ttl_c,
                     "adapter_close_called": adapter_close_called_c,
+                    "recovery_calls": int(recovery_calls),
                     "solver_mode": "cairn",
                 },
             )
@@ -7477,6 +8360,11 @@ class SolverLoop:
                 blackboard=state.blackboard,
                 hot_lease_active=bool(state.hot_lease_active),
                 hot_lease_expires_mono=float(state.hot_lease_expires_mono or 0.0),
+                lease_reused=bool(lease_reused),
+                close_avoided=close_avoided_c,
+                forced_ttl=forced_ttl_c,
+                adapter_close_called=adapter_close_called_c,
+                recovery_calls=int(recovery_calls),
             )
 
         # Phase 0: 0-Token Deterministic HTTP Pre-Recon
@@ -8960,6 +9848,50 @@ class SolverLoop:
                 or _bb_effective_correct_flags(state.blackboard) > flags_before
                 or ctx.blackboard_progressed
             )
+            # WP-C: Campaign Controller production wiring in Cairn mode
+            camp_ran_c, camp_solved_c, camp_msg_c, camp_growth_c = await self._maybe_run_campaign_parallel_wave(
+                challenge=challenge,
+                state=state,
+                skill_content=skill_content,
+                experiences_md=experiences_md,
+                round_deadline=round_deadline,
+                global_step_limit=global_step_limit,
+                ctx=ctx,
+                solver_mode_tag="cairn",
+                append_to_messages=False,
+            )
+            if camp_solved_c:
+                state.solved = True
+                await self._release_instance(
+                    state, reset_messages=False, on_lifecycle_event=on_lifecycle_event
+                )
+                self._save_checkpoint(state)
+                self.logger.log_event(
+                    "challenge_solved",
+                    challenge_id=challenge.challenge_id,
+                    data={
+                        "global_step": state.global_step,
+                        "cairn_round": state.cairn_round,
+                        "campaign_parallel": True,
+                        "flags_collected": state.blackboard.discovered_flags,
+                    },
+                )
+                return SolveOutcome(
+                    challenge_id=challenge.challenge_id,
+                    solved=True,
+                    status="solved",
+                    steps_executed=steps_executed_ref[0],
+                    chap_epochs=state.chap_epoch,
+                    reason=camp_msg_c,
+                    blackboard=state.blackboard,
+                    lease_reused=bool(lease_reused),
+                    close_avoided=False,
+                    forced_ttl=bool(forced_ttl_on_entry),
+                    adapter_close_called=True,
+                    recovery_calls=int(recovery_calls),
+                )
+            if camp_ran_c and camp_growth_c > 0:
+                made_progress = True
             last_round_promising = (
                 made_progress
                 or len(state.blackboard.attack_surface) > surfaces_before
@@ -9082,6 +10014,10 @@ class SolverLoop:
         scope_key: str,
         ctx: _SolverRuntimeContext,
         solved_challenges_count: int | None = None,
+        lease_reused: bool = False,
+        forced_ttl_on_entry: bool = False,
+        recovery_calls: int = 0,
+        recovery_plan: dict[str, Any] | None = None,
     ) -> SolveOutcome:
         challenge = self._bind_tools_in_scope(challenge, state)
 

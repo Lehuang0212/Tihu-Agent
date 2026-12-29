@@ -143,11 +143,28 @@ class IntentLeaseManager:
         """Return copies of currently active leases, optionally filtered by target_id."""
         norm_target = self._normalize_target(target_id) if target_id is not None else None
         with self._lock:
+            self._reclaim_expired_locked(time.monotonic())
             return [
                 lease.model_copy()
                 for lease in self._leases.values()
                 if lease.state == "active" and (norm_target is None or lease.target_id == norm_target)
             ]
+
+    def active_direction_keys(self, target_id: str | None = None) -> set[str]:
+        """Return active direction keys, lease IDs, and outcome refs for Frontier exclusion."""
+        keys: set[str] = set()
+        for lease in self.active_leases(target_id):
+            if lease.direction_key:
+                keys.add(lease.direction_key)
+                if lease.direction_key.startswith("foothold:"):
+                    keys.add(lease.direction_key[len("foothold:") :])
+                if lease.direction_key.startswith("frontier:"):
+                    keys.add(lease.direction_key[len("frontier:") :])
+            if lease.lease_id:
+                keys.add(lease.lease_id)
+            if lease.outcome_ref:
+                keys.add(lease.outcome_ref)
+        return keys
 
 
 class RaceCoordinator:
